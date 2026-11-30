@@ -317,8 +317,8 @@ class CriterionCheck(Base):
     field: Mapped[str | None] = mapped_column(String(255))
     params_json: Mapped[dict | None] = mapped_column(JSON)
     expected: Mapped[str | None] = mapped_column(String(512))
-    on_fail: Mapped[str] = mapped_column(String(24), default="need_human")
-    # pass|recommend_reject|need_human
+    on_fail: Mapped[str] = mapped_column(String(24), default="recommend_reject")
+    # pass|recommend_reject|need_human（need_human 已随 R4 退役，历史数据兼容保留）
     source_quote: Mapped[str | None] = mapped_column(Text)
 
 

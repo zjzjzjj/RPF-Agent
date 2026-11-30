@@ -490,57 +490,6 @@ def full_auto_finalization_enabled() -> bool:
     )
 
 
-def case_unverified_count_enabled() -> bool:
-    """窄版材料闸门开关（2026-10-30；2026-11-02 排序收紧；2026-11-24 严口径）。
-
-    关（默认，2026-11-24 run158 放水修正）：材料三态=None（机器看不清/没绑上/
-    页没送审）的案例**严口径不计入**——只按 verified 计分，未核验案例
-    zero_reason=material_unverified + need_human，交 VL 看图翻案/人工复核
-    （run158 实证"未核实计入"=无据给分：c43 两家人工 0→AI 4 放水；人工对
-    缺/不合格材料也是严判）。
-    开（legacy 回滚通道）：未核验案例**计入分**并标注"未核验"+进人工队列；
-    只有三态=False（可读文本确认缺失）才维持 0。机器"没找到"混着"真没有"和
-    "管线故障"的双向防线（用友 材料在不许清零 + 德勤 材料不可读不许满额）
-    现由 VL 翻案承担。2026-11-02 排序收紧（run77 c41 反向实证）：计入的未核验
-    案例排 verified 之后，max_items 封顶先砍未核验；warnings 附"剔除后为 X 分"
-    双分值可复算，含未核验的格 machine_status=need_human。
-    """
-    return os.environ.get("BID_EVAL_CASE_UNVERIFIED_COUNT", "0").strip().lower() not in (
-        "0", "false", "no", "off",
-    )
-
-
-def technical_provisional_enabled() -> bool:
-    """技术失败格「暂定分+保留续跑」（2026-11-28 P0-A）。
-
-    开（默认）：管线技术失败（执行/读取/模型输出/证据绑定故障）的计分格
-    记 **暂定分**（确定性已核实小计>0 照计；否则暂定 0）并保留续跑（可
-    「继续核验材料」翻案），暂定分计入总分直接排名（2026-11-24 零未定分
-    拍板）；崩溃模型小计只入审计、绝不外泄进分（run166 拍板「崩溃小计不
-    外泄」）。run205 实证：同规则包两次运行，c44/c49 被收口定 0 翻转 18 分。
-    关（回滚）：退回旧收口语义——失败格直接定 final 0 且不可续跑。
-    """
-    return os.environ.get("BID_EVAL_TECHNICAL_PROVISIONAL", "1").strip().lower() not in (
-        "0", "false", "no", "off",
-    )
-
-
-def technical_auto_retry_enabled() -> bool:
-    """暂定格自动重试（2026-11-28 P0-A）：run 收口后存在暂定格时自动入队
-    一次续核（受 technical_auto_retry_limit 防环）。关=只保留手动
-    「继续核验材料」入口。"""
-    return os.environ.get("BID_EVAL_TECHNICAL_AUTO_RETRY", "1").strip().lower() not in (
-        "0", "false", "no", "off",
-    )
-
-
-def technical_auto_retry_limit() -> int:
-    try:
-        return max(0, int(os.environ.get("BID_EVAL_TECHNICAL_AUTO_RETRY_LIMIT", "2")))
-    except (TypeError, ValueError):
-        return 2
-
-
 def leader_table_proof_enabled() -> bool:
     """负责人业绩 work_proof 宽松口径开关（2026-11-02）。
 
@@ -853,8 +802,10 @@ def llm_prompt_version() -> str:
     2026-11-19：新增承诺值残差抽取 prompt（VALUE_EXTRACT_*，包A 抽取失败≠结论0），
     升版作废旧缓存（新 prompt 不与旧键共享命中）。
     2026-11-25：主观判档增"区分度校准（防挤中间档）"条款，升版作废旧缓存。
+    2026-12-01：宽口径计分（R1-R4）——材料/描述任一即计分、四链只标注、
+    类型歧义偏向给分、简历/人员表项目经历算描述，升版作废旧缓存。
     """
-    return os.environ.get("BID_EVAL_PROMPT_VERSION", "2026-11-25.1")
+    return os.environ.get("BID_EVAL_PROMPT_VERSION", "2026-12-01.1")
 
 
 def value_extract_llm_enabled() -> bool:

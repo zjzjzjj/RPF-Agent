@@ -208,7 +208,7 @@ def test_missing_final_excluded_from_total(client, summary_chain):  # noqa: ANN0
     assert item["deduction"]["kind"] == "undetermined"
     assert item["name"] in b["summary"]["missing_criteria"]
     assert b["summary"]["missing_count"] >= 1
-    assert any("未定分" in w for w in d["warnings"])
+    assert any("未完成" in w for w in d["warnings"])
 
 
 def test_veto_and_match_are_never_missing_final(client, summary_chain):  # noqa: ANN001

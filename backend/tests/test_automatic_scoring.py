@@ -160,15 +160,20 @@ def test_failed_cell_preserves_success_and_resume_only_runs_unfinished(managed_r
     monkeypatch.setattr(scoring, "_assess_cell", fail_subjective)
     with pytest.raises(LLMError, match="保留"):
         scoring.execute_automatic_run(managed_run["id"])
-    assert automation.progress(managed_run["id"])["completed"] == 1
+    # R4（2026-12-01）：技术故障格终态出分——主观计分格落 0 分（fail），
+    # 与成功格一并计入完成，不再有「待人工/可续核」的半成品格。
+    assert automation.progress(managed_run["id"])["completed"] == 2
     with session_scope() as s:
         rows = list(s.execute(select(ScoreRecord).where(ScoreRecord.run_id == managed_run["id"])).scalars())
         assert len(rows) == 2
-        failed = next(row for row in rows if row.machine_status == "concern")
-        assert failed.final_score is None
+        failed = next(row for row in rows if row.machine_status == "fail")
+        assert failed.final_score == Decimal("0")
         failed_meta = (failed.ai_raw_json or {}).get("auto_review", {})
         assert failed_meta.get("basis") == "fallback"
         assert failed_meta["fallback"]["kind"] == "material_review_pending"
+        assert failed_meta["fallback"].get("terminal") is True
+        assert failed_meta.get("auto_finalized") is True
+        assert not failed_meta.get("provisional") and not failed_meta.get("resumable")
         successful_id = next(
             row.id for row in rows
             if ((row.ai_raw_json or {}).get("auto_review", {}) or {}).get("basis") != "fallback"
@@ -191,7 +196,8 @@ def test_failed_cell_preserves_success_and_resume_only_runs_unfinished(managed_r
         assert s.get(ScoreRecord, successful_id).review_status == "auto_confirmed"
         assert s.get(Bidder, managed_run["bidder"]).status == "scored"
         citations = list(s.execute(select(EvidenceCitation)).scalars())
-        assert len(citations) == 2 and all(c.verified for c in citations)
+        # 终态故障格不产引文：resume 只跑未完成格，已定格的 S1 不再重评。
+        assert len(citations) == 1 and all(c.verified for c in citations)
         rows = list(s.execute(select(ScoreRecord)).scalars())
         assert all(r.review_status == "auto_confirmed" for r in rows)
 
@@ -211,15 +217,24 @@ def test_exhausted_cell_failure_stops_dispatching_more_items(managed_run, monkey
         scoring.execute_automatic_run(managed_run["id"])
     assert calls == ["Q1"]
     state = automation.progress(managed_run["id"])
-    assert state["failed"] == 0 and state["material_pending"] == 1
+    # R4：不再有「材料核验挂起」格；故障格是终态而非 failed。
+    assert state["failed"] == 0 and state["material_pending"] == 0
     with session_scope() as s:
         row = s.execute(select(ScoreRecord).where(ScoreRecord.run_id == managed_run["id"])).scalar_one()
         assert len(row.ai_raw_json["validation_history"]) == 3
         assert all("error" not in item for item in row.ai_raw_json["validation_history"])
-        assert row.final_score is None and row.machine_status == "concern"
+        # 判定类（veto）技术故障终态：无分值、未见确定性否决依据 → 偏向通过。
+        assert row.final_score is None and row.machine_status == "pass"
+        meta = row.ai_raw_json["auto_review"]
+        assert meta.get("auto_finalized") is True
+        assert meta["fallback"]["terminal"] is True and meta["fallback"]["technical_error"] is True
+        assert not meta.get("provisional") and not meta.get("resumable")
 
 
 def test_continue_policy_records_first_error_and_runs_later_items(managed_run, monkeypatch):
+    """R4（2026-12-01）：判定格技术故障落**终态**（歧义偏向通过 pass，fallback.
+    terminal）——continue 策略记录首个错误并继续后续条目，全部格终态后运行照常
+    收口 succeeded；终态格不重评。"""
     automation.set_failure_policy(managed_run["id"], "continue", "tester")
     calls = []
 
@@ -234,23 +249,31 @@ def test_continue_policy_records_first_error_and_runs_later_items(managed_run, m
     monkeypatch.setattr(scoring, "_assess_cell", assess)
     result = scoring.execute_automatic_run(managed_run["id"])
     assert calls == ["Q1", "S1"]
-    assert result["automation"]["completed"] == 1
-    assert result["automation"]["skipped"] == 0
-    assert result["automation"]["material_pending"] == 1
-    assert result["automation"]["processed"] == 2
-    assert result["automation"]["pending"] == 0
-    assert not result["automation"]["complete"] and not result["automation"]["is_final"]
-    assert result["automation"]["result_available"]
+    state = result["automation"]
+    assert state["completed"] == 2
+    assert state["skipped"] == 0
+    assert state["material_pending"] == 0
+    assert state["processed"] == 2
+    assert state["pending"] == 0
+    assert state["complete"] and state["is_final"]
+    assert state["result_available"]
     with session_scope() as s:
-        assert s.get(EvaluationRun, managed_run["id"]).status == "partial"
-        failed = s.execute(select(ScoreRecord).where(ScoreRecord.machine_status == "concern")).scalar_one()
+        assert s.get(EvaluationRun, managed_run["id"]).status == "succeeded"
+        failed = s.execute(select(ScoreRecord).where(
+            ScoreRecord.machine_status == "pass", ScoreRecord.final_score.is_(None),
+        )).scalar_one()
+        # 判定格不打分，但必须是终态（fallback.terminal、无 provisional/续跑）
+        meta = (failed.ai_raw_json or {}).get("auto_review") or {}
         assert failed.final_score is None
-    # Delayed execution leaves completed work untouched and can resume pending work.
+        assert meta.get("auto_finalized") is True
+        assert (meta.get("fallback") or {}).get("terminal") is True
+        assert not meta.get("provisional") and not meta.get("resumable")
+    # 终态格不重评：再次执行不产生新调用
     scoring.execute_automatic_run(managed_run["id"])
     assert calls == ["Q1", "S1"]
     from app.services.result_export_service import export_results_csv
     csv = export_results_csv(managed_run["id"])
-    assert "自动核验已完成" in csv and "provider refused this item" not in csv and "8.00" in csv
+    assert "描述兜底项" in csv and "provider refused this item" not in csv and "8.00" in csv
 
 
 def test_material_review_uses_positive_verified_subtotal_as_final(managed_run, monkeypatch):
@@ -278,7 +301,11 @@ def test_material_review_uses_positive_verified_subtotal_as_final(managed_run, m
     assert state["completed"] == 2
     assert state["material_pending"] == 0
     assert state["remaining"] == 0 and state["is_final"]
-    assert "自动核验已完成,0" in export_results_csv(run_id)
+    # R4：fallback 小计即终态分——CSV 以「描述兜底项」记材料完整度清单，
+    # 不再有「自动核验已完成（待处理）」列。
+    csv = export_results_csv(run_id)
+    assert "已评分项,2" in csv and "描述兜底项,1" in csv
+    assert "自动核验已完成" not in csv
     report = build_report("auto-executor", run_id)
     assert report["ranking"]["rows"][0]["rank"] == 1
     assert Decimal(report["ranking"]["rows"][0]["total"]) == Decimal("2")
@@ -286,35 +313,48 @@ def test_material_review_uses_positive_verified_subtotal_as_final(managed_run, m
     assert calls == ["Q1", "S1"]
 
 
-def test_continue_resume_retries_pending_cells(managed_run, monkeypatch):
-    first = managed_run["criteria"][0]
-    scoring._persist_cell(managed_run["id"], managed_run["bidder"], first, None, LLMError("previous failure"))
+def test_continue_resume_reruns_only_unfinished_cells(managed_run, monkeypatch):
+    """R4：resume 只补没有终态记录的格——预置的 S1 故障终态格不重评，
+    只补跑从未出结果的 Q1；运行照常收口，无「待补证/跳过」状态。"""
+    scoring._persist_cell(managed_run["id"], managed_run["bidder"], managed_run["criteria"][1],
+                          None, LLMError("previous failure"))
     with session_scope() as s:
         s.get(EvaluationRun, managed_run["id"]).status = "failed"
     automation.set_failure_policy(managed_run["id"], "continue", "tester")
     receipt = automation.resume_run(managed_run["id"], "tester")
     calls = []
 
-    def fail(criterion, *args):
+    def assessed(criterion, pages, *args):
         calls.append(criterion["code"])
-        raise LLMError("new failure")
+        return scoring.CellOutcome(
+            "pass", "AI已核实方案存在", pages=pages, basis="evidence",
+            evidence=[{"document_id": managed_run["document"], "page_no": 1,
+                       "kind": "text", "quote": managed_run["text"]}])
 
-    monkeypatch.setattr(scoring, "_assess_cell", fail)
+    monkeypatch.setattr(scoring, "_assess_cell", assessed)
     from app.jobs.queue import JobContext
     scoring.execute_automatic_run(managed_run["id"], ctx=JobContext(receipt[1]))
-    assert calls == ["Q1", "S1"]
+    assert calls == ["Q1"], "终态故障格（S1）不得重评，只补跑无记录的格"
     state = automation.progress(managed_run["id"])
-    assert state["skipped"] == 0 and state["material_pending"] == 2
+    assert state["skipped"] == 0 and state["material_pending"] == 0
+    assert state["completed"] == 2 and state["remaining"] == 0
     assert automation.resume_run(managed_run["id"], "tester") == receipt
     with session_scope() as s:
         job = s.get(Job, receipt[1])
         assert job.done_steps == job.total_steps == 3
         assert "跳过" not in (job.message or "")
+        preserved = s.execute(select(ScoreRecord).where(
+            ScoreRecord.run_id == managed_run["id"],
+            ScoreRecord.criterion_id == managed_run["criteria"][1]["id"])).scalar_one()
+        assert preserved.final_score == Decimal("0") and preserved.machine_status == "fail"
+        assert preserved.ai_raw_json["auto_review"]["fallback"]["terminal"] is True
 
 
 def test_continue_does_not_finalize_a_missing_matrix_record(managed_run):
+    """continue 下有故障终态记录（S1）也救不了缺失的矩阵记录（Q1）——
+    整体不得收口为正式结果。"""
     automation.set_failure_policy(managed_run["id"], "continue", "tester")
-    scoring._persist_cell(managed_run["id"], managed_run["bidder"], managed_run["criteria"][0],
+    scoring._persist_cell(managed_run["id"], managed_run["bidder"], managed_run["criteria"][1],
                           None, LLMError("unavailable"))
     from app.errors import ValidationFailed
     with pytest.raises(ValidationFailed):
@@ -323,8 +363,9 @@ def test_continue_does_not_finalize_a_missing_matrix_record(managed_run):
     assert state["pending"] == 1 and not state["result_available"]
     from app.services.result_export_service import export_results_csv
     csv = export_results_csv(managed_run["id"])
-    assert "自动核验已完成" in csv and "运行维护方案" in csv
-    assert "provider unavailable" not in csv
+    assert "描述兜底项,1" in csv and "运行维护方案" in csv
+    assert "尚未执行" in csv  # 缺失记录如实标注，不得伪装成已完成
+    assert "provider unavailable" not in csv and "自动核验已完成" not in csv
 
 
 def test_continue_does_not_repeat_failed_assessment_or_full_ocr(managed_run, monkeypatch):
@@ -443,11 +484,16 @@ def test_verified_objective_value_uses_formula_not_model_score():
     assert "4" in detail
 
 
-def test_unreadable_or_partial_count_cannot_be_finalized():
+def test_unreadable_or_partial_count_finalizes_with_annotation():
+    """R4：检索范围不完整不再挂起——按已见材料计入并注明（不再抛
+    _MaterialReviewPending，也不得因缺参把整格打成异常）。"""
     decision = AutoReviewDecision(verdict="pass", reasoning="只找到了部分材料", coverage_complete=False,
                                   facts={"certificates": ["ISO9001"]})
-    with pytest.raises(scoring._MaterialReviewPending, match="原页"):
-        scoring._verified_count({"params": {}, "max_score": "3"}, decision, [])
+    score, detail, _ = scoring._verified_count(
+        {"score_type": "count", "max_score": "3",
+         "params": {"field": "certificates", "per_item": "1"}}, decision, [])
+    assert score == Decimal("1.00")
+    assert "检索范围不完整，按已见材料/描述计入" in detail
 
 
 def test_confirmed_absence_has_no_fallback_score(managed_run):
@@ -482,39 +528,50 @@ def test_create_run_never_drops_bidder_with_missing_price(managed_run):
         assert cfg["automation_manifest"]["bidders"][0]["bid_price"] is None
 
 
-def test_per_cell_failure_keeps_technical_work_pending(managed_run):
-    """技术异常保留已核验小计，但不生成最终分或排名输入。"""
+def test_per_cell_failure_settles_technical_cell_with_zero(managed_run):
+    """R4：单格技术异常也终态出分——计分格 0 分（fail），不再挂「待人工」。"""
     scoring._persist_cell(managed_run["id"], managed_run["bidder"], managed_run["criteria"][1], None,
                           LLMError("timeout"))
     with session_scope() as s:
         row = s.execute(select(ScoreRecord)).scalar_one()
-        assert row.machine_status == "concern"
-        assert row.final_score is None
-        assert row.ai_suggested_score is None and row.machine_score is None
-        fallback = row.ai_raw_json["auto_review"]["fallback"]
+        assert row.machine_status == "fail"
+        assert row.final_score == Decimal("0")
+        assert row.ai_suggested_score == Decimal("0") and row.machine_score is None
+        meta = row.ai_raw_json["auto_review"]
+        assert meta.get("auto_finalized") is True
+        fallback = meta["fallback"]
         assert fallback["kind"] == "material_review_pending"
         assert fallback["technical_error"] is True
+        assert fallback["terminal"] is True
+        assert not meta.get("provisional") and not meta.get("resumable")
         assert row.warnings_json[0].get("technical_error") is True
     state = automation.progress(managed_run["id"])
-    assert state["failed"] == 0 and state["material_pending"] == 1
+    assert state["failed"] == 0 and state["material_pending"] == 0
+    assert state["completed"] == 1
 
 
-def test_closure_fallback_keeps_failed_cell_unfinalized(managed_run, monkeypatch):
+def test_closure_fallback_settles_failed_cell_with_zero(managed_run, monkeypatch):
+    """R4：closure 收口的技术故障格是终态 0（fail），不再「未定分待续核」。"""
     monkeypatch.setenv("BID_EVAL_SCORE_CLOSURE", "1")
     criterion = managed_run["criteria"][1]
     scoring._persist_cell(managed_run["id"], managed_run["bidder"], criterion, None,
                           LLMError("provider unavailable"))
     with session_scope() as s:
         row = s.execute(select(ScoreRecord)).scalar_one()
-        assert row.machine_status == "concern"
-        assert row.final_score is None
+        assert row.machine_status == "fail"
+        assert row.final_score == Decimal("0")
         assert row.review_status == "auto_confirmed"
-        fallback = row.ai_raw_json["auto_review"]["fallback"]
+        meta = row.ai_raw_json["auto_review"]
+        assert meta.get("auto_finalized") is True
+        fallback = meta["fallback"]
         assert fallback["kind"] == "material_review_pending"
         assert fallback["technical_error"] is True
+        assert fallback["terminal"] is True
+        assert not meta.get("provisional") and not meta.get("resumable")
     state = automation.progress(managed_run["id"])
-    assert state["material_pending"] == 1
+    assert state["material_pending"] == 0
     assert state["failed"] == 0 and not state["is_final"]
+    assert state["completed"] == 1
 
 
 def test_direct_subjective_accepts_score_without_evidence(monkeypatch):
@@ -688,7 +745,8 @@ def test_blank_separator_is_known_readable(managed_run):
     assert pages[0]["known_blank"] and not pages[0]["unreadable"]
 
 
-def test_unknown_case_type_cannot_receive_provisional_points():
+def test_unknown_case_type_counts_with_discretion_note():
+    """R3/R4：项目类型无法机器确认 → 按类似运维项目计入 + 裁量注记，不抛错。"""
     criterion = {"score_type": "count", "name": "项目负责人运维案例", "max_score": "4", "params": {
         "person_scope": "leader", "field": "performance", "per_item": "1",
     }}
@@ -697,18 +755,16 @@ def test_unknown_case_type_cannot_receive_provisional_points():
                                                               "invoice": True, "acceptance": True,
                                                               "social_security": True, "name_reflected": True,
                                                               "work_proof": True, "experience_proof": True}]})
-    with pytest.raises(LLMError, match="项目类型"):
-        scoring._verified_count(criterion, decision, [])
+    score, detail, values = scoring._verified_count(criterion, decision, [])
+    assert score == Decimal("1.00")
+    assert "按类似运维项目计入" in detail
+    case = values["verified_cases"][0]
+    assert "按类似运维项目计入" in str(case.get("discretion_note") or "")
 
 
-def test_missing_verified_scalar_extracts_from_fulltext_or_still_fails():
-    """包A（2026-11-19）：模型未供承诺值 → 确定性全文抽取兜底；全文也抽不到才报 no_facts。
-
-    旧断言锁的是"verified_facts 非 None 即整段跳过抽取"——该短路正是快路径
-    托管 dict（{"inventory": …}，永远没有 response_hours）恒 no_facts→0 的根因。
-    新口径：核验值缺席时按投标原文确定性抽取（与 P0-4 偏离表计数同款兜底），
-    抽取也失败仍必须报错，不得猜值。
-    """
+def test_missing_verified_scalar_extracts_from_fulltext_or_settles_zero():
+    """包A（2026-11-19）：模型未供承诺值 → 确定性全文抽取兜底；全文也抽不到
+    → R4 终态 0「未见相关承诺描述」，不再抛错也不得猜值。"""
     criterion = {"score_type": "count", "name": "响应时间", "max_score": "4", "params": {
         "engine": "value_tier", "field": "response_hours", "tiers": [{"max_value": "4", "score": "4"}],
     }}
@@ -717,8 +773,10 @@ def test_missing_verified_scalar_extracts_from_fulltext_or_still_fails():
         criterion, decision, [{"text": "响应时间为4小时，模板供填写参考。"}])
     assert score == Decimal("4")
     assert "4" in detail
-    with pytest.raises(LLMError, match="no_facts"):
-        scoring._verified_count(criterion, decision, [{"text": "响应时间见附表，模板供填写参考。"}])
+    score, detail, _ = scoring._verified_count(
+        criterion, decision, [{"text": "响应时间见附表，模板供填写参考。"}])
+    assert score == Decimal("0")
+    assert "抽取未果，按 0 分计入" in detail and "不构成不符合结论" in detail
 
 
 def test_incomplete_count_rule_cannot_generate_default_zero():
@@ -729,7 +787,8 @@ def test_incomplete_count_rule_cannot_generate_default_zero():
                                 decision, [])
 
 
-def test_performance_count_tier_applies_required_material_gate():
+def test_performance_count_tier_scores_partial_material_with_note():
+    """R1 宽口径：三件套缺一（invoice=False）不再打 0——部分材料全额计入并标缺项。"""
     criterion = {"score_type": "count", "name": "企业业绩", "max_score": "4", "required_evidence": "合同、发票、验收证明",
                  "params": {"engine": "count_tier", "field": "performance", "tiers": [{"min_count": 1, "score": "4"}]}}
     decision = AutoReviewDecision(verdict="pass", reasoning="合同已提供，确认未提供发票", coverage_complete=True,
@@ -737,8 +796,10 @@ def test_performance_count_tier_applies_required_material_gate():
                                       "name": "平台维护", "amount_yuan": "1000000", "contract": True,
                                       "invoice": False, "acceptance": True,
                                   }]})
-    score, detail, _ = scoring._verified_count(criterion, decision, [])
-    assert score == 0 and "缺证明材料" in detail
+    score, detail, values = scoring._verified_count(criterion, decision, [])
+    assert score == Decimal("4.00")
+    assert "1 个部分材料" in detail and "缺证明材料" not in detail
+    assert "部分材料" in str(values["verified_cases"][0].get("material_note") or "")
 
 
 def test_cmmi_with_confirmed_missing_backing_does_not_score():
@@ -750,23 +811,27 @@ def test_cmmi_with_confirmed_missing_backing_does_not_score():
     assert score == 0
 
 
-def test_certificate_query_screenshot_must_be_explicitly_reviewed():
+def test_certificate_query_screenshot_missing_counts_with_annotation():
+    """R1：缺认证平台查询截图只标注不挂起——按证书清单计入。"""
     decision = AutoReviewDecision(verdict="pass", reasoning="证书存在，查询截图未核验", coverage_complete=True,
                                   facts={"certificates": ["ISO9001"], "cert_backing": {"ISO9001": True}})
-    with pytest.raises(LLMError, match="截图"):
-        scoring._verified_count({"score_type": "count", "max_score": "1", "required_evidence": "提供认证查询截图",
-                                "params": {"field": "certificates", "per_item": "1"}}, decision, [])
+    score, detail, _ = scoring._verified_count(
+        {"score_type": "count", "max_score": "1", "required_evidence": "提供认证查询截图",
+         "params": {"field": "certificates", "per_item": "1"}}, decision, [])
+    assert score == Decimal("1.00")
+    assert "未见平台查询截图，按证书清单计入" in detail
 
 
-def test_certificate_uncertain_backing_waits_for_original_page():
+def test_certificate_uncertain_backing_counts_with_doubt():
+    """三态背书 None（复印件不可读/未绑上）→ 计入 + 标注疑问，不再挂起待原页。"""
     criterion = {"score_type": "count", "name": "ISO9001质量管理体系认证", "max_score": "1",
                  "params": {"field": "certificates", "per_item": "1"}}
     decision = AutoReviewDecision(
         verdict="pass", reasoning="证书复印件不可读，按未核验计入", coverage_complete=True,
         facts={"certificates": ["ISO9001"], "cert_backing": {"ISO9001": None}})
-    with pytest.raises(scoring._MaterialReviewPending, match="未核验") as exc:
-        scoring._verified_count(criterion, decision, [])
-    assert exc.value.subtotal == 0
+    score, detail, _ = scoring._verified_count(criterion, decision, [])
+    assert score == Decimal("1.00")
+    assert "复印件不可读/未绑上" in detail and "按描述计入" in detail
 
 
 def test_certificate_backing_rejects_non_tristate_values():
@@ -806,11 +871,12 @@ def test_person_scope_cases_overlay_accepts_page_dicts():
     pages = [{"page_no": 1,
               "text": "某运维项目 合同复印件 委托方 张三 社保 参保", "source": "text"}]
     score, detail, _ = scoring._verified_count(criterion, decision, pages)
-    assert score == 1 and "可计 1 个" in detail
+    assert score == Decimal("1.00")
+    assert "提供案例 1 个，计入 1 个" in detail and "材料完整度" in detail
 
 
-def test_person_scope_cases_without_role_count_with_doubt():
-    """模型未标人员归属 → 按全部案例计并标疑问，不整格暂定 0。"""
+def test_person_scope_cases_without_role_count_all_cases():
+    """模型未标人员归属 → 按全部案例计入（不整格挂起/暂定 0）。"""
     criterion = {"score_type": "count", "name": "服务团队技术力量", "max_score": "2",
                  "description": "拟派运维工程师具有IT运维管理系统维护项目服务经验得1分。",
                  "params": {"field": "performance", "per_item": "1",
@@ -825,8 +891,8 @@ def test_person_scope_cases_without_role_count_with_doubt():
     pages = [{"page_no": 1,
               "text": "某运维项目 合同复印件 委托方 张三 社保 参保", "source": "text"}]
     score, detail, _ = scoring._verified_count(criterion, decision, pages)
-    assert score == 1
-    assert "可计 1 个" in detail
+    assert score == Decimal("1.00")
+    assert "提供案例 1 个，计入 1 个" in detail and "材料完整度" in detail
 
 
 def _person_contract_criterion():
@@ -839,8 +905,9 @@ def _person_contract_criterion():
     }
 
 
-def test_person_scope_contract_must_reflect_person():
-    """细则要求合同体现人员信息：name_reflected=False 的案例不计分。"""
+def test_person_scope_contract_gap_counts_with_material_note():
+    """R1：name_reflected=False（确认缺）不再剔除案例——照计并把缺项写进
+    材料完整度标注（部分材料：未见人员姓名体现）。"""
     decision = AutoReviewDecision(
         verdict="fail", reasoning="合同未体现人员", coverage_complete=True,
         facts={"verified_cases": [{
@@ -848,8 +915,11 @@ def test_person_scope_contract_must_reflect_person():
             "contract": True, "name_reflected": False, "work_proof": True,
         }]})
     pages = [{"page_no": 1, "text": "某运维项目 合同复印件 张三", "source": "text"}]
-    score, detail, _ = scoring._verified_count(_person_contract_criterion(), decision, pages)
-    assert score == 0
+    score, detail, values = scoring._verified_count(_person_contract_criterion(), decision, pages)
+    assert score == Decimal("1.00")
+    assert "1 个部分材料" in detail
+    note = str(values["verified_cases"][0].get("material_note") or "")
+    assert "部分材料" in note and "未见人员姓名体现" in note
 
 
 def test_person_scope_contract_reflecting_person_counts():
@@ -1021,11 +1091,16 @@ def test_preparation_never_retries_exhausted_ocr_or_budget(managed_run, monkeypa
         scoring.execute_automatic_run(managed_run["id"])
     assert calls == [1]
     state = automation.progress(managed_run["id"])
-    assert state["completed"] == 0 and state["failed"] == 0
-    assert state["material_pending"] >= 1
+    # R4：读取失败不重试也不挂「待补读」——故障格终态定格，failed 恒 0。
+    assert state["failed"] == 0 and state["material_pending"] == 0
     with session_scope() as s:
         records = list(s.execute(select(ScoreRecord).where(ScoreRecord.run_id == managed_run["id"])).scalars())
         assert records and all(record.final_score is None for record in records)
+        for record in records:
+            meta = record.ai_raw_json["auto_review"]
+            assert meta.get("auto_finalized") is True
+            assert meta["fallback"]["terminal"] is True
+            assert record.review_status == "auto_confirmed"
 
 
 def test_mixed_image_that_ocr_cannot_read_reaches_visual_review(monkeypatch):
@@ -1074,13 +1149,17 @@ def test_unread_receipt_cannot_be_finalized_as_external_record_missing(monkeypat
 
 
 def test_one_valid_case_cannot_hide_another_case_verification_failure():
+    """R2/R4：引文定位失败的案例不拖垮整格——可计案例照计，
+    失败案例必须在理由里点名（不得静默消失、也不得整格挂起）。"""
     criterion = {"score_type": "count", "name": "企业业绩", "max_score": "4",
                  "params": {"field": "performance", "per_item": "1"}}
     decision = AutoReviewDecision(verdict="pass", reasoning="一个案例已核验，另一个引文定位失败", coverage_complete=True,
                                   facts={"verified_cases": [{"name": "已核验项目", "amount_yuan": "1000000"},
                                                             {"name": "待核验项目", "sanitized": "quote_not_in_bid"}]})
-    with pytest.raises(LLMError, match="须补评"):
-        scoring._verified_count(criterion, decision, [])
+    score, detail, _ = scoring._verified_count(criterion, decision, [])
+    assert score == Decimal("1.00")
+    assert "案例「待核验项目」引文或核验未决" in detail
+    assert "仅见描述未见原件" in detail
 
 
 def test_price_conflict_without_frozen_resolution_never_chooses_a_default(managed_run, monkeypatch):
@@ -1186,8 +1265,8 @@ def test_delayed_job_retry_returns_completed_result_without_loading_or_reviewing
         assert len(list(s.execute(select(EvidenceCitation)).scalars())) == citations
 
 
-def test_closure_reading_gap_keeps_cell_pending_without_score(managed_run, monkeypatch):
-    """读取故障保留待补读状态，不生成最终分或暂定分。"""
+def test_closure_reading_gap_finalizes_cell_with_zero(managed_run, monkeypatch):
+    """R4：读取故障格终态 0（fail）出分，原页缺口只进审计清单，不再挂待补读。"""
     monkeypatch.setenv("BID_EVAL_SCORE_CLOSURE", "1")
     criterion = managed_run["criteria"][1]
     err = LLMError("关联材料仍有未完成 OCR 或原页视觉核验的不可读页面：doc1第7页；须补读")
@@ -1196,15 +1275,21 @@ def test_closure_reading_gap_keeps_cell_pending_without_score(managed_run, monke
     scoring._persist_cell(managed_run["id"], managed_run["bidder"], criterion, None, err)
     with session_scope() as s:
         row = s.execute(select(ScoreRecord)).scalar_one()
-        assert row.final_score is None
-        assert row.ai_raw_json["auto_review"]["basis"] == "fallback"
-        fb = row.ai_raw_json["auto_review"]["fallback"]
+        assert row.final_score == Decimal("0")
+        assert row.machine_status == "fail"
+        assert row.review_status == "auto_confirmed"
+        meta = row.ai_raw_json["auto_review"]
+        assert meta["basis"] == "fallback"
+        assert meta.get("auto_finalized") is True
+        assert not meta.get("provisional") and not meta.get("resumable")
+        fb = meta["fallback"]
         assert fb["kind"] == "material_review_pending"
         assert fb["reason_code"] == "reading_incomplete"
         assert fb["value"] is None
+        assert fb["terminal"] is True
         assert fb["unreadable_pages"] == [{"document_id": 1, "page_no": 7}]
     state = automation.progress(managed_run["id"])
-    assert state["material_pending"] == 1 and not state["is_final"]
+    assert state["material_pending"] == 0 and not state["is_final"]
 
 
 # ---------------------------------------------------------------------------
@@ -1244,21 +1329,27 @@ def test_presence_cell_settles_without_gateway():
     assert "内容未核验" in outcome.reasoning
 
 
-def test_presence_unverified_is_fallback_not_zero():
-    """零未定分（2026-11-24）：unverified 带兜底暂定分——0 是暂定非评审结论
-    （basis=fallback+疑问标记），不再是"无分"也绝非硬 0 结论。"""
+def test_presence_unverified_biases_to_final_score():
+    """R3/R4：存在性未能机器确认 → 按有利计入终态分（裁量注记），
+    不再是 basis=fallback 的「暂定待复核」。"""
     pages = [{"document_id": 7, "page_no": 1, "text": "无关内容",
               "source": "text", "embedded_image_ratio": 0.0}]
     outcome = scoring._assess_cell(_presence_criterion(), pages, "synthetic", lambda: None)
-    assert outcome.basis == "fallback"
-    assert outcome.score is None
-    assert outcome.verdict == "concern"
-    assert outcome.raw["fallback"]["kind"] == "material_review_pending"
-    assert outcome.raw["fallback"]["reason_code"] == "presence_unverified"
-    assert outcome.warnings[0]["fallback_score"]["value"] is None
+    assert outcome.basis == "deterministic"
+    assert outcome.score == Decimal("1.00")
+    assert outcome.verdict == "pass"
+    assert outcome.raw["presence"]["state"] == "unverified"
+    assert "按有利计入" in outcome.reasoning
+    assert "按有利计入" in str(outcome.raw.get("discretion_note") or "")
+    fallback = outcome.raw["fallback"]
+    assert fallback["kind"] == "material_review_pending"
+    assert fallback["reason_code"] == "presence_unverified"
+    assert fallback["value"] == "1.00" and fallback.get("terminal") is True
+    assert outcome.warnings[0].get("auto_finalized") is True
 
 
-def test_presence_guard_error_converts_to_fallback_outcome():
+def test_presence_guard_error_converts_to_biased_outcome():
+    """absence 防线的「无法确认未提供」→ 偏向给分终态（不再转 fallback 挂起）。"""
     criterion = {"name": "业绩", "score_type": "count", "max_score": "2",
                  "params": {"field": "performance"}}
     pages = [{"document_id": 7, "page_no": 1, "text": "业绩表",
@@ -1271,14 +1362,18 @@ def test_presence_guard_error_converts_to_fallback_outcome():
 
     outcome = scoring._assess_cell(
         criterion, pages, "synthetic", lambda: None, reviewer=_reviewer)
-    assert outcome.basis == "fallback"
-    assert outcome.score is None
-    assert outcome.raw["fallback"]["kind"] == "material_review_pending"
-    assert outcome.raw["fallback"]["reason_code"] == "presence_unverified"
+    assert outcome.basis == "deterministic"
+    assert outcome.score == Decimal("2.00")
+    assert outcome.verdict == "pass"
+    assert "按有利计入" in outcome.reasoning
+    fallback = outcome.raw["fallback"]
+    assert fallback["kind"] == "material_review_pending"
+    assert fallback["reason_code"] == "presence_unverified"
+    assert fallback.get("terminal") is True
 
 
-def test_closure_presence_unverified_keeps_review_pending(managed_run):
-    """材料存在性未核验保持人工复核，不生成最终分。"""
+def test_closure_presence_unverified_scores_with_discretion(managed_run):
+    """R3/R4：材料存在性未核验 → 按有利计入终态分并落裁量注记。"""
     from app.engine.presence import PresenceResult
 
     criterion = managed_run["criteria"][1]
@@ -1286,16 +1381,19 @@ def test_closure_presence_unverified_keeps_review_pending(managed_run):
         PresenceResult("unverified", None, "材料页无法判定；需人工复核"),
         criterion, [],
     )
-    assert outcome.score is None
+    assert outcome.score == Decimal("10.00")
+    assert outcome.verdict == "pass"
+    assert "按有利计入" in outcome.reasoning
     scoring._persist_cell(managed_run["id"], managed_run["bidder"], criterion, outcome)
     with session_scope() as s:
         row = s.execute(select(ScoreRecord)).scalar_one()
-        assert row.final_score is None
-        fallback = row.ai_raw_json["auto_review"]["fallback"]
-        assert fallback["kind"] == "material_review_pending"
-        assert fallback["reason_code"] == "presence_unverified"
+        assert row.final_score == Decimal("10.00")
+        assert row.machine_status == "pass"
+        assert row.review_status == "auto_confirmed"
+        assert "按有利计入" in str((row.ai_raw_json or {}).get("discretion_note") or "")
     state = automation.progress(managed_run["id"])
-    assert state["material_pending"] == 1 and not state["is_final"]
+    assert state["material_pending"] == 0 and not state["is_final"]
+    assert state["completed"] == 1
 
 
 def test_sample_volume_cell_settles_without_gateway():

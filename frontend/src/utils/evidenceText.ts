@@ -57,9 +57,9 @@ export function evidenceEmptyText(
 ): string {
   if (state === "not_run") return "本次运行未执行该项";
   if (side === "subjective")
-    return "没有证据引用——无证据不评分，该项应由人工在证据核验页改分或降级处置";
+    return "没有证据引用——计分依据见评审理由（无引文不另行扣分）";
   if (verdictSource === "llm")
-    return "AI 裁决未附逐字引文——判定理由见上方“机器判定理由”，可到证据核验页核对原件后处置";
+    return "AI 裁决未附逐字引文——判定理由见上方“机器判定理由”，可到证据核验页核对原件";
   if (side === "verdict")
     return "确定性判定项：判定过程即证据（结构化事实比对/原文检索），设计上不产生引文";
   return "确定性计算项：计算过程即证据（价格公式可复算/计数有原语与参数），设计上不产生引文";
@@ -77,13 +77,13 @@ export function evidenceCellLabel(
 }
 
 export function automaticEvidenceCellLabel(metadata?: AutoReviewMetadata | null): string {
-  if (metadata?.material_review_pending) return "自动核验已完成";
+  if (metadata?.material_review_pending) return "含描述兜底（依据见评审记录）";
   if (metadata?.visual_evidence?.length) return `原页视觉核验 ${metadata.visual_evidence.length} 页`;
   if (metadata?.basis === "external") return "外部事实证据边界";
   if (metadata?.confirmed_absent && metadata.coverage_complete) return "已确认材料缺失";
   if (metadata?.basis === "deterministic") return "计算过程可复算";
-  if (metadata?.state === "failed") return "技术故障，可恢复";
-  return metadata?.state === "completed" ? "评审依据见自动记录" : "待自动核验";
+  if (metadata?.state === "failed") return "技术故障（留痕）";
+  return metadata?.state === "completed" ? "评审依据见自动记录" : "自动评审进行中";
 }
 
 export function automaticEvidenceEmptyText(metadata?: AutoReviewMetadata | null): string {
@@ -92,6 +92,6 @@ export function automaticEvidenceEmptyText(metadata?: AutoReviewMetadata | null)
   if (metadata?.basis === "external") return "本项已明确外部事实的证据边界，现有材料无法证实。";
   if (metadata?.confirmed_absent && metadata.coverage_complete) return "已完成全部关联材料检索，确认所需证明缺失。";
   if (metadata?.basis === "deterministic") return "本项依据程序计算，计算规则与理由见评审记录。";
-  if (metadata?.state === "failed") return "本项因技术故障尚未完成，故障修复后恢复自动评审。";
+  if (metadata?.state === "failed") return "本项自动核验受限，已按已见材料与描述计入（详见评审记录）。";
   return metadata?.state === "completed" ? "本项评审依据见自动评审记录。" : "自动评审与证据核验尚未完成。";
 }

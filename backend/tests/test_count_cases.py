@@ -106,8 +106,13 @@ def _count_crit(**kw) -> dict:
     return base
 
 
-def test_score_count_all_cases_sanitized_is_unresolved() -> None:
-    """有案例但引文全被降级 → 不写正式 0 分，标未定分。"""
+def test_score_count_all_cases_sanitized_scores_zero_no_evidence() -> None:
+    """有案例但引文全被降级 → 终态 0 分（R4），reason 分解落 detail。
+
+    cases_unverified 挂起态已退役（2026-12-01 R4）：引文全毙不再是「未定分」，
+    而是终态 0 + zero_reason=no_evidence（作弊型/混合型），detail 保留
+    sanitized reason 分解供复盘。
+    """
     from app.engine.objective import score_count
 
     facts = BidFacts(text="")
@@ -118,56 +123,21 @@ def test_score_count_all_cases_sanitized_is_unresolved() -> None:
          "acceptance": False, "quote": "", "sanitized": "quote_too_short"},
     ])
     result = score_count(crit, crit["params"], facts)
-    assert result.unresolved == "cases_unverified"
-    assert result.conflict is True
-
-
-def test_score_count_legit_case_missing_material_scores_zero(monkeypatch) -> None:  # noqa: ANN001
-    """回退模式：合法案例但材料缺失 → 0 分是真实评审结论（先数业绩 0）。
-
-    窄版默认开时 None 计入+标注；此用例验证关闭开关（BID_EVAL_CASE_UNVERIFIED_COUNT=0）
-    的回退路径仍 None 不计 → 0。
-    """
-    from app.engine.objective import score_count
-
-    monkeypatch.setenv("BID_EVAL_CASE_UNVERIFIED_COUNT", "0")
-    facts = BidFacts(text="")
-    crit = _count_crit(verified_cases=[
-        {"name": "A", "role": "member", "contract": True, "invoice": False,
-         "acceptance": False, "quote": "2023年6月签订合同，金额80万元", "sanitized": "ok"},
-    ])
-    result = score_count(crit, crit["params"], facts)
-    assert result.unresolved is None
     assert result.score == Decimal("0")
+    assert result.zero_reason == "no_evidence"
+    assert result.unresolved != "cases_unverified"  # 挂起态退役不再产生
     assert result.conflict is True
+    assert "requirement_shadow=1" in result.detail
+    assert "quote_too_short=1" in result.detail
+    assert "未见相关材料与描述" in result.detail
 
 
-def test_score_count_unverified_none_counted_and_marked(monkeypatch) -> None:  # noqa: ANN001
-    """窄版（legacy 回滚通道 BID_EVAL_CASE_UNVERIFIED_COUNT=1）：材料 None
-    （不可读/未绑上）→ 计入 + unverified 标注 + conflict。
+def test_score_count_false_material_counts_with_gap_note() -> None:
+    """R1 宽口径：确认缺失（False）不再剔除——计入 + 部分材料 gap 标注。
 
-    2026-10-30 用友 c54/c55 实证：材料在、机器核不上却判 0，人工给 4。窄版把
-    管线故障（OCR 没读出/没绑上/页没送审）与"确认缺失"区分开——None 计入+标注，
-    只有 False（可读文本确认缺失）才维持 0。
-    2026-11-24 起默认关（严口径：未核验不计入，run158 放水修正）；本用例钉死
-    回滚通道语义不漂移。
+    旧「窄版 any False → 0（confirmed_absent）」随 BID_EVAL_CASE_UNVERIFIED_COUNT
+    开关一并退役：细则「不提供/不全不得分」按描述算已提供，False 只进 gap 标注。
     """
-    from app.engine.objective import score_count
-
-    monkeypatch.setenv("BID_EVAL_CASE_UNVERIFIED_COUNT", "1")
-    crit = _perf_crit(verified_cases=[
-        {"name": "A", "contract": True, "invoice": None, "acceptance": None,
-         "sanitized": "ok"},
-    ])
-    res = score_count(crit, crit["params"], BidFacts(text=""))
-    assert res.score == Decimal("2.00")  # None 计入（旧口径 0）
-    assert res.conflict is True
-    assert res.zero_reason is None  # score>0 不携带零分理由
-    assert "未核验计入" in res.detail
-
-
-def test_score_count_false_stays_zero_in_narrow() -> None:
-    """窄版下 any False（确认缺失）仍 →0（规则"不全不得分"硬口径不变）。"""
     from app.engine.objective import score_count
 
     crit = _perf_crit(verified_cases=[
@@ -175,45 +145,51 @@ def test_score_count_false_stays_zero_in_narrow() -> None:
          "sanitized": "ok"},
     ])
     res = score_count(crit, crit["params"], BidFacts(text=""))
-    assert res.score == Decimal("0")
-    assert res.zero_reason == "confirmed_absent"
+    assert res.score == Decimal("2.00")
+    assert res.zero_reason is None
+    assert res.conflict is False
+    case = crit["verified_cases"][0]
+    assert case["evidence_level"] == "partial_material"
+    assert "部分材料" in case["material_note"]
+    assert "未见发票" in case["material_note"]
 
 
-def test_score_count_max_items_cuts_unverified_first(monkeypatch) -> None:  # noqa: ANN001
-    """排序收紧（2026-11-02 run77 c41）：max_items 封顶先砍未核验案例——
-    verified（材料全 True）优先计满，unverified（材料 None）排尾被截。
+def test_score_count_max_items_cuts_description_only_first() -> None:
+    """排序收紧（2026-12-01 R1 收编）：max_items 封顶先砍仅描述案例——
+    full_material > partial_material > description_only，材料确认的优先计满。
 
-    run77 实证：德勤 11 个不可读案例全部计入被 max_score 封顶得 4/4 满分，
-    人工只认 3 个有效业绩。双防（用友/德勤）：verified 案例不受影响，未核验
-    案例不再挤占 verified 的名额。
-    （legacy 回滚通道语义——2026-11-24 起默认严口径。）
+    run77 实证的双防（德勤 11 个不可读案例挤占名额）在宽口径下改为按证据
+    分级排序：仅描述案例排尾被截，材料齐全/部分材料案例不受影响。
     """
     from app.engine.objective import score_count
 
-    monkeypatch.setenv("BID_EVAL_CASE_UNVERIFIED_COUNT", "1")
     cases = (
-        # 3 个未核验（排尾）
-        [{"name": f"U{i}", "contract": True, "invoice": None, "acceptance": None,
-          "sanitized": "ok"} for i in range(3)]
-        +  # 2 个 verified（排前）
-        [{"name": f"V{i}", "contract": True, "invoice": True, "acceptance": True,
-          "sanitized": "ok"} for i in range(2)]
+        # 2 个仅描述（输入排前，必须被排尾截掉 1 个）
+        [{"name": f"D{i}", "contract": False, "invoice": False,
+          "acceptance": False, "sanitized": "ok"} for i in range(2)]
+        +  # 1 个部分材料 + 1 个材料齐全（必须保住名额）
+        [{"name": "P", "contract": True, "invoice": None, "acceptance": None,
+          "sanitized": "ok"},
+         {"name": "F", "contract": True, "invoice": True, "acceptance": True,
+          "sanitized": "ok"}]
     )
-    # max_items=3：verified 2 个 + unverified 1 个 = 3 × 2 = 6；剔除未核验 = 4
+    # max_items=3：full + partial + 1 个 description = 3 × 2 = 6（截掉第 2 个仅描述）
     crit = _perf_crit(verified_cases=cases)
     res = score_count(crit, crit["params"], BidFacts(text=""))
     assert res.score == Decimal("6.00")
-    assert res.score_verified_only == Decimal("4.00")
-    assert res.unverified_counted == 1  # 只有 1 个未核验挤进名额
-    assert "剔除后为 4.00 分" in res.detail
+    assert res.score_verified_only is None  # 双分值退役
+    assert res.unverified_counted == 2  # 计入的 partial 1 + description 1（纯审计）
+    assert "1 个材料齐全、1 个部分材料、1 个仅见描述未见原件" in res.detail
 
 
-def test_score_count_unverified_dual_score_recomputable(monkeypatch) -> None:  # noqa: ANN001
-    """双分值可复算：score（含未核验）与 score_verified_only（剔除后）并存。
-    （legacy 回滚通道语义——2026-11-24 起默认严口径。）"""
+def test_score_count_dual_score_retired_mixed_case() -> None:
+    """双分值退役（CountResult.score_verified_only 恒 None，2026-12-01）。
+
+    材料齐全 + 部分材料混合案例一律全额计入（R1），不再计算「剔除后」口径；
+    unverified_counted 只作材料缺口审计计数（纯清单，不驱动暂定/转人工）。
+    """
     from app.engine.objective import score_count
 
-    monkeypatch.setenv("BID_EVAL_CASE_UNVERIFIED_COUNT", "1")
     crit = _perf_crit(verified_cases=[
         {"name": "V", "contract": True, "invoice": True, "acceptance": True,
          "sanitized": "ok"},
@@ -221,10 +197,10 @@ def test_score_count_unverified_dual_score_recomputable(monkeypatch) -> None:  #
          "sanitized": "ok"},
     ])
     res = score_count(crit, crit["params"], BidFacts(text=""))
-    assert res.score == Decimal("4.00")           # 2 个可计 × 2
-    assert res.score_verified_only == Decimal("2.00")  # 剔除未核验后
-    assert res.unverified_counted == 1
-    assert res.conflict is True
+    assert res.score == Decimal("4.00")           # 2 个案例全额计入 × 2
+    assert res.score_verified_only is None        # 双分值退役
+    assert res.unverified_counted == 1            # 缺口仅审计
+    assert res.conflict is False
 
 
 def test_score_count_all_verified_no_dual_score() -> None:
@@ -465,7 +441,11 @@ def test_overlay_social_security_unit_wide_covers_all() -> None:
 
 
 def test_overlay_social_security_annual_report_ignored() -> None:
-    """企业年报公示的'社保信息（企业选择不公示）'不是缴纳证明。"""
+    """企业年报公示的'社保信息（企业选择不公示）'不是缴纳证明 → 全文无社保材料。
+
+    宽口径（2026-12-01）：无社保材料 → social_security=None（未见≠确认缺失），
+    由证据分级闸决定计分，不再全员硬 False。
+    """
     from app.services.scoring_service import _overlay_social_security
 
     pages = [
@@ -473,7 +453,7 @@ def test_overlay_social_security_annual_report_ignored() -> None:
     ]
     cases = [{"person_name": "郑峪嘉", "social_security": True}]
     _overlay_social_security(cases, pages)
-    assert cases[0]["social_security"] is False  # 无真社保材料
+    assert cases[0]["social_security"] is None  # 年报不算缴纳证明 → 无材料 → None
 
 
 def test_overlay_social_security_per_person_list() -> None:
@@ -828,8 +808,12 @@ def test_score_count_mixed_reasons_scores_clean_case() -> None:
     assert result.score == Decimal("1.5")
 
 
-def test_score_count_all_not_in_bid_unresolved_with_breakdown() -> None:
-    """全部 quote_not_in_bid → cases_unverified，detail 带 reason 分解（不再写死"照抄"）。"""
+def test_score_count_all_not_in_bid_technical_no_evidence() -> None:
+    """全部 quote_not_in_bid（定位失败型）→ 终态 0 + technical_no_evidence。
+
+    detail 保留 reason 分解（不再写死"照抄"）；cases_unverified 挂起态退役
+    （R4）——解析故障如实注明（technical_no_evidence），不是「未定分」。
+    """
     from app.engine.objective import score_count
 
     crit = _count_crit(verified_cases=[
@@ -839,12 +823,21 @@ def test_score_count_all_not_in_bid_unresolved_with_breakdown() -> None:
          "acceptance": False, "quote": "长伪造引文乙", "sanitized": "quote_not_in_bid"},
     ])
     result = score_count(crit, crit["params"], _facts())
-    assert result.unresolved == "cases_unverified"
+    assert result.score == Decimal("0")
+    assert result.zero_reason == "technical_no_evidence"
+    assert result.unresolved != "cases_unverified"
+    assert result.conflict is True
     assert "quote_not_in_bid=2" in result.detail
+    assert "未见相关材料与描述" in result.detail
 
 
-def test_score_count_person_scope_overwrites_field_missing() -> None:
-    """person_scope（无 field）：cases_unverified 必须覆盖 field_missing（顺序承重）。"""
+def test_score_count_person_scope_degraded_quote_terminal_zero() -> None:
+    """person_scope（无 field）+ 引文定位失败 → 终态 0，不落 field_missing。
+
+    旧锚「cases_unverified 覆盖 field_missing」的顺序承重由新词表接管：
+    终态理由是 zero_reason=technical_no_evidence（解析故障），unresolved
+    不得停留在 field_missing（计分口径缺失）。
+    """
     from app.engine.objective import score_count
 
     crit = _count_crit(
@@ -855,7 +848,11 @@ def test_score_count_person_scope_overwrites_field_missing() -> None:
         ],
     )
     result = score_count(crit, crit["params"], _facts())
-    assert result.unresolved == "cases_unverified"
+    assert result.score == Decimal("0")
+    assert result.zero_reason == "technical_no_evidence"
+    assert result.unresolved != "field_missing"
+    assert result.conflict is True
+    assert "quote_not_in_bid=1" in result.detail
 
 
 # ---- 三态材料计分（2026-10-21：null 不直接当 0） ---------------------------
@@ -870,17 +867,15 @@ def _perf_crit(**kw) -> dict:
     return base
 
 
-def test_score_count_null_with_contract_counts_and_flags(monkeypatch) -> None:  # noqa: ANN001
-    """发票不可读(None) + 有业主证明/验收 → 计分并标疑问（2026-10-27 语义变更）。
+def test_score_count_null_with_contract_counts_and_flags() -> None:
+    """发票不可读(None) + 有合同/验收 → 计入 + 部分材料标注（R1 宽口径）。
 
-    训练集测试2 人工口径实证：有业主证明/验收的案例照计（发票 OCR 不可见≠缺失），
-    旧「发票 null 硬闸门不计」把 5 家业绩几乎清零。确认缺失（False）仍硬不计。
-    （legacy 回滚通道语义——2026-11-24 起默认严口径剔除，VL 翻案承担“在就
-    要被看到+有据判定”。）
+    训练集测试2 人工口径实证：有业主证明/验收的案例照计（发票 OCR 不可见≠缺失）。
+    2026-12-01 起为默认语义（BID_EVAL_CASE_UNVERIFIED_COUNT 开关已删）：
+    False（确认缺）同样不再剔除，只进 gap 标注——对照案例也全额计入。
     """
     from app.engine.objective import score_count
 
-    monkeypatch.setenv("BID_EVAL_CASE_UNVERIFIED_COUNT", "1")
     crit = _perf_crit(verified_cases=[
         {"name": "A", "contract": True, "invoice": None, "acceptance": True,
          "case_source": "table", "sanitized": "ok"},
@@ -888,11 +883,14 @@ def test_score_count_null_with_contract_counts_and_flags(monkeypatch) -> None:  
          "case_source": "table", "sanitized": "ok"},
     ])
     res = score_count(crit, crit["params"], BidFacts(text=""))
-    assert res.score == Decimal("4.00")  # A（发票不可读+有验收→计并标疑问）+ B
+    assert res.score == Decimal("4.00")  # A（发票不可读→部分材料）+ B（齐全）
     assert res.unresolved is None
-    assert res.conflict is True
+    assert res.zero_reason is None
+    assert res.conflict is False  # 缺口只标注，不制造疑问（R4）
+    assert res.unverified_counted == 1
+    assert "1 个部分材料" in res.detail
 
-    # 对照：发票**确认缺失**（False）仍硬不计
+    # 对照：发票**确认缺失**（False）同样计入（R1：False 不再剔除）
     crit2 = _perf_crit(verified_cases=[
         {"name": "A", "contract": True, "invoice": False, "acceptance": True,
          "case_source": "table", "sanitized": "ok"},
@@ -900,26 +898,12 @@ def test_score_count_null_with_contract_counts_and_flags(monkeypatch) -> None:  
          "case_source": "table", "sanitized": "ok"},
     ])
     res2 = score_count(crit2, crit2["params"], BidFacts(text=""))
-    assert res2.score == Decimal("2.00")
+    assert res2.score == Decimal("4.00")
+    assert res2.unverified_counted == 1
 
 
-def test_score_count_null_without_contract_does_not_count(monkeypatch) -> None:  # noqa: ANN001
-    """回退模式：合同都不可读 → 没有正向依据，不计（防通胀）。"""
-    from app.engine.objective import score_count
-
-    monkeypatch.setenv("BID_EVAL_CASE_UNVERIFIED_COUNT", "0")
-    crit = _perf_crit(verified_cases=[
-        {"name": "A", "contract": None, "invoice": None, "acceptance": None,
-         "case_source": "table", "sanitized": "ok"},
-    ])
-    res = score_count(crit, crit["params"], BidFacts(text=""))
-    assert res.score == Decimal("0")
-    assert res.unresolved is None  # 有 clean case（身份通过），不能整体未定分
-    assert res.conflict is True
-
-
-def test_score_count_false_material_does_not_count() -> None:
-    """确认缺失（False）→ 该案例不计（规则"不全不得分"）。"""
+def test_score_count_false_material_counts_with_gap() -> None:
+    """确认缺失（False）→ 该案例照计（R1 宽口径），只进 gap 标注。"""
     from app.engine.objective import score_count
 
     crit = _perf_crit(verified_cases=[
@@ -929,7 +913,9 @@ def test_score_count_false_material_does_not_count() -> None:
          "case_source": "table", "sanitized": "ok"},
     ])
     res = score_count(crit, crit["params"], BidFacts(text=""))
-    assert res.score == Decimal("2.00")  # 只有 B
+    assert res.score == Decimal("4.00")  # A（部分材料）+ B（齐全）
+    assert res.unverified_counted == 1
+    assert "1 个部分材料" in res.detail
 
 
 def test_score_count_table_cases_capped_at_max() -> None:
@@ -1069,32 +1055,32 @@ def test_sanitize_explicit_scope_wins_over_null_keys():
 # ---- 零分理由 zero_reason（W1-C，2026-10-29）--------------------------------
 # run 60 实证："5 个案例材料页不可读未计"仍记 0——分数维持规则硬口径（不改分
 # 避免拟合），但 0 的性质必须可区分：机器看不见 ≠ 确认不符合。
-def test_score_count_unreadable_drop_zero_reason(monkeypatch) -> None:  # noqa: ANN001
-    """严口径（默认）：点名材料页不可读(None)丢弃 → score=0 +
-    zero_reason="material_unverified"（run158 放水修正）。
+def test_score_count_unreadable_counted_by_description() -> None:
+    """材料页全不可读(None) → 描述兜底全额计入（R2 解析失败不挂起）。
 
-    与 confirmed_absent 分离：不可读可能是扫描件（机器看不见），
-    不是"确认未提供"；落库侧强制 need_human + conflict_flagged，交 VL 翻案/人工。
+    旧「严口径 material_unverified → 0 + 转人工」随开关退役：机器看不见
+    ≠ 确认缺失，有描述即计分并标「仅见描述未见原件」（终态，不挂起）。
     """
     from app.engine.objective import score_count
 
-    monkeypatch.setenv("BID_EVAL_CASE_UNVERIFIED_COUNT", "0")
     crit = _perf_crit(verified_cases=[
         {"name": "A", "contract": None, "invoice": None, "acceptance": None,
          "case_source": "table", "sanitized": "ok"},
     ])
     res = score_count(crit, crit["params"], BidFacts(text=""))
-    assert res.score == Decimal("0")
-    assert res.zero_reason == "material_unverified"
-    assert res.conflict is True
-    assert "严口径不计入" in res.detail
+    assert res.score == Decimal("2.00")
+    assert res.zero_reason is None  # score>0 不携带零分理由
+    case = crit["verified_cases"][0]
+    assert case["evidence_level"] == "description_only"
+    assert "仅见描述未见原件" in case["material_note"]
+    assert res.unverified_counted == 1
 
 
-def test_score_count_confirmed_absent_zero_reason_no_doubt_forcing() -> None:
-    """确认缺失（False）→ score=0 + zero_reason="confirmed_absent"（规则硬口径）。
+def test_score_count_false_gap_no_doubt_forcing() -> None:
+    """确认缺失（False）→ 计入 + 部分材料标注，不带 zero_reason、不制造疑问。
 
-    与 unreadable 的区别：confirmed_absent 是确定性评审结论（材料确认缺失），
-    不需要 unreadable 那档强制转人工（conflict 仍标，但理由分类不同）。
+    旧「False → confirmed_absent 硬口径 0」随 R1 退役（cases 路径不再产生
+    confirmed_absent）；False 只进 gap 标注，unverified_counted 记审计数。
     """
     from app.engine.objective import score_count
 
@@ -1103,8 +1089,12 @@ def test_score_count_confirmed_absent_zero_reason_no_doubt_forcing() -> None:
          "case_source": "table", "sanitized": "ok"},
     ])
     res = score_count(crit, crit["params"], BidFacts(text=""))
-    assert res.score == Decimal("0")
-    assert res.zero_reason == "confirmed_absent"
+    assert res.score == Decimal("2.00")
+    assert res.zero_reason is None
+    assert res.conflict is False
+    case = crit["verified_cases"][0]
+    assert case["evidence_level"] == "partial_material"
+    assert res.unverified_counted == 1
 
 
 def test_score_count_no_facts_zero_reason() -> None:
@@ -1118,11 +1108,12 @@ def test_score_count_no_facts_zero_reason() -> None:
     assert res.zero_reason == "no_facts"
 
 
-def test_score_count_cases_unverified_zero_reason() -> None:
-    """引文全毙（cases_unverified）：定位失败型 → unreadable 转人工（D2）。
+def test_score_count_locate_fail_zero_reason_technical() -> None:
+    """引文定位失败型全毙（quote_not_in_bid）→ 终态 0 +
+    zero_reason=technical_no_evidence（解析故障如实注明，非确认缺失）。
 
-    全部原因为 quote_not_in_bid/quote_too_short（OCR 串行噪声最常见）时，
-    0 分归"机器不可见"而非 no_facts——机器没核上 ≠ 没有材料。
+    旧「cases_unverified/unreadable 挂起转人工」随 R4 退役；机器没核上
+    ≠ 没有材料，但 0 分是终态并带 technical_no_evidence 理由。
     """
     from app.engine.objective import score_count
 
@@ -1132,12 +1123,15 @@ def test_score_count_cases_unverified_zero_reason() -> None:
     ])
     res = score_count(crit, crit["params"], BidFacts(text=""))
     assert res.score == Decimal("0")
-    assert res.unresolved == "cases_unverified"
-    assert res.zero_reason == "unreadable"
+    assert res.zero_reason == "technical_no_evidence"
+    assert res.unresolved != "cases_unverified"
+    assert res.conflict is True
+    assert "quote_not_in_bid=1" in res.detail
 
 
-def test_score_count_cases_unverified_cheat_type_stays_no_facts() -> None:
-    """作弊型全毙（requirement_shadow 等）→ 维持 no_facts（D2 反向守门）。"""
+def test_score_count_cheat_shadow_zero_reason_no_evidence() -> None:
+    """作弊型全毙（requirement_shadow）→ 终态 0 + zero_reason=no_evidence
+    （未见相关材料与描述）——反作弊红线：照抄要求文本无描述证据。"""
     from app.engine.objective import score_count
 
     crit = _count_crit(verified_cases=[
@@ -1146,8 +1140,10 @@ def test_score_count_cases_unverified_cheat_type_stays_no_facts() -> None:
     ])
     res = score_count(crit, crit["params"], BidFacts(text=""))
     assert res.score == Decimal("0")
-    assert res.unresolved == "cases_unverified"
-    assert res.zero_reason == "no_facts"
+    assert res.zero_reason == "no_evidence"
+    assert res.conflict is True
+    assert "requirement_shadow=1" in res.detail
+    assert "未见相关材料与描述" in res.detail
 
 
 def test_score_count_positive_score_has_no_zero_reason() -> None:
@@ -1380,13 +1376,15 @@ def test_count_zero_warn_entry_confirmed_absent文案区分() -> None:
     assert entry["zero_reason"] == "confirmed_absent"
 
 
-# ---- 闸门丢弃分账（D1，2026-10-29）------------------------------------------
-def test_score_count_null_drop_without_strict_marks_unreadable(monkeypatch) -> None:  # noqa: ANN001
-    """严口径（默认）：非严格键（未点名验收）上的 None 丢弃 → material_unverified
-    （旧口径混进 incomplete → confirmed_absent/pass，OCR 没看见伪装成确认缺失）。"""
+# ---- 闸门丢弃分账（D1 → 2026-12-01 宽口径收编）-------------------------------
+def test_score_count_null_drop_counts_by_description() -> None:
+    """非严格键（未点名验收）上的 None → 描述兜底计入（R2 解析失败不挂起）。
+
+    旧「material_unverified → 0 + 转人工」随开关退役：无 True 材料但有描述
+    → description_only 全额计入 + 标注（终态）。
+    """
     from app.engine.objective import score_count
 
-    monkeypatch.setenv("BID_EVAL_CASE_UNVERIFIED_COUNT", "0")
     crit = _perf_crit(
         required_artifacts="合同复印件、发票复印件",  # 未点名验收 → 无 strict 键
         verified_cases=[
@@ -1395,13 +1393,15 @@ def test_score_count_null_drop_without_strict_marks_unreadable(monkeypatch) -> N
         ],
     )
     res = score_count(crit, crit["params"], BidFacts(text=""))
-    assert res.score == Decimal("0")
-    assert res.zero_reason == "material_unverified"
-    assert "不可读" in res.detail
+    assert res.score == Decimal("2.00")
+    assert res.zero_reason is None
+    case = crit["verified_cases"][0]
+    assert case["evidence_level"] == "description_only"
+    assert "仅见描述未见原件" in case["material_note"]
 
 
-def test_score_count_false_drop_stays_confirmed_absent() -> None:
-    """反向守门：纯 False 丢弃仍归 confirmed_absent（D1 不改计分语义）。"""
+def test_score_count_false_drop_counts_by_description() -> None:
+    """全 False（确认缺）丢弃口径退役 → 描述兜底计入（R1），不再落 confirmed_absent。"""
     from app.engine.objective import score_count
 
     crit = _perf_crit(verified_cases=[
@@ -1409,17 +1409,21 @@ def test_score_count_false_drop_stays_confirmed_absent() -> None:
          "sanitized": "ok"},
     ])
     res = score_count(crit, crit["params"], BidFacts(text=""))
-    assert res.score == Decimal("0")
-    assert res.zero_reason == "confirmed_absent"
-    assert "缺证明材料" in res.detail
+    assert res.score == Decimal("2.00")
+    assert res.zero_reason is None  # cases 路径不再产生 confirmed_absent
+    case = crit["verified_cases"][0]
+    assert case["evidence_level"] == "description_only"
+    assert "仅见描述未见原件" in case["material_note"]
 
 
-def test_score_count_mixed_drop_reasons_prefers_unreadable(monkeypatch) -> None:  # noqa: ANN001
-    """严口径（默认）：False 与 None 混合丢弃且总分 0 → 优先 material_unverified
-    （未核验丢弃存在即转人工/VL，不伪装确认缺失）。"""
+def test_score_count_mixed_gaps_all_counted_with_audit() -> None:
+    """False/None 混合缺口 → 全部描述兜底计入（R1/R2），审计计数记缺口个数。
+
+    旧「优先 material_unverified 转人工」随开关退役：混合缺口不再决定
+    zero_reason（score>0 无零分理由），unverified_counted 只进材料完整度清单。
+    """
     from app.engine.objective import score_count
 
-    monkeypatch.setenv("BID_EVAL_CASE_UNVERIFIED_COUNT", "0")
     crit = _perf_crit(verified_cases=[
         {"name": "A", "contract": True, "invoice": True, "acceptance": True,
          "sanitized": "ok"},
@@ -1429,7 +1433,12 @@ def test_score_count_mixed_drop_reasons_prefers_unreadable(monkeypatch) -> None:
          "sanitized": "ok"},
     ])
     res = score_count(crit, crit["params"], BidFacts(text=""))
-    # A 可计 2 分 → score>0 不带 zero_reason；改为只有 B/C（A 材料不全）
+    # A（齐全）+ B/C（仅描述）全部计入 → 3 × 2 = 6
+    assert res.score == Decimal("6.00")
+    assert res.zero_reason is None
+    assert res.unverified_counted == 2
+
+    # 只有 B/C（无材料齐全案例）：仍全额计入，不落 material_unverified
     crit2 = _perf_crit(verified_cases=[
         {"name": "B", "contract": False, "invoice": None, "acceptance": None,
          "sanitized": "ok"},
@@ -1437,9 +1446,10 @@ def test_score_count_mixed_drop_reasons_prefers_unreadable(monkeypatch) -> None:
          "sanitized": "ok"},
     ])
     res2 = score_count(crit2, crit2["params"], BidFacts(text=""))
-    assert res2.score == Decimal("0")
-    assert res2.zero_reason == "material_unverified"
-    assert "1 个缺证明材料" in res2.detail and "1 个案例材料不可读/未绑上" in res2.detail
+    assert res2.score == Decimal("4.00")
+    assert res2.zero_reason is None
+    assert res2.unverified_counted == 2
+    assert "2 个仅见描述未见原件" in res2.detail
 
 
 def test_score_count_type_gate_zero_reason() -> None:
@@ -1577,12 +1587,14 @@ def test_score_count_person_tiers_by_min_count() -> None:
     assert r1.score == Decimal("0")  # 1 个不满足任何档
 
 
-def test_score_count_person_tiers_unverified_double_value(monkeypatch) -> None:  # noqa: ANN001
-    """德勤式：案例材料不可读（None）→ 计入+疑问+双分值（剔除后口径可复算）。
-    （legacy 回滚通道语义——2026-11-24 起默认严口径。）"""
+def test_score_count_person_tiers_partial_material_counted() -> None:
+    """德勤式：案例材料有缺口（experience_proof None）→ 计入命中计数档。
+
+    宽口径（2026-12-01）：部分材料案例照计（R1），档表按计入数命中；
+    双分值退役（score_verified_only=None），unverified_counted 只作缺口审计。
+    """
     from app.engine.objective import score_count
 
-    monkeypatch.setenv("BID_EVAL_CASE_UNVERIFIED_COUNT", "1")
     cases = [
         {"name": "A", "role": "leader", "work_proof": True,
          "experience_proof": None, "social_security": True,
@@ -1599,8 +1611,9 @@ def test_score_count_person_tiers_unverified_double_value(monkeypatch) -> None: 
     )
     r = score_count({**crit, "verified_cases": cases}, crit["params"], BidFacts(text=""))
     assert r.score == Decimal("1")          # 2 个计入命中「≥2」档
-    assert r.unverified_counted == 2        # 全部计入的都是未核验 → need_human
-    assert r.score_verified_only == Decimal("0")  # 剔除后 0 分可复算
+    assert r.unverified_counted == 2        # 全部计入案例都有缺口 → 审计清单
+    assert r.score_verified_only is None    # 双分值退役
+    assert "2 个部分材料" in r.detail
 
 
 def test_required_flags_experience_three_years_and_cert() -> None:
@@ -1637,13 +1650,15 @@ def test_material_count_prompt_cert_proof_contract() -> None:
 
 # --- A1 tier 形状守卫 + A2 零分诚实化（2026-11-04 run79 业绩回归） ------------
 
-def test_score_count_amount_tiers_fall_back_to_per_item(monkeypatch) -> None:  # noqa: ANN001
+def test_score_count_amount_tiers_fall_back_to_per_item() -> None:
     """run79 回归钉死：金额档 tiers（min_amount_yuan 形状）不是计数档——
     查表无命中强制 0 分曾让 4 家「投标人业绩」4→0；必须回退 per_item 线性。
-    （unlinked 计入口径=legacy 回滚通道——2026-11-24 起默认严口径剔除。）"""
+
+    unlinked（材料全 None）案例按描述计入（R1），双分值退役
+    （score_verified_only=None），unverified_counted 只作缺口审计。
+    """
     from app.engine.objective import score_count
 
-    monkeypatch.setenv("BID_EVAL_CASE_UNVERIFIED_COUNT", "1")
     crit = _perf_crit(
         per_item="1",
         max_items="4",
@@ -1662,8 +1677,10 @@ def test_score_count_amount_tiers_fall_back_to_per_item(monkeypatch) -> None:  #
     res = score_count({**crit, "verified_cases": cases}, crit["params"], BidFacts(text=""))
     assert res.score == Decimal("4"), f"金额档不得查计数档表：{res.score} {res.detail}"
     assert res.zero_reason is None
-    assert res.unverified_counted == 1  # unlinked 案例计入并标疑问
-    assert res.score_verified_only == Decimal("3")
+    assert res.conflict is True  # 金额未载明 → 照计 + 落材料完整度清单（不作门槛剔除）
+    assert res.unverified_counted == 1  # unlinked 案例计入并标缺口（纯审计）
+    assert res.score_verified_only is None  # 双分值退役
+    assert "1 个仅见描述未见原件" in res.detail
 
 
 def test_score_count_count_tiers_below_lowest_stays_zero() -> None:
@@ -1681,12 +1698,14 @@ def test_score_count_count_tiers_below_lowest_stays_zero() -> None:
               "quote": "项目0 运维负责人：某人", "sanitized": "ok"}]
     res = score_count({**crit, "verified_cases": cases}, crit["params"], BidFacts(text=""))
     assert res.score == Decimal("0"), "1 个不满足任何计数档（≥2）→ 0 分"
-    assert res.zero_reason == "confirmed_absent"  # 计数有依据的 0
+    assert res.zero_reason == "rule_zero"  # 计数有依据但档位未达（confirmed_absent 退役）
+    assert "计入 1 个" in res.detail  # 案例计入了，只是档表不命中
 
 
-def test_score_count_batch_failure_marks_cases_unverified() -> None:
-    """A2：LLM 案例核验批失败（机器故障）→ cases_unverified，禁止伪装
-    no_facts/confirmed_absent；surviving 案例照计+疑问。"""
+def test_score_count_batch_failure_scores_surviving_cases() -> None:
+    """A2（2026-12-01 终态化）：LLM 案例核验批失败 → surviving 案例照计出分
+    （终态，不挂起 unresolved），detail 注明批失败；0 分时才落
+    technical_no_evidence。"""
     from app.engine.objective import score_count
 
     crit = _perf_crit(verified_cases=[
@@ -1698,30 +1717,32 @@ def test_score_count_batch_failure_marks_cases_unverified() -> None:
     res = score_count(crit, crit["params"], BidFacts(text=""))
     assert res.score == Decimal("2"), "surviving 案例照计"
     assert res.conflict is True
-    assert res.unresolved == "cases_unverified"
+    assert res.unresolved is None  # 终态出分，不挂起
     assert "批失败" in res.detail
     # score>0 不带 zero_reason（既有约定）
     assert res.zero_reason is None
 
 
 def test_score_count_batch_failure_zero_not_confirmed_absent() -> None:
-    """全批失败（无 surviving 案例）：0 分落 cases_unverified，不是确认未提供。"""
+    """全批失败（无 surviving 案例）：0 分落 technical_no_evidence（机器故障），
+    不是确认未提供（confirmed_absent），也不是「没抽到事实」（no_facts）。"""
     from app.engine.objective import score_count
 
     crit = _perf_crit(verified_cases=[])
     crit["case_batches_failed"] = 3
     crit["case_batches_total"] = 3
     # verified_cases 空 + 无 facts → 走 no_facts 路径；批失败存在时必须改判
-    # cases_unverified（诚实细分）。
+    # technical_no_evidence（诚实细分，R4 新词表）。
     res = score_count(crit, crit["params"], BidFacts(text=""))
-    assert res.zero_reason == "cases_unverified", res.zero_reason
+    assert res.score == Decimal("0")
+    assert res.zero_reason == "technical_no_evidence", res.zero_reason
     assert res.zero_reason != "no_facts"
     assert res.zero_reason != "confirmed_absent"
 
 
 def test_score_count_counted_but_zero_not_confirmed_absent() -> None:
     """A2：案例已计入却算出 0（per_item=0 的机器口径问题）——诚实标
-    cases_unverified 转人工，绝不伪装"确认未提供"。"""
+    rule_zero（计分口径问题），绝不伪装"确认未提供"。"""
     from app.engine.objective import score_count
 
     crit = _perf_crit(verified_cases=[
@@ -1732,23 +1753,29 @@ def test_score_count_counted_but_zero_not_confirmed_absent() -> None:
     params = {"field": "performance", "per_item": "0", "max_items": "3"}
     res = score_count({**crit, "verified_cases": crit["verified_cases"]}, params, BidFacts(text=""))
     assert res.score == Decimal("0")
-    assert res.zero_reason == "cases_unverified"
+    assert res.zero_reason == "rule_zero"
     assert res.conflict is True
-    assert "非确认未提供" in res.detail
+    assert "per_item=0" in res.detail
 
 
-def test_score_count_confirmed_missing_with_visible_pages_still_zero(monkeypatch) -> None:  # noqa: ANN001
-    """P0-B（2026-11-28）：给了案例原页≠给了点名材料——三态 False（可读确认缺）
-    不得降级成"未核实计入"（run205 c43 咏数 +4/小河流 +2 放水；人工评语
-    "无验收报告"→0；细则"未提供的不得分"）。legacy 回滚开关开也不行。"""
+def test_score_count_confirmed_missing_counts_by_description() -> None:
+    """R1 宽口径（2026-12-01 取代 P0-B 旧口径）：给了案例原页 + 有描述文字
+    → 全额计入，材料缺口只标注「仅见描述未见原件」。
+
+    run205 c43 时代的「三态 False 不得降级成未核实计入」旧锚已被用户拍板的
+    R1（描述算已提供）取代：work_proof=False 但 quote 描述在 → 计入。
+    """
     from app.engine.objective import score_count
 
-    monkeypatch.setenv("BID_EVAL_CASE_UNVERIFIED_COUNT", "1")
     facts = BidFacts(text="")
     crit = _count_crit(verified_cases=[
         {"name": "A", "role": "member", "work_proof": False,
          "quote": "2023年6月签订合同，金额80万元", "sanitized": "ok", "table_page": 5},
     ])
     result = score_count(crit, crit["params"], facts)
-    assert result.score == Decimal("0")
-    assert result.conflict is True
+    assert result.score == Decimal("1.50")
+    assert result.zero_reason is None
+    case = crit["verified_cases"][0]
+    assert case["evidence_level"] == "description_only"
+    assert "仅见描述未见原件" in case["material_note"]
+    assert result.unverified_counted == 1

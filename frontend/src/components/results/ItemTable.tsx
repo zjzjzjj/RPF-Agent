@@ -13,7 +13,7 @@ interface Props {
 
 const STATE_TAG: Record<string, { color: string; text: string }> = {
   scored: { color: "green", text: "已计分" },
-  missing_final: { color: "orange", text: "未定分" },
+  missing_final: { color: "orange", text: "未完成" },
   veto: { color: "geekblue", text: "否决项" },
   match: { color: "blue", text: "判断项" },
   not_run: { color: "default", text: "未执行" },
@@ -43,11 +43,17 @@ function verdictTag(item: SummaryItem) {
 }
 
 function scoreCell(item: SummaryItem, managed: boolean) {
-  if (item.auto_review?.material_review_pending) return <Tag color="green">自动核验已完成</Tag>;
+  if (item.auto_review?.material_review_pending)
+    return (
+      <span>
+        <b>{item.final ?? "—"}</b>{" "}
+        <Tag color="green" style={{ marginInlineStart: 4 }}>含描述兜底</Tag>
+      </span>
+    );
   if (managed && item.machine_status === "execution_failed") return <Tag color="red">执行失败</Tag>;
   if (item.state === "veto" || item.state === "match") return verdictTag(item);
   if (item.state === "not_run") return <Typography.Text type="secondary">未执行</Typography.Text>;
-  if (item.state === "missing_final") return <Tag color="orange">未定分</Tag>;
+  if (item.state === "missing_final") return <Tag color="orange">未完成</Tag>;
   return <b>{item.final}</b>;
 }
 

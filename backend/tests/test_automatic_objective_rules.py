@@ -125,9 +125,13 @@ def test_managed_amount_cap_keeps_highest_scoring_eligible_cases():
 
 
 @pytest.mark.parametrize("amount", [None, "-1", "NaN", "Infinity"])
-def test_managed_missing_or_invalid_case_amount_cannot_become_a_final_score(amount):
-    with pytest.raises((ValueError, ArithmeticError)):
-        _amount_score([amount])
+def test_managed_missing_or_invalid_case_amount_falls_back_to_highest_tier(amount):
+    """R1/R3（2026-12-01）：金额未载明/非法但案例有描述 → 按最高档计入（偏向给分），
+    理由注明「金额未载明，按最高档计入」，不再是硬失败。"""
+    res = _amount_score([amount])
+    assert res.score > 0
+    assert res.score == _amount_score(["999999999"]).score  # 与充足金额同档（最高档）
+    assert "金额未载明，按最高档计入" in res.detail
 
 
 def test_managed_overlapping_amount_bands_cannot_choose_a_convenient_rate():

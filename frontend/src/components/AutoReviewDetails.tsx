@@ -38,13 +38,13 @@ export default function AutoReviewDetails({ metadata }: { metadata?: AutoReviewM
           <Alert
             type="warning"
             showIcon
-            message="自动核验已完成"
+            message="材料完整度与描述兜底（终态已定分）"
             description={
               <Space direction="vertical" size={4}>
-                {pending.required_materials?.length ? <span>自动核验范围 {pending.required_materials.join("、")}</span> : null}
-                {pending.value != null && <span>自动核验小计 {pending.value} 分</span>}
+                {pending.required_materials?.length ? <span>所需材料/线索：{pending.required_materials.join("、")}</span> : null}
+                {pending.value != null && <span>按已见材料与描述计 {pending.value} 分</span>}
                 {pendingPages.length > 0 && (
-                  <span>候选原页 {pendingPages.map((page) => `文件 #${page.document_id} 第 ${page.page_no} 页`).join("、")}</span>
+                  <span>相关原页 {pendingPages.map((page) => `文件 #${page.document_id} 第 ${page.page_no} 页`).join("、")}</span>
                 )}
               </Space>
             }

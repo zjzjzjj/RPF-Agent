@@ -109,7 +109,7 @@ export default function ItemReasonDrawer({ pid, item, open, onClose, managed = f
                 type="warning"
                 showIcon
                 message="AI 理由未解锁（防锚定）"
-                description="该项尚未定分。请先到证据核验页给出独立分数并解锁，再回来看 AI 建议与理由——避免先看建议影响评审独立性。"
+                description="该项尚未出分。请先到证据核验页给出独立分数并解锁，再回来看 AI 建议与理由——避免先看建议影响评审独立性。"
               />
             ) : reason?.ai_reasoning ? (
               <>

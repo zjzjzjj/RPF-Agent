@@ -836,7 +836,7 @@ export const CATEGORY_ORDER = [
 ] as const;
 
 export const REVIEW_STATUS_LABELS: Record<string, string> = {
-  pending: "待复核",
+  pending: "待确认",
   ai_suggested: "AI 已建议",
   human_confirmed: "已确认",
   human_overridden: "已改分",
@@ -851,7 +851,7 @@ export const MACHINE_STATUS_LABELS: Record<string, string> = {
   concern: "存疑",
   not_deeply_reviewed: "未深评",
   recommend_reject: "建议否决",
-  need_human: "待人工",
+  need_human: "存疑",
   conflict_flagged: "冲突",
   unverifiable: "现有材料无法证实",
   execution_failed: "执行失败",

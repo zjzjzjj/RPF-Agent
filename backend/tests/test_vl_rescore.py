@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
-"""facts→score_count 重算适配器契约测试（2026-11-25 翻案通道收口）。
+"""facts→score_count 重算适配器契约测试（2026-11-25 翻案通道收口 → 2026-12-01 宽口径）。
 
 红线锁定：owner_proof/业主证明绝不映射 work_proof；cert_section_present 三态
 直传（盲态 None 不得压成 False 清零）；type_eligible 恒 bool 不 raise；
-确认缺判 0 不放宽（zero_reason 透传）；无法构造 → None（安全态）。
+宽口径 R1-R4（2026-12-01）：材料缺口/确认缺（False）只作完整度标注不剔除，
+描述即计入并标「仅见描述未见原件」，0 分必须带终态 zero_reason；
+无法构造 → None（安全态）。
 """
 from __future__ import annotations
 
@@ -193,35 +195,49 @@ def test_rescore_person_cases_scores_with_full_chain() -> None:
     assert res.zero_reason is None
 
 
-def test_rescore_person_missing_work_proof_zero() -> None:
-    """红线：业绩证明缺（含仅业主证明）→ 案例不计，绝不放水。"""
+def test_rescore_person_missing_work_proof_scores_with_description_annotation() -> None:
+    """宽口径 R1（2026-12-01）：业绩证明缺（含仅业主证明）但案例有描述 →
+    全额计入并标「仅见描述未见原件」，不再判 0。"""
     inv = _person_case_inv(person_states={"work_proof": None,
                                           "experience_proof": None,
                                           "social_security": None})
     inv.contracts[0].materials["owner_proof"] = [5]
     res = rescore_from_merged_facts(CRIT_PERSON, inv)
     assert res is not None
-    assert res.score == 0, f"work_proof 无正向证据不得计分：{res.detail}"
+    assert res.score == Decimal("2.00"), f"描述证据宽口径计入：{res.detail}"
+    assert "仅见描述未见原件" in res.detail, res.detail
+    assert res.zero_reason is None
+    assert res.verdict == "pass"
+    assert res.facts["score_verified_only"] is None, "双分值退役"
+    assert res.facts["unverified_score_included"] is True, "缺口只进审计"
 
 
-def test_rescore_person_partial_chain_is_not_finalized() -> None:
-    """人员案例必须逐人闭合经验证明和社保，线索不能替代最终证明。"""
+def test_rescore_person_partial_chain_scores_with_material_note() -> None:
+    """宽口径：部分材料（仅 work_proof 齐）→ 全额计入 +「部分材料」标注，
+    不再因经验证明/社保未闭合挂起归零。"""
     inv = _person_case_inv(person_states={"work_proof": True,
                                           "experience_proof": None,
                                           "social_security": None})
     res = rescore_from_merged_facts(CRIT_PERSON, inv)
     assert res is not None
-    assert res.score == 0, res.detail
+    assert res.score == Decimal("2.00"), res.detail
+    assert "部分材料" in res.detail, res.detail
+    assert res.zero_reason is None
+    assert res.verdict == "pass"
+    assert res.facts["unverified_score_included"] is True
 
 
-def test_rescore_person_confirmed_missing_still_blocks() -> None:
-    """红线：可读确认缺（False）不放宽——确认缺判 0 不放宽。"""
+def test_rescore_person_confirmed_missing_only_annotates() -> None:
+    """宽口径 R1：确认缺（False）不再阻计——只进 gap 标注（部分材料），照常全额计入。"""
     inv = _person_case_inv(person_states={"work_proof": True,
                                           "experience_proof": True,
                                           "social_security": False})
     res = rescore_from_merged_facts(CRIT_PERSON, inv)
     assert res is not None
-    assert res.score == 0, f"确认缺（False）必须阻计：{res.detail}"
+    assert res.score == Decimal("2.00"), f"确认缺只标注不阻计：{res.detail}"
+    assert "部分材料" in res.detail, res.detail
+    assert res.zero_reason is None
+    assert res.verdict == "pass"
 
 
 def test_rescore_onsite_member_proof_is_bound_to_each_person_and_capped():
@@ -243,10 +259,18 @@ def test_rescore_onsite_member_proof_is_bound_to_each_person_and_capped():
     people[2].social_months = 12
     assert rescore_from_merged_facts(criterion, inventory).score == Decimal("6")
     stamped_rule = {**criterion, "required_evidence": criterion["required_evidence"] + "业绩证明复印件加盖公章。"}
-    assert rescore_from_merged_facts(stamped_rule, inventory).score == 0
+    # 宽口径：缺盖章 → work_proof 降 None，但其余链（姓名体现/社保）在 + 描述
+    # 证据 → 部分材料照常全额计入并标注，不再整体清零。
+    stamped = rescore_from_merged_facts(stamped_rule, inventory)
+    assert stamped is not None
+    assert stamped.score == Decimal("6"), f"缺盖章只标注不阻计：{stamped.detail}"
+    assert "部分材料" in stamped.detail, stamped.detail
     for record in records:
         record.materials_state["seal"] = True
-    assert rescore_from_merged_facts(stamped_rule, inventory).score == Decimal("6")
+    sealed = rescore_from_merged_facts(stamped_rule, inventory)
+    assert sealed is not None
+    assert sealed.score == Decimal("6")
+    assert "材料齐全" in sealed.detail, sealed.detail
 
 
 def test_person_section_count_does_not_attach_unlinked_contracts() -> None:

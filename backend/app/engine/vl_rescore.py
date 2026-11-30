@@ -281,11 +281,15 @@ def _case_from_record(rec, inventory: MaterialInventory,
             if role:
                 case["role"] = role
                 break
-    # 类型闸：managed 强校验要求 bool（L1541 raise）——None→True 保留+疑问注记
+    # 类型闸（2026-12-01 R3 偏向给分）：None（无法确认）→ True 按类似项目
+    # 计入 + 裁量注记；False（明确非同类）保持剔除（规则结论）。
     tstate = documented_project_type_state(rec.project_type, rec.name, factor_text)
-    case["type_eligible"] = bool(tstate) if person is not None else (
-        True if tstate is None else bool(tstate)
-    )
+    if tstate is None:
+        case["type_eligible"] = True
+        case["discretion_note"] = str(case.get("discretion_note") or "") + \
+            "项目类型无法机器确认，按类似运维项目计入；"
+    else:
+        case["type_eligible"] = bool(tstate)
     # 人员材料三态：VL person_states 起点（overlay 稍后只升不降并入）
     if person is None:
         for vl_key, case_key in _PERSON_STATE_MAP:

@@ -57,11 +57,11 @@ CATEGORY_LABELS = {
 }
 
 REVIEW_LABELS = {
-    "pending": "待复核",
-    "ai_suggested": "AI 已建议（待人工确认）",
-    "human_confirmed": "已人工确认",
-    "human_overridden": "已人工改分",
-    "conflict_flagged": "冲突待裁决",
+    "pending": "待确认",
+    "ai_suggested": "AI 已建议",
+    "human_confirmed": "已确认",
+    "human_overridden": "已改分",
+    "conflict_flagged": "存在冲突（依据见理由）",
     "not_applicable": "不适用",
     "auto_confirmed": "已自动裁决（LLM 带原文证据）",
 }
@@ -183,19 +183,19 @@ QUESTION_KINDS: dict[str, dict[str, str]] = {
     "count_field_unresolved": {
         "severity": "high",
         "label": "计分口径未确定",
-        "action": "该计数项未给出计数口径（数业绩还是数证书），已按 0 分计入总分并标疑问。"
+        "action": "该计数项未给出计数口径（数业绩还是数证书），已按 0 分计入总分。"
                   "请在规则包中补全该项的计数字段后重跑；如系口径缺失，当前 0 分不代表投标人实际水平。",
     },
     "count_no_facts": {
         "severity": "medium",
         "label": "未提取到计数事实",
-        "action": "投标文件中未提取到业绩/证书清单，已按 0 分计入总分并标疑问。"
+        "action": "投标文件中未见相关业绩/证书材料与描述，已按 0 分计入总分（终态）。"
                   "请人工翻阅原件核对；如确有条目，可补录后重跑。",
     },
     "count_cases_unverified": {
         "severity": "medium",
         "label": "案例核验未完成",
-        "action": "LLM 案例核验批失败/未产出（机器故障，非确认缺失）。"
+        "action": "LLM 案例核验批失败/未产出（机器故障，非确认缺失），已按已见材料与描述计入。"
                   "已按现有证据计入并标疑问；建议重跑该格，或人工翻阅原件核对业绩清单后改分。",
     },
     "needs_judgment": {
@@ -205,7 +205,7 @@ QUESTION_KINDS: dict[str, dict[str, str]] = {
     },
     "veto_needs_judgment": {
         "severity": "high",
-        "label": "AI 存疑·待评标委员会认定（不自动否决）",
+        "label": "AI 存疑·建议否决（需人工确认，不自动否决）",
         "action": "AI 无法从文本确认该条款（扫描件/签章/声明类，文本通道不可见），"
                   "已标疑问；投标文件不作否决，请评标委员会翻阅原件认定。",
     },
@@ -216,14 +216,13 @@ QUESTION_KINDS: dict[str, dict[str, str]] = {
     },
     "no_score": {
         "severity": "medium",
-        "label": "尚未定分",
-        "action": "补录分值；未定分项不计入总分",
+        "label": "未出分",
+        "action": "该项未出分，不计入总分",
     },
     "machine_fallback": {
         "severity": "high",
-        "label": "兜底分（非评审结论）",
-        "action": "机器故障/无有效输出，已按零未定分政策给定兜底暂定分并计入总分。"
-                  "兜底分不是评审结论——请人工核看原件后改分，或重跑该格。",
+        "label": "按已见材料与描述计入",
+        "action": "自动核验受限，已按已见材料与描述计入总分（终态）；材料缺口见描述兜底清单。",
     },
     "batch_confirmable": {
         "severity": "low",
@@ -520,8 +519,8 @@ def _build_automatic_questions(run, rows: list, automation: dict, completed: set
             if key in completed and not material_pending:
                 continue
             failed = meta.get("state") == "failed"
-            label = "自动核验已完成" if material_pending else "技术故障" if failed else "自动评审已完成"
-            action = ("查看自动核验结果" if material_pending
+            label = "按已见材料与描述计入（含描述兜底）" if material_pending else "技术故障" if failed else "自动评审已完成"
+            action = ("查看计分依据与材料完整度" if material_pending
                       else "查看自动评审结果")
             question = {
                 "kind": ("material_review_pending" if material_pending
@@ -529,7 +528,7 @@ def _build_automatic_questions(run, rows: list, automation: dict, completed: set
                 "severity": "high" if failed else "medium",
                 "label": label,
                 "action": action,
-                "machine_message": ("自动核验已完成，已按当前材料形成最终结果" if material_pending else str(meta.get("error") or (score.ai_reasoning if score else "尚未产生评审记录") or "自动评审已完成")),
+                "machine_message": ("已按已见材料与描述形成终态结果（材料完整度见清单）" if material_pending else str(meta.get("error") or (score.ai_reasoning if score else "尚未产生评审记录") or "自动评审已完成")),
                 "bidder": bidder.get("name") or str(bidder["id"]),
                 "bidder_id": key[0], "score_id": score.id if score else None,
                 "code": crit.get("code"), "criterion": crit.get("name"),
@@ -543,7 +542,9 @@ def _build_automatic_questions(run, rows: list, automation: dict, completed: set
                 "material_review_pending": material_pending,
                 "evidence_status": score.evidence_status if score else "none",
                 "source_page": crit.get("source_page"), "source_quote": crit.get("source_quote"),
-                "blocks_final": True,
+                # R4（2026-12-01）：终态描述兜底格不阻塞报告定稿；
+                # 缺记录/未完成/执行失败仍阻塞（未出分的格必须补跑）。
+                "blocks_final": not bool(material_pending),
             }
             questions.append(question)
             group = grouped.setdefault(key[1], {
@@ -636,7 +637,7 @@ def _build_report_unsafe(project_id: str, run_id: int | None = None) -> dict:
             frozen = frozen_criteria.get(crit.id, {}) if automated else {}
             auto_review = public_auto_review(score) if automated else None
             material_pending = (auto_review or {}).get("material_review_pending")
-            cell_completed = (bidder.id, crit.id) in completed and not material_pending
+            cell_completed = (bidder.id, crit.id) in completed
             entry = bidders_detail.setdefault(
                 bidder.id,
                 {"bidder_id": bidder.id, "name": ranking_by_bidder.get(bidder.id, {}).get("bidder_name", bidder.name),
@@ -666,7 +667,7 @@ def _build_report_unsafe(project_id: str, run_id: int | None = None) -> dict:
                     if (score.ai_suggested_score is not None and score.ai_revealed_at is not None)
                     else None,
                     "ai_revealed": score.ai_revealed_at is not None,
-                    "review_status": ("自动核验已完成" if material_pending else "自动评审完成" if cell_completed else
+                    "review_status": ("自动评审完成（含描述兜底）" if material_pending else "自动评审完成" if cell_completed else
                                       "评审执行失败" if (auto_review or {}).get("state") == "failed" else
                                       "自动评审未完成") if automated else REVIEW_LABELS.get(score.review_status, score.review_status),
                     "evaluator_actor": score.evaluator_actor,
@@ -724,7 +725,7 @@ def _build_report_unsafe(project_id: str, run_id: int | None = None) -> dict:
                              "自动评审已完成"
                              if report_status == "partial" and automation.get("material_pending") else
                              "自动评审已完成" if report_status == "partial" else
-                             "自动评审未完成" if automation is not None else "报告草稿（待复核）"),
+                             "自动评审未完成" if automation is not None else "报告草稿（待确认）"),
             "progress": progress,
             "automatic_method": (
                 QUALIFICATION_LIGHT_METHOD if (run.config_json or {}).get("qualification_mode") == "light"
@@ -807,8 +808,8 @@ MACHINE_VERDICT_LABELS = {
     "execution_failed": "评审执行失败",
     "pass": "通过",
     "recommend_reject": "建议否决",
-    "need_human": "待人工判定",
-    "conflict_flagged": "冲突待裁决",
+    "need_human": "存疑",
+    "conflict_flagged": "存在冲突（依据见理由）",
     "fail": "不通过",
     "unknown": "无法自动判定",
 }
@@ -937,9 +938,8 @@ def _build_formal_report_unsafe(project_id: str, run_id: int | None = None) -> d
             if entry is None:
                 continue
             score = entry[0]
-            # P0-1：故障兜底暂定分不是评审结论，不进合计（与 ranking 同口径）。
-            if (crit.score_type != "subjective" and score.final_score is not None
-                    and not _is_provisional_fallback(score)):
+            # R4（2026-12-01）：描述兜底格是终态已定分，计入合计（与 ranking 同口径）。
+            if crit.score_type != "subjective" and score.final_score is not None:
                 base += Decimal(str(score.final_score))
             if crit.category == "price":
                 for w in score.warnings_json or []:
@@ -1370,7 +1370,7 @@ def render_docx(report: dict) -> bytes:
         final_cell = r["final"] or "-"
         # P0-1：含故障兜底暂定格时标注不完整，并给含暂定合计双分值。
         if r.get("incomplete") and r.get("provisional_total"):
-            final_cell += f"（不完整；含暂定 {r['provisional_total']}）"
+            final_cell += "（含未完成项）"
         marks = ""
         if automated and r.get("has_noncompliance"):
             marks += "（存在不符合结论）"
@@ -1394,13 +1394,13 @@ def render_docx(report: dict) -> bytes:
         )
     table(headers, rows)
     if any(r.get("incomplete") for r in report["summary_rows"]):
-        para("注：带「不完整」标注的投标人尚有未定分格（零未定分政策下的异常态）；"
-             "兜底暂定分格已计入总分（非评审结论，见下方兜底分清单），人工改分后可重新汇总。")
+        para("注：带「不完整」标注的投标人尚有未完成项；按已见材料与描述计入的格已计入总分"
+             "（材料完整度见下方描述兜底清单）。")
     if any(r.get("rank") is None and r.get("reference_rank") is not None
            for r in report["summary_rows"]):
         # 包B：正式名次未发布时的参考名次口径声明（陈列序≠发布名次）。
-        para("注：表中「参考第N名」为按当前已完成分数（含暂定分/未完成项）的排序位次，"
-             "仅供人工定位，不构成评审结论；正式名次待补评或人工改分后发布。")
+        para("注：表中「参考第N名」为按当前已完成分数（含未完成项）的排序位次，"
+             "仅供定位，不构成评审结论；正式名次待运行定稿后发布。")
     heading("三、" + report["review_notes_title"], 1)
     if not report["review_notes"]:
         para(report["no_review_notes"])
@@ -1411,16 +1411,15 @@ def render_docx(report: dict) -> bytes:
                  + (f"，得 {it['final']} 分" if it["final"] is not None else "")
                  + f"。依据：{it['reason']}")
     if report.get("fallback_scores"):
-        para("以下记录含故障兜底标记，不构成有效最终分；恢复后继续自动评审。" if automated else
-             "兜底分清单（非评审结论）：以下格为全自动模式最低档兜底或机器未抽到事实的 "
-             "0 分，已按零未定分政策计入总分，请人工核看原件后改分或重跑：")
+        para("材料完整度/描述兜底清单：以下格按已见材料与描述计入（终态已定分并计入总分），"
+             "材料缺口与描述兜底情况列示，供抽查复核：")
         for f in report["fallback_scores"]:
             if f["kind"] == "reading_incomplete":
                 # P0-3：读取故障待补读——既不是评审结论也不是材料缺失；
                 # 零未定分（2026-11-24）：按兜底暂定分计入总分待补读翻案。
-                para(f"　· {f['bidder']}：{f['criterion']}（读取故障待补读，"
-                     f"按兜底暂定 {f.get('final_score')} 分计入总分；"
-                     f"{f.get('machine_message') or '须补读原页图像后重评'}）")
+                para(f"　· {f['bidder']}：{f['criterion']}（读取故障，"
+                     f"按已见材料与描述计 {f.get('final_score')} 分计入总分；"
+                     f"{f.get('machine_message') or '原页读取未完成'}）")
             elif f.get("final_score") is None:
                 # 已定格未定分族（reading_incomplete 之外：presence_unverified /
                 # sample_volume_unverified / value_extraction_unresolved）——
@@ -1428,10 +1427,10 @@ def render_docx(report: dict) -> bytes:
                 kind_label = {
                     "presence_unverified": "材料存在性已按当前材料自动核验",
                     "sample_volume_unverified": "样品数量已按当前材料自动核验",
-                    "value_extraction_unresolved": "承诺字段抽取未果，暂定待人工",
+                    "value_extraction_unresolved": "承诺字段抽取未果，按 0 分计入",
                 }.get(f["kind"], f["kind"])
                 msg = f.get("machine_message")
-                para(f"　· {f['bidder']}：{f['criterion']}（{kind_label}，未定分"
+                para(f"　· {f['bidder']}：{f['criterion']}（{kind_label}，未出分"
                      + (f"；{msg}" if msg else "") + "）")
             else:
                 para(f"　· {f['bidder']}：{f['criterion']}（当前 {f['final_score']} 分，"
@@ -1448,8 +1447,7 @@ def render_docx(report: dict) -> bytes:
              "以上排序为 AI 辅助评审结果，须评标委员会确认后生效。")
     elif any(r.get("incomplete") for r in report["summary_rows"]):
         # 零未定分（2026-11-24 拍板）后仅 missing_final（异常态）才会走到这里。
-        para("因存在未定分格（零未定分政策下的异常态，见兜底分清单），"
-             "总分不完整，暂不推荐中标候选人；补评或人工改分后重新汇总排名。")
+        para("因存在未完成项，总分不完整，暂不推荐中标候选人；补齐后重新汇总排名。")
     doc.add_page_break()
 
     # 附表 A1 资格 / A2 符合性
@@ -1460,7 +1458,7 @@ def render_docx(report: dict) -> bytes:
         heading(f"附表 {tname}", 1)
         if report.get("qualification_mode") == "light":
             para("本表为轻量预检结论：二值否决点筛查（通过=未发现确定性否决点，不等于确认符合；"
-                 "存疑=发现确定性不符事实、建议否决，需人工确认；2026-11-23 起，"
+                 "存疑=发现确定性不符事实、建议否决（需人工确认）；2026-11-23 起，"
                  "此前运行为通过/建议否决/存疑三态），仅作报告提示，不阻断计分、排名与价格基准价；"
                  "按项汇总的每家资格建议见汇总表标注。")
         for row in tab["rows"]:

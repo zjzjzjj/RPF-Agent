@@ -56,8 +56,8 @@
   {% else %}
   <p>尚有 <b>{{ progress.open }}</b> 项评分未经人工处置，其中 <b>{{ progress.blocking }}</b> 项为需优先裁决事项
      （建议否决、判定冲突、证据未核验）。</p>
-  <p>草稿中的排名与总分为<b>暂定值</b>：未定分项不计入总分，建议否决者仍参与排名仅供交叉验证。
-     人工复核完成后，从同一入口重新生成即为<b>定稿报告</b>，草稿与定稿共用同一规则版本哈希，可逐项对照。</p>
+  <p>草稿中的排名与总分以当前已出分项汇总：未完成项不计入总分，建议否决者仍参与排名仅供交叉验证。
+     评审完成后，从同一入口重新生成即为<b>定稿报告</b>，草稿与定稿共用同一规则版本哈希，可逐项对照。
   <p class="muted">疑问逐条列于「三、疑问清单」。</p>
   {% endif %}
 </div>
@@ -93,7 +93,7 @@
     <td>{{ row.rank if row.rank is not none else "未发布" }}</td>
     <td>{{ row.bidder_name }}</td>
     <td>{{ row.bid_price or "—" }}</td>
-    <td><b>{{ row.total }}</b>{% if row.missing_final %}<span class="warn tag">部分未定分</span>{% endif %}</td>
+    <td><b>{{ row.total }}</b>{% if row.missing_final %}<span class="warn tag">部分未完成</span>{% endif %}</td>
     <td>{{ row.price_score or "—" }}</td>
     <td>{{ row.tech_total }}</td>
     <td>{{ row.commercial_total }}</td>
@@ -124,7 +124,7 @@
       {% if item.is_verdict %}
         {{ (item.verdict if item.auto_completed else "自动评审未完成") if run.automation else item.machine_status or "—" }}
       {% else %}
-        {{ item.final_score if item.final_score is not none else "未定分" }}
+        {{ item.final_score if item.final_score is not none else "未完成" }}
         {% if item.max_score %} / {{ item.max_score }}{% endif %}
         {% if item.ai_suggested_score %}<div class="muted">AI 建议 {{ item.ai_suggested_score }}</div>
         {% elif item.ai_revealed %}<div class="muted">AI 未给出建议分</div>
@@ -174,7 +174,7 @@
 </table>
 {% endfor %}
 
-<h2>三、{{ "自动评审未完成项" if run.automation else "疑问清单（待人工处置）" }}</h2>
+<h2>三、{{ "自动评审未完成项" if run.automation else "疑问清单" }}</h2>
 {% if not open_questions %}
 <div class="notice" style="background:#f6ffed;border-color:#b7eb8f">{% if run.automation %}{% if progress.open == 0 %}全部应评条款已形成有效终态。{% if status == "draft" %}运行尚未成功结束，正式报告暂不可发布。{% endif %}{% else %}尚有 {{ progress.open }} 项自动评审未完成，正式报告暂不可发布。{% endif %}{% else %}无疑问项——全部评分已人工处置。{% endif %}</div>
 {% else %}
@@ -222,7 +222,7 @@
       {{ q.review_status }}
       {% if q.final_score is not none %}<div class="muted">当前分 {{ q.final_score }}</div>
       {% elif q.is_verdict %}<div class="muted">判定项（结论见评审明细）</div>
-      {% else %}<div class="muted">未定分</div>{% endif %}
+      {% else %}<div class="muted">未完成</div>{% endif %}
       {% if q.evidence_status != "verified" %}<div class="muted">证据：{{ q.evidence_status }}</div>{% endif %}
     </td>
     <td>
@@ -236,17 +236,17 @@
 {% endif %}
 
 {% if fallback_scores %}
-<h2>三（附）、兜底分清单（非评审结论）</h2>
+<h2>三（附）、材料完整度/描述兜底清单</h2>
 <div class="notice" style="background:#fff7e6;border-color:#ffd591">
   {% if run.automation %}
-  以下记录含故障兜底标记，已按零未定分政策计入总分但<b>非评审结论</b>；请人工复核改分，或恢复后重跑该格。
+  以下记录为按<b>已见材料与描述计入</b>的评分格（终态已定分并计入总分），材料缺口与描述兜底情况逐条列示，供抽查复核。
   {% else %}
-  以下格的分数是全自动模式的<b>兜底暂定分</b>（最低档或 0 分）或「机器没抽到事实」的兜底分——
-  已按零未定分政策计入总分，但<b>非评审结论</b>。请人工核看原件后改分，或重跑该格。
+  以下格的分数按<b>已见材料与描述计入</b>（描述兜底）或「未见相关材料与描述」的终态 0 分——
+  已计入总分，材料缺口逐条列示，供抽查复核。
   {% endif %}
 </div>
 <table>
-  <tr><th>投标人</th><th>评分项</th><th>当前分</th><th>兜底类型</th><th>机器说明</th></tr>
+  <tr><th>投标人</th><th>评分项</th><th>当前分</th><th>计入类型</th><th>机器说明</th></tr>
   {% for f in fallback_scores %}
   <tr>
     <td>{{ f.bidder }}</td>

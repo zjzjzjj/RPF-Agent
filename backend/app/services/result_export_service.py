@@ -32,12 +32,14 @@ def export_results_csv(run_id: int) -> str:
             select(ScoreRecord).where(ScoreRecord.run_id == run_id)
         ).scalars()}
         valid = completed_keys(run_id)
+        from app.services.automation_service import technical_fallback_kind as _tfk
+        fallback_n = sum(1 for r in records.values() if _tfk(r))
         output = io.StringIO(newline="")
         writer = csv.writer(output)
         writer.writerow(["评分运行", run_id, "运行状态", run.status, "已评分项", state["completed"],
-                         "自动核验已完成", state["material_pending"], "故障项", state["failed"],
-                         "未执行项", state["remaining"] - state["failed"] - state["material_pending"]])
-        writer.writerow(["说明", "合计为已评分小计。待处理条目的详情见下表。"])
+                         "描述兜底项", fallback_n, "故障项", state["failed"],
+                         "未执行项", state["remaining"] - state["failed"]])
+        writer.writerow(["说明", "合计为已评分小计。描述兜底与材料完整度详情见下表。"])
         writer.writerow([])
         writer.writerow(["投标人", "已评分小计", "已定分项", "应计分项", "评分覆盖率", "故障项"])
         for bidder in manifest["bidders"]:
@@ -62,10 +64,9 @@ def export_results_csv(run_id: int) -> str:
                 key = (int(bidder["id"]), int(criterion["id"]))
                 row = records.get(key)
                 meta = ((row.ai_raw_json or {}).get("auto_review") or {}) if row else {}
-                pending_material = material_review_pending(row)
-                completed = key in valid and not pending_material
+                completed = key in valid
                 status = (
-                    "自动核验已完成" if pending_material else "已完成" if completed
+                    "已完成" if completed
                     else "故障跳过" if meta.get("state") == "failed" and state["failure_policy"] == "continue"
                     else "执行失败" if meta.get("state") == "failed" else "未完成"
                 )
@@ -77,6 +78,6 @@ def export_results_csv(run_id: int) -> str:
                 writer.writerow([_text(bidder["name"]), _text(criterion.get("code")), _text(criterion.get("name")),
                                  criterion.get("max_score"), str(settled_fallback_score(row) or row.final_score) if completed and (settled_fallback_score(row) is not None or row.final_score is not None) else "",
                                  labels.get(row.machine_status, row.machine_status) if completed else "", status,
-                                 _text((row.ai_reasoning if completed or pending_material else meta.get("error"))
+                                 _text((row.ai_reasoning if completed else meta.get("error"))
                                        if row else "尚未执行")])
         return "\ufeff" + output.getvalue()

@@ -61,7 +61,7 @@ export default function ReportPanel({ report, error, managed = false }: Props) {
           <Card size="small" title="资格与符合性审核口径">
             <Space direction="vertical" size={4}>
               <div>
-                资格与符合性采用确定性预检 + 每家一次轻量快审，做否决点筛查：每条给出通过/存疑二值结论——通过表示未发现确定性否决点（不等于确认符合），存疑表示发现确定性不符事实、建议否决，需人工确认。建议否决仅来自事实矛盾型确定性预检不符或带逐字反面引文且经本地核验的快审结论；材料缺失/不可读/签章类事项一律不作为否决依据。
+                资格与符合性采用确定性预检 + 每家一次轻量快审，做否决点筛查：每条给出通过/存疑二值结论——通过表示未发现确定性否决点（不等于确认符合），存疑表示发现确定性不符事实、建议否决（需人工确认）。建议否决仅来自事实矛盾型确定性预检不符或带逐字反面引文且经本地核验的快审结论；材料缺失/不可读/签章类事项一律不作为否决依据。
               </div>
               <div>结论仅作报告提示，不阻断计分、排名与价格基准价。</div>
             </Space>
@@ -96,7 +96,7 @@ export default function ReportPanel({ report, error, managed = false }: Props) {
           message={`本报告为草稿，尚有 ${report.progress.open} 项未定稿处置（其中 ${report.progress.blocking} 项需优先裁决）`}
           description={
             <div>
-              草稿中的排名与总分为<b>暂定值</b>：未定分项不计入总分，建议否决者仍参与排名仅供交叉验证。
+              草稿中的排名与总分以当前已出分项汇总：未完成项不计入总分，建议否决者仍参与排名仅供交叉验证。
               逐项处置完成后即为<b>定稿</b>，两者共用同一规则版本哈希，可逐项对照。
             </div>
           }
@@ -194,7 +194,7 @@ export default function ReportPanel({ report, error, managed = false }: Props) {
                           ? `（当前 ${b.final_score}）`
                           : g.is_verdict
                             ? "（判定项，结论见评审明细）"
-                            : "（未定分）"}
+                            : "（未完成）"}
                       </div>
                     ))}
                   </div>
@@ -258,7 +258,7 @@ export default function ReportPanel({ report, error, managed = false }: Props) {
                         ? `当前分 ${q.final_score}`
                         : q.is_verdict
                           ? "判定项（结论见评审明细）"
-                          : "未定分"}
+                          : "未完成"}
                     </div>
                   </div>
                 ),
@@ -280,7 +280,7 @@ export default function ReportPanel({ report, error, managed = false }: Props) {
       )}
 
       {mediumQuestions.length > 0 && (
-        <Card size="small" title={`需人工核对（${mediumQuestions.length} 项）`} style={{ marginBottom: 12 }}>
+        <Card size="small" title={`建议核对（${mediumQuestions.length} 项）`} style={{ marginBottom: 12 }}>
           <Table<OpenQuestion>
             size="small"
             rowKey={(q) => `${q.kind}-${q.score_id}`}
@@ -339,7 +339,7 @@ export default function ReportPanel({ report, error, managed = false }: Props) {
           <div>· 报告先出草稿、把疑问逐条标出；处置完成后从同一入口刷新即为定稿。</div>
           <div>· 总分与并列名次由纯代码计算：取整后比较，依次适用「报价低 → 技术分高 → 商务分高 → 名称序」。</div>
           <div>· 建议否决/已否决的投标人仍参与排名，用于交叉验证；其名次以「否决」标签单独标识。</div>
-          <div>· 存在未定分项的投标人总分不完整，报告中如实标注，不得作为定标依据。</div>
+          <div>· 存在未完成项的投标人总分不完整，报告中如实标注。</div>
           <div>· 报告包含每个评分项的最终分值、复核状态、规则版本哈希与操作留痕，可用于答复质疑。</div>
         </Space>
       </Card>

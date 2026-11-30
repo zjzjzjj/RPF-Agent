@@ -122,7 +122,7 @@ def _price_cells(run_id):
 
 
 def test_gate_reads_settled_fallback_scores(app_env):
-    """收尾兜底暂定分（已定格）必须进门槛：甲暂定 0 < 32.2 → 剔出基准；不再按'未剔除'跳过门槛。"""
+    """收尾兜底终态分（已定格）必须进门槛：甲兜底 0 < 32.2 → 剔出基准；不再按'未剔除'跳过门槛。"""
     run_id, ids, tech_crit, formula_crit = _seed(app_env, mode="fallback")
     scoring._price_stage(
         run_id,
@@ -137,11 +137,11 @@ def test_gate_reads_settled_fallback_scores(app_env):
     reason_b, _ = cells[ids["乙"]]
     # 门槛已执行：甲未达门槛被剔出基准，基准=乙 120（不是 (100+120)/2=110）
     assert "未达基准价门槛" in reason_a
-    assert "按未剔除处理" not in reason_a
-    assert "门槛输入含暂定分" in reason_a
+    assert "按未剔除计入" not in reason_a
+    assert "门槛输入含描述兜底分" in reason_a
     assert "未达基准价门槛" not in reason_b
     assert raw_a.get("benchmark") == "120.00"
-    # 门槛输入含暂定分 → 价格分标记暂定（人工复核提示）
+    # 门槛输入含描述兜底分 → 价格分标记（材料完整度提示）
     assert raw_a.get("price_provisional") is True
     assert raw_a.get("gate_fallback_criteria") == ["T1"]
 
@@ -160,7 +160,7 @@ def test_gate_missing_record_keeps_partial_run_safety(app_env):
     )
     cells = _price_cells(run_id)
     reason_a, raw_a = cells[ids["甲"]]
-    assert "门槛所需评分尚未完成" in reason_a and "按未剔除处理" in reason_a
+    assert "门槛所需评分尚未完成" in reason_a and "按未剔除计入" in reason_a
     # 门槛未执行 → 两家全量进基准：(100+120)/2=110
     assert raw_a.get("benchmark") == "110.00"
 

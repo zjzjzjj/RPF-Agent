@@ -121,10 +121,8 @@ def compute_ranking(project_id: str, run_id: int | None = None) -> dict:
                     if not config.full_auto_finalization_enabled():
                         # 人工模式（既有契约）：技术兜底值仅审计，不进总分/排名。
                         final = None
-                    # 全自动（P0-A，2026-11-28）：暂定分计入总分直接排名（2026-11-24
-                    # 零未定分拍板，覆盖 P0-1 旧口径）——entry["provisional"] 累计
-                    # 「其中含暂定」，续核翻案后可重汇总。崩溃模型小计不在此列
-                    # （settled_fallback_score 已滤 model_crash，收尾层只落暂定值）。
+                    # 全自动（R4，2026-12-01）：fallback 格是终态已定分，照常
+                    # 计入总分直接排名；材料缺口进「材料完整度/描述兜底清单」。
             # match 判断项按设计不打分（final 恒 None）：不进 missing_final、不计总分，
             # 但照常落 breakdown（否则法律包的 8 条检查在评分矩阵里彻底消失）。
             if score_type not in ("veto", "match"):
@@ -136,12 +134,6 @@ def compute_ranking(project_id: str, run_id: int | None = None) -> dict:
                     continue
                 if not _skip_total:
                     entry["total"] += Decimal(str(final))
-                    if _is_fallback_cell:
-                        # 零未定分口径（2026-11-24 用户拍板，覆盖 P0-1 旧口径）：
-                        # 兜底暂定分计入总分、直接排名——疑问标记+need_human 清单
-                        # 保底，人工改分后可重汇总。provisional=其中暂定分合计
-                        # （审计/报告"其中含暂定"展示）。
-                        entry["provisional"] += Decimal(str(final))
                     if category == "technical":
                         entry["tech"] += Decimal(str(final))
                     elif category == "commercial":
@@ -229,29 +221,29 @@ def compute_ranking(project_id: str, run_id: int | None = None) -> dict:
             warnings.append("自动评审尚未全部完成，当前仅展示已完成分数，不发布最终排名")
             rank_suppressed = True
         elif any(row["fallback"] for row in out_rows):
-            # 零未定分口径（2026-11-24 用户拍板，覆盖 P0-1 旧口径）：兜底暂定分
-            # 计入总分、直接排名——只发疑问提示（人工改分后可重汇总），不抑制名次
+            # R4（2026-12-01）：fallback 格是终态已定分（含描述兜底），照常计入
+            # 总分直接排名；只发材料完整度提示（透明审计），不抑制名次。
             if config.full_auto_finalization_enabled():
-                warnings.append("已完成自动评分，其中含暂定分项（非评审结论，续核后可重算），当前按暂定分直接排名")
+                warnings.append("已完成自动评分，其中含按已见材料与描述计入的项（材料完整度见清单），已计入总分排名")
             else:
                 warnings.append("已完成自动评分，当前结果按已核验分汇总")
         if rank_suppressed and any(row.get("reference_rank") is not None for row in out_rows):
-            warnings.append("已提供参考名次（含暂定分/未完成项，仅供人工定位，不构成评审结论）")
+            warnings.append("已提供参考名次（运行未定稿，仅供定位，不构成评审结论）")
         for row in out_rows:
             if row["missing_final"]:
                 warnings.append(
-                    f"{row['bidder_name']} 有 {len(row['missing_final'])} 项未定分"
+                    f"{row['bidder_name']} 有 {len(row['missing_final'])} 项未完成"
                     f"（{('、'.join(row['missing_final'][:5]))}），总分不含这些项"
                 )
             if row.get("fallback"):
                 if config.full_auto_finalization_enabled():
                     warnings.append(
-                        f"{row['bidder_name']} 有 {len(row['fallback'])} 项暂定分"
-                        f"（{('、'.join(row['fallback'][:5]))}），已计入总分，续核后可重算"
+                        f"{row['bidder_name']} 有 {len(row['fallback'])} 项按已见材料与描述计入"
+                        f"（{('、'.join(row['fallback'][:5]))}），材料完整度见理由与报告清单"
                     )
                 else:
                     warnings.append(
-                        f"{row['bidder_name']} 有 {len(row['fallback'])} 项待复核"
+                        f"{row['bidder_name']} 有 {len(row['fallback'])} 项技术兜底"
                         f"（{('、'.join(row['fallback'][:5]))}），未计入排名"
                     )
         return {

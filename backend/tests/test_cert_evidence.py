@@ -140,8 +140,11 @@ def test_cert_backing_unknown_without_section_info() -> None:
     assert list(fb.values()) == [None]  # 信息不足 → 不猜
 
 
-def test_score_count_tier_backing_gate() -> None:
-    """count_tier 接闸门：False 不计、None 计入+疑问、无 backing 照计。"""
+def test_score_count_tier_backing_gap_counts_with_annotation() -> None:
+    """count_tier 背书三态接宽口径（R1 2026-12-01）：False/None 都不再剔除——
+    证书清单即「有描述」→ 3 本全计命中 ≥3 档 2 分；缺口只落 unverified_counted
+    审计与 detail 标注（未见背书页按清单计入 / 不可读按描述计入），
+    score_verified_only 恒 None（双分值退役）。"""
     from decimal import Decimal
 
     from app.engine.facts import BidFacts
@@ -164,14 +167,18 @@ def test_score_count_tier_backing_gate() -> None:
         "ISO20000信息技术服务管理体系认证证书",
     ])
     r = score_count_tier(crit, params, facts)
-    # False 剔掉 → 2 本计入（True+None）→ 命中 ≥2 档 1 分；None 标疑问
-    assert r.score == Decimal("1")
-    assert r.unverified_counted == 1
-    assert "确认无背书页不计" in r.detail
-    # 无 backing 信息 → 旧口径照计（3 本 → ≥3 档 2 分）
+    # False/None 均计入 → 3 本 → 命中 ≥3 档 2 分（R1 清单即描述）
+    assert r.score == Decimal("2"), "背书缺口不剔除，3 本全计（R1）"
+    assert r.unverified_counted == 2  # 1 False + 1 None，纯审计
+    assert r.score_verified_only is None  # 双分值退役
+    assert "按证书清单计入" in r.detail
+    assert "按描述计入" in r.detail
+    assert "确认无背书页不计" not in r.detail
+    # 无 backing 信息 → 照计（3 本 → ≥3 档 2 分）
     crit2 = {"max_score": 2}
     r2 = score_count_tier(crit2, params, facts)
     assert r2.score == Decimal("2")
+    assert r2.unverified_counted == 0
 
 
 # --- R3-4 逐本证书背书（2026-11-03 run78 云平台证书 5/5 全计满实证） --------

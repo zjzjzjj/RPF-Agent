@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Technical failures remain pending and never enter final ranking."""
+"""Technical failures settle terminal scores (R4, 2026-12-01)。
+
+一切格子终态出分：已核实小计/确定性小计直接定格，崩溃模型小计只入审计，
+读取/模型故障折成终态 0 并留痕——不再有「暂定/待核验/可续核」状态。
+"""
 from __future__ import annotations
 
 from datetime import timedelta
@@ -55,7 +59,11 @@ def _run_context(app_env):
         }
 
 
-def test_model_failure_keeps_verified_subtotal_out_of_final_score_and_rank(app_env):
+def test_model_failure_settles_verified_subtotal_as_terminal_score(app_env):
+    """R4 终态：模型输出不完整 → 已核实小计直接定格（不再挂起）。
+
+    人工模式（默认）下技术兜底值仍只作审计、不进已发布总分，但格子本身
+    必须有终态分与 machine_status，progress 不再有 material_pending。"""
     ctx = _run_context(app_env)
     error = LLMError("INTERNAL-SECRET 输出字段缺失")
     error.review_attempts_exhausted = True
@@ -64,25 +72,36 @@ def test_model_failure_keeps_verified_subtotal_out_of_final_score_and_rank(app_e
 
     with session_scope() as session:
         row = session.query(ScoreRecord).one()
-        assert row.final_score is None
-        assert row.machine_score is None and row.ai_suggested_score is None
-        fallback = row.ai_raw_json["auto_review"]["fallback"]
+        assert row.final_score == Decimal("2.00")  # 终态定格，不再是 None 挂起
+        assert row.machine_status == "pass"
+        assert row.machine_score == Decimal("2.00")
+        assert row.ai_suggested_score is None  # count 格不落主观分
+        meta = row.ai_raw_json["auto_review"]
+        assert meta["state"] == "completed"
+        assert meta["auto_finalized"] is True
+        assert meta.get("provisional") is False
+        assert meta.get("resumable") is False
+        fallback = meta["fallback"]
         assert fallback["kind"] == "material_review_pending"
         assert fallback["reason_code"] == "model_output_incomplete"
         assert fallback["value"] == "2.00"
         assert fallback["value_role"] == "verified_subtotal"
+        assert fallback["value_source"] == "deterministic"
+        assert fallback["terminal"] is True
         assert "provisional_zero" not in str(row.ai_raw_json)
 
     state = progress(ctx["run_id"])
-    assert state["material_pending"] == 1 and state["failed"] == 0
+    assert state["material_pending"] == 0 and state["failed"] == 0
     assert state["is_final"] is False and state["complete"] is False
     ranked = compute_ranking("technical-finality", ctx["run_id"])
-    assert ranked["rows"][0]["rank"] is None
+    assert ranked["rows"][0]["rank"] is None  # 运行未定稿，不发布名次
+    # 人工模式：兜底值仅审计，不进已发布总分（全自动口径由下方 P0-A/R4 用例锁）
     assert ranked["rows"][0]["total"] == "0.00"
     assert ranked["rows"][0]["missing_final"] == ["案例一"]
 
 
-def test_reading_failure_is_pending_and_resumable(app_env):
+def test_reading_failure_settles_terminal_zero_with_page_audit(app_env):
+    """读取故障不再是「待补读挂起」：终态 0 出分，不可读页只留审计。"""
     ctx = _run_context(app_env)
     error = LLMError("INTERNAL-SECRET 原页无法读取")
     error.reading_incomplete = True
@@ -91,16 +110,25 @@ def test_reading_failure_is_pending_and_resumable(app_env):
 
     with session_scope() as session:
         row = session.query(ScoreRecord).one()
-        assert row.final_score is None
-        fallback = row.ai_raw_json["auto_review"]["fallback"]
+        assert row.final_score == Decimal("0")
+        assert row.machine_status == "fail"
+        meta = row.ai_raw_json["auto_review"]
+        assert meta["auto_finalized"] is True
+        assert meta.get("provisional") is False
+        assert meta.get("resumable") is False
+        fallback = meta["fallback"]
         assert fallback["kind"] == "material_review_pending"
         assert fallback["reason_code"] == "reading_incomplete"
         assert fallback["value"] is None
+        assert fallback["terminal"] is True
         assert fallback["unreadable_pages"] == [{"document_id": 7, "page_no": 9}]
 
     state = progress(ctx["run_id"])
-    assert state["material_pending"] == 1 and not state["is_final"]
-    assert compute_ranking("technical-finality", ctx["run_id"])["rows"][0]["rank"] is None
+    assert state["material_pending"] == 0
+    assert state["is_final"] is False
+    ranked = compute_ranking("technical-finality", ctx["run_id"])
+    assert ranked["rows"][0]["rank"] is None
+    assert ranked["rows"][0]["missing_final"] == ["案例一"]
 
 
 def test_complete_confirmed_absence_with_explicit_sanction_still_settles_zero(app_env):
@@ -132,10 +160,11 @@ def test_complete_confirmed_absence_with_explicit_sanction_still_settles_zero(ap
     assert ranked["rows"][0]["total"] == "5.00"
 
 
-# ==== P0-A（2026-11-28）全自动口径：技术失败格=暂定分+保留续跑 ====
+# ==== 全自动口径（R4 终态，2026-12-01 起）：技术失败格=终态出分 ====
 # run205 实证：同规则包两次运行，c44/c49 被收口定 0 翻转 18 分——管线失败
-# 不得冒充评审结论。以下四例锁「崩溃小计不外泄 + 暂定分计入总分直接排名 +
-# 保留续跑 + 回滚开关」。
+# 不得冒充评审结论。R4 后「暂定分+保留续跑」退役：以下用例锁
+# 「崩溃小计只入审计绝不进分 + 确定性小计直接定格 + 终态格不可续核 +
+#  终态格过 closure 不被二次覆盖」。
 
 
 def _full_auto_env(monkeypatch):
@@ -160,32 +189,35 @@ def test_full_auto_technical_failure_keeps_crash_subtotal_audit_only(app_env, mo
 
     with session_scope() as session:
         row = session.query(ScoreRecord).filter_by(criterion_id=ctx["criteria"][0]["id"]).one()
-        # 崩溃模型小计 2.00 绝不进分：暂定 0（非评审结论，续核可翻案）
+        # 崩溃模型小计 2.00 绝不进分（红线）：终态 0 定格并注明，仅审计留痕
         assert row.final_score == Decimal("0")
-        assert row.machine_status == "concern"
+        assert row.machine_status == "fail"
         meta = row.ai_raw_json["auto_review"]
         assert meta["basis"] == "fallback"
-        assert meta["provisional"] is True
-        assert meta["provisional_value"] == "0"
-        assert meta["resumable"] is True
+        assert meta["auto_finalized"] is True
+        assert meta.get("provisional") is False
+        assert meta.get("provisional_value") is None
+        assert meta.get("resumable") is False
         fallback = meta["fallback"]
         assert fallback["value"] == "2.00"  # 仅审计留痕
         assert fallback["value_source"] == "model_crash"
+        assert fallback["terminal"] is True
         assert "provisional_zero" not in str(row.ai_raw_json)
 
     state = progress(ctx["run_id"])
-    assert state["material_pending"] == 1 and state["failed"] == 0
-    # is_final（可发布出排名）与 resumable（可翻案）解耦，二者同时成立
-    assert state["is_final"] is True and state["resumable"] is True
+    assert state["material_pending"] == 0 and state["failed"] == 0
+    # 零未定分：终态格照常收口出排名；无「可翻案」状态
+    assert state["is_final"] is True and state["resumable"] is False
     ranked = compute_ranking("technical-finality", ctx["run_id"])
     row0 = ranked["rows"][0]
-    assert row0["rank"] == 1  # 零未定分：暂定分直接排名
-    assert Decimal(row0["total"]) == Decimal("5")  # 5（定分）+ 0（暂定）；崩溃小计 2.00 不在总分
+    assert row0["rank"] == 1
+    assert Decimal(row0["total"]) == Decimal("5")  # 5（定分）+ 0（终态）；崩溃小计 2.00 不在总分
     assert row0["fallback"] == ["案例一"]
     assert ranked["has_fallback"] is True
 
 
-def test_full_auto_technical_failure_uses_deterministic_provisional(app_env, monkeypatch):
+def test_full_auto_technical_failure_uses_deterministic_settled_value(app_env, monkeypatch):
+    """确定性重算小计（provisional_value）→ 直接定格终态分，非暂定。"""
     _full_auto_env(monkeypatch)
     ctx = _run_context(app_env)
     error = LLMError("执行故障")
@@ -202,24 +234,29 @@ def test_full_auto_technical_failure_uses_deterministic_provisional(app_env, mon
     with session_scope() as session:
         row = session.query(ScoreRecord).filter_by(criterion_id=ctx["criteria"][0]["id"]).one()
         assert row.final_score == Decimal("3.00")
+        assert row.machine_status == "pass"
         meta = row.ai_raw_json["auto_review"]
-        assert meta["provisional"] is True
-        assert meta["provisional_value"] == "3.00"
-        assert meta["provisional_source"] == "deterministic"
+        assert meta["auto_finalized"] is True
+        assert meta.get("provisional") is False
+        assert meta.get("resumable") is False
+        fallback = meta["fallback"]
+        assert fallback["value"] == "3.00"
+        assert fallback["value_source"] == "deterministic"
+        assert fallback["terminal"] is True
 
     state = progress(ctx["run_id"])
-    assert state["material_pending"] == 1 and state["resumable"] is True
+    assert state["material_pending"] == 0 and state["resumable"] is False
+    assert state["is_final"] is True
     ranked = compute_ranking("technical-finality", ctx["run_id"])
     assert Decimal(ranked["rows"][0]["total"]) == Decimal("8")
     assert ranked["rows"][0]["rank"] == 1
-    assert ranked["rows"][0]["breakdown"][0]["provisional"] is True
 
 
-def test_full_auto_provisional_cell_remains_resumable(app_env, monkeypatch):
-    """暂定格保留续跑（P0-A）：_is_reading_gap_row 认它，resume 可删行重评。
+def test_full_auto_terminal_cell_is_not_resumable(app_env, monkeypatch):
+    """R4：一切格子终态出分——不再有「可续核」格。
 
-    完整 resume_run 链（输入指纹校验/删行/入队）由 test_automatic_scoring 的
-    managed_run 用例覆盖；这里锁全自动暂定格的续跑资格判定。"""
+    _is_reading_gap_row 恒 False；resume_run 只对显式执行失败（state=failed）
+    的格重试。这里锁全自动终态格的续跑资格判定。"""
     _full_auto_env(monkeypatch)
     ctx = _run_context(app_env)
     error = LLMError("执行故障")
@@ -228,26 +265,19 @@ def test_full_auto_provisional_cell_remains_resumable(app_env, monkeypatch):
         session.get(EvaluationRun, ctx["run_id"]).status = "succeeded"
         row = session.query(ScoreRecord).one()
 
-        from app.services.automation_service import _is_reading_gap_row
+        from app.services.automation_service import (
+            _is_reading_gap_row, material_review_pending, provisional_fallback,
+            technical_fallback_kind,
+        )
 
-        assert _is_reading_gap_row(row) is True
-    state = progress(ctx["run_id"])
-    assert state["material_pending"] == 1 and state["resumable"] is True
-
-
-def test_full_auto_technical_provisional_off_keeps_legacy_settle(app_env, monkeypatch):
-    _full_auto_env(monkeypatch)
-    monkeypatch.setenv("BID_EVAL_TECHNICAL_PROVISIONAL", "0")
-    ctx = _run_context(app_env)
-    error = LLMError("执行故障")
-    error.verified_subtotal = Decimal("2.00")
-    error.verified_subtotal_source = "model_crash"
-    _persist_cell(ctx["run_id"], ctx["bidder_id"], ctx["criteria"][0], None, error)
-
-    with session_scope() as session:
-        row = session.query(ScoreRecord).one()
-        assert row.final_score == Decimal("2.00")  # 回滚：旧收口语义（小计直接定格）
-        assert not (row.ai_raw_json["auto_review"] or {}).get("provisional")
+        assert _is_reading_gap_row(row) is False
+        assert material_review_pending(row) is None
+        assert provisional_fallback(row) is None
+        # 材料完整度清单信号保留（只读展示，不驱动挂起/续核）
+        assert technical_fallback_kind(row) == "material_review_pending"
+        assert row.final_score == Decimal("0")
+        assert row.machine_status == "fail"
+        assert (row.ai_raw_json["auto_review"] or {}).get("auto_finalized") is True
     state = progress(ctx["run_id"])
     assert state["material_pending"] == 0 and state["resumable"] is False
 
@@ -283,8 +313,8 @@ def test_full_auto_settled_fallback_survives_closure_pass(app_env, monkeypatch):
         assert meta.get("auto_finalized") is True
 
 
-def test_full_auto_settled_zero_fallback_is_provisional_and_survives_closure(app_env, monkeypatch):
-    """零值技术兜底格：暂定 0 + 可续核，closure 不得二次覆盖其审计内容。"""
+def test_full_auto_settled_zero_fallback_survives_closure(app_env, monkeypatch):
+    """零值技术兜底格：终态 0 定格，closure 不得二次覆盖其审计内容。"""
     _full_auto_env(monkeypatch)
     ctx = _run_context(app_env)
     outcome = CellOutcome(
@@ -307,10 +337,15 @@ def test_full_auto_settled_zero_fallback_is_provisional_and_survives_closure(app
         row = session.query(ScoreRecord).one()
         meta = row.ai_raw_json["auto_review"]
         assert row.final_score == Decimal("0")
-        assert meta.get("provisional") is True
+        assert row.machine_status == "fail"
+        assert meta.get("auto_finalized") is True
+        assert meta.get("provisional") is False  # 暂定概念已退役
+        assert meta.get("resumable") is False
         assert meta.get("error_code") != "closure_sealed"
+        assert meta["fallback"]["kind"] == "material_review_pending"
     state = progress(ctx["run_id"])
-    assert state["material_pending"] == 1 and state["resumable"] is True
+    assert state["material_pending"] == 0 and state["resumable"] is False
+    assert state["failed"] == 0  # 终态格不算执行失败
 
 
 def test_execution_progress_moves_only_later_covered_failures_to_history(app_env):

@@ -20,8 +20,8 @@ export interface EvidenceLike {
 export const METHOD_LABEL: Record<string, string> = {
   exact: "逐字精确命中",
   ws_insensitive: "逐字命中（忽略排版换行）",
-  prefix_fallback: "前缀回退（部分命中，待人工核对）",
-  sentence_fallback: "句读片段命中（待人工核对）",
+  prefix_fallback: "前缀回退（部分命中，置信度较低）",
+  sentence_fallback: "句读片段命中（置信度较低）",
 };
 
 const CREATOR_LABEL: Record<string, string> = {

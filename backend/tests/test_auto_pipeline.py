@@ -261,12 +261,16 @@ def test_missing_qualification_model_fails_without_final_report(auto_client, fro
     assert job["status"] == "failed", job
     run = c.get(f"/api/runs/{run_id}").json()
     assert run["status"] == "failed"
-    assert run["automation"]["remaining"] > 0 and run["automation"]["resumable"]
+    # R4（2026-12-01）：技术故障格全部落**终态**（0 分/偏向通过 + 「自动核验受限」
+    # 理由），不再留未定分挂起（remaining=0）；运行失败仍可续跑/新建运行。
+    assert run["automation"]["remaining"] == 0 and run["automation"]["resumable"]
     cells = _cells(c, run_id)
     assert cells and all(cell["final_score"] is None for cell in cells)
-    assert any(cell["machine_status"] == "concern" for cell in cells)
+    assert any(cell["machine_status"] in ("pass", "fail") for cell in cells)
     report = c.get(f"/api/projects/{pid}/report").json()
-    assert report["status"] == "draft" and report["progress"]["blocking_open"] > 0
+    # 运行失败 → 报告仍为草稿、正式报告不出（不冒充评审完成）；
+    # 但未定分挂起已消失（blocking_open=0，不再是「待处理条目」）。
+    assert report["status"] == "draft" and report["progress"]["blocking_open"] == 0
     assert c.get(f"/api/projects/{pid}/report/formal.html").status_code == 422
     ranking = c.get(f"/api/projects/{pid}/ranking").json()
     assert not ranking["is_final"] and all(row["rank"] is None for row in ranking["rows"])
@@ -290,11 +294,12 @@ def test_signature_requires_configured_vision_and_preserves_completed_cells(
     assert "BID_EVAL_VISION_MODEL" in str(job.get("error_json") or job.get("error") or job)
     cells = _cells(c, run_id)
     signature = next(cell for cell in cells if cell["criterion_code"] == "REJ-T2")
-    assert signature["machine_status"] == "concern" and signature["final_score"] is None
+    # R4：签章格视觉模型缺失 → 技术故障落终态（判定格偏向通过，不打分）
+    assert signature["machine_status"] == "pass" and signature["final_score"] is None
     assert len([
         cell for cell in cells
-        if cell["review_status"] == "auto_confirmed" and cell["machine_status"] != "concern"
-    ]) == 2
+        if cell["review_status"] == "auto_confirmed" and cell["machine_status"] in ("pass", "fail")
+    ]) >= 2
     assert c.get(f"/api/projects/{pid}/report").json()["status"] == "draft"
 
 

@@ -188,7 +188,7 @@ def run_check(
                 need_human=True,
             )
         if field == "performance":
-            qualified = [a for a in facts.performance_amounts if a >= min_amount]
+            qualified = [a for a in facts.performance_amounts if a.is_finite() and a >= min_amount]
             if len(facts.performance_amounts) == 0:
                 return PrimitiveResult("unknown", "未提取到业绩清单（需人工核查）", need_human=True)
             if len(qualified) >= minimum:
@@ -389,9 +389,9 @@ def _check_math(
         limit_value = total or (sum(yearly) if yearly else None)
         if kind == "unit_price":
             # 单价型限价（元/万套）：无总价可比，绝不拿单价当总价比
-            skipped.append("单价型限价（元/万套），未作总价比对，需人工核对")
+            skipped.append("单价型限价（元/万套），未作总价比对（注记）")
         elif limit_value is None:
-            skipped.append("未解析到最高限价金额，未作限价比对，需人工核对")
+            skipped.append("未解析到最高限价金额，未作限价比对（注记）")
         elif facts.bid_price is None:
             return PrimitiveResult("unknown", "未提取到投标报价", need_human=True)
         else:
@@ -405,7 +405,7 @@ def _check_math(
             )
             if not ok:
                 skipped.append(
-                    "含税/不含税口径不对称且无法换算，未作限价比对，需人工核对"
+                    "含税/不含税口径不对称且无法换算，未作限价比对（注记）"
                 )
             elif aligned > limit_value:
                 msg = (
@@ -529,20 +529,21 @@ class CountResult:
     conflict: bool
     # None=正常算出 | "field_missing"=未给出计数口径 | "no_facts"=未抽取到事实
     unresolved: str | None = None
-    # 零分理由（W1-C，2026-10-29）：score=0 时必须给理由，0 分不得伪装成
-    # 确定性评审结论。取值：
-    # - "confirmed_absent"  确认未提供（材料三态 False/计数有依据的 0）
-    # - "unreadable"        机器不可见（点名材料页不可读 None / OCR 超限）——
-    #                       非确认缺失，强制 need_human + conflict_flagged
-    # - "no_facts"          机器没抽到事实（no_facts/口径缺失）
-    # - "cases_unverified"  案例核验未完成（LLM 批失败/案例清单不完整/计入却
-    #                       算出 0）——机器故障非确认缺失（2026-11-04 诚实化）
-    # - "gate_named_missing" 点名材料闸门未核验/未通过（材料要求存在但核验未执行）
+    # 零分理由（W1-C；2026-12-01 宽口径换词表）：score=0 时必须给理由，
+    # 0 分不得伪装成确定性评审结论。取值：
+    # - "no_evidence"          未见相关材料与描述（终态 0，R4 允许的唯一 0）
+    # - "type_gate"            类型门槛剔空（明确非同类，规则结论）
+    # - "date_gate"            时间窗剔空（明确窗外，规则结论）
+    # - "rule_zero"            档位不命中/规则未给分值（计数有依据的 0）
+    # - "technical_no_evidence" 管线故障（LLM 批失败/引文定位失败）且无描述
+    # 退役：material_unverified / cases_unverified / gate_named_missing
+    #（挂起/待人工语义已随 R4 移除，一切格子出终态）。
     zero_reason: str | None = None
-    # 双分值（2026-11-02）：剔除未核验案例后的可复算分（人工复核一眼算账）。
-    # None=本格无未核验案例（score 即结论）。
+    # 已退役（宽口径不再剔除案例，双分值无意义）：保留字段防 dataclass 破裂，
+    # 恒为 None；score 即结论。
     score_verified_only: Decimal | None = None
-    # 未核验案例数（>0 → 机器状态 need_human，不得落 auto_confirmed）
+    # 审计计数：计入案例中材料有缺口（partial_material/description_only）的个数。
+    # 只驱动「材料完整度/描述兜底清单」展示，不再驱动 need_human/暂定。
     unverified_counted: int = 0
 
 
@@ -1444,13 +1445,7 @@ def score_count(criterion: dict, params: dict, facts: BidFacts) -> CountResult:
     inferred = ""
     unresolved: str | None = None
     zero_reason: str | None = None  # 0 分理由（见 CountResult.zero_reason）
-    score_verified_only: Decimal | None = None  # 剔除未核验案例的可复算分
-    unverified_counted = 0  # 未核验案例数（>0 → need_human）
-    # performance 案例闸门分支内覆盖：严口径（开关关）下 null_dropped=剔除数、
-    # _unverified_on=False → 尾部 unverified_counted 报剔除数（need_human 驱动）；
-    # 其余分支（证书链等）保持计入口径不动
-    _unverified_on = True
-    null_dropped = 0
+    unverified_counted = 0  # 审计：计入案例中材料有缺口的个数（材料完整度清单）
     if person_scope:
         # 人员级项：facts.performance_amounts 是公司级业绩，按它计数会让人人封顶。
         # 强制走 verified_cases（LLM 按人核验）；无案例则 unresolved。
@@ -1475,29 +1470,23 @@ def score_count(criterion: dict, params: dict, facts: BidFacts) -> CountResult:
             if normalize_cert(claim) not in cert_keys:
                 conflict = True
         # R3-4 证书背书三态（cert_backing 由 scoring_service 逐本定位注入，
-        # 与 score_count_tier 同语义）：False=可读确认无复印件不计（细则"须提供
-        # 有效证书复印件，未提供不得分"硬口径）；None=复印件看不清/未绑上 →
-        # 计入并标疑问（看不见≠没有，用友防线）。
+        # 与 score_count_tier 同语义；2026-12-01 宽口径 R1）：证书清单/正文声称
+        # 即「有描述」→ 计入；False（未见复印件）/None（复印件看不清/未绑上）
+        # 只作材料完整度标注，不再剔除（细则「未提供不得分」按描述算已提供）。
         _backing = criterion.get("cert_backing") or {}
         _unbacked = 0
         _unverified_c = 0
         certs_for_count = _managed_certificate_subset(criterion, list(facts.certificates))
         if _backing:
-            _kept_c = []
             for cert in certs_for_count:
                 state = _backing.get(normalize_cert(str(cert)))
                 if state is False:
                     _unbacked += 1
-                    continue
-                if state is None:
+                elif state is None:
                     _unverified_c += 1
-                _kept_c.append(cert)
-            certs_for_count = _kept_c
-            if _unbacked:
-                conflict = True  # 确认缺失剔除 → 疑问留人工复核
-            if _unverified_c:
-                conflict = True
-                unverified_counted = _unverified_c
+            if _unbacked or _unverified_c:
+                conflict = True  # 材料缺口 → 落材料完整度清单
+                unverified_counted = _unbacked + _unverified_c
         # ISO 三体系与 CMMI 分开计数（ISO 型认证项的计分结构：
         # ISO9001/27001/20000 每项 1 分上限 3，CMMI 二级以上 1 分）。
         # 证书名必须先归一化：OCR 形态（ISO/IEC 20000-1:2018、中文证书名）与
@@ -1539,9 +1528,9 @@ def score_count(criterion: dict, params: dict, facts: BidFacts) -> CountResult:
         detail = f"提供 CMMI 认证 {count} 项（{('有' if count else '无')}有效期内 CMMI 证书）"
         if from_claims and not has_cmmi:
             conflict = True
-            detail += "；证书复印件未绑上，按声称线索计入并标疑问"
+            detail += "；证书复印件未绑上，按声称线索计入"
         if not facts.certificates and not facts.cert_claims:
-            detail = "未提取到证书清单（需人工核查）"
+            detail = "未提取到证书清单（未见相关材料与描述）"
             unresolved = "no_facts"
             zero_reason = "no_facts"
         effective = min(Decimal(count), Decimal(max_items)) if max_items else Decimal(count)
@@ -1595,7 +1584,7 @@ def score_count(criterion: dict, params: dict, facts: BidFacts) -> CountResult:
         # 一条都没抽到 ≠ 一条都不合格：前者是抽取能力问题，必须与"确实 0 项"区分开，
         # 否则 0 分会被当成评分结论进入总分。
         if not facts.certificates and not facts.cert_claims:
-            detail = "未提取到证书清单（需人工核查）"
+            detail = "未提取到证书清单（未见相关材料与描述）"
             unresolved = "no_facts"
             zero_reason = "no_facts"
         elif _iso_shaped:
@@ -1603,25 +1592,22 @@ def score_count(criterion: dict, params: dict, facts: BidFacts) -> CountResult:
                 "、CMMI 1 项）" if has_cmmi else "）"
             )
             if conflict:
-                detail += "；正文声称的认证中有未附证书复印件的（待人工核查）"
+                detail += "；正文声称的认证中有未附证书复印件的（按证书清单计入）"
         else:
             detail = f"提供证书 {count} 项（按证书清单计数）"
             if conflict:
-                detail += "；正文声称的证书中有未附复印件的（待人工核查）"
+                detail += "；正文声称的证书中有未附复印件的（按证书清单计入）"
         _bk_note = ""
         if _unbacked:
-            _bk_note += f"（{_unbacked} 本确认无复印件不计）"
+            _bk_note += f"（{_unbacked} 本未见复印件，按证书清单计入）"
         if _unverified_c:
-            _bk_note += (
-                f"（{_unverified_c} 本复印件不可读/未绑上，按未核验计入并标疑问，"
-                f"仅计可核验 {len(certs_for_count) - _unverified_c} 本的剔除后口径）"
-            )
+            _bk_note += f"（{_unverified_c} 本复印件不可读/未绑上，按描述计入）"
         detail += _bk_note
     elif field == "performance":
         min_amount = Decimal(str(params.get("min_amount_yuan") or 0))
-        count = len([a for a in facts.performance_amounts if a >= min_amount])
+        count = len([a for a in facts.performance_amounts if a.is_finite() and a >= min_amount])
         if not facts.performance_amounts:
-            detail = "未提取到业绩清单（需人工核查）"
+            detail = "未提取到业绩清单（未见相关材料与描述）"
             unresolved = "no_facts"
             zero_reason = "no_facts"
         else:
@@ -1635,7 +1621,7 @@ def score_count(criterion: dict, params: dict, facts: BidFacts) -> CountResult:
             unresolved = "no_facts"
             zero_reason = "no_facts"
         elif field:
-            detail = f"逐条核验未产出可计条目（计数口径 {field}，需人工核查）"
+            detail = f"逐条核验未产出可计条目（计数口径 {field}，未见相关材料与描述）"
             unresolved = "no_facts"
             zero_reason = "no_facts"
         else:
@@ -1720,33 +1706,50 @@ def score_count(criterion: dict, params: dict, facts: BidFacts) -> CountResult:
     if managed_amount_tiers and not cases:
         return CountResult(Decimal(0), "金额分档缺少逐案例金额核验", True, unresolved="no_facts")
     if managed_amount_tiers:
-        amount_unverified = []
         amount_verified = []
+        _amount_fallback_n = 0
         for case in cases:
             amount = _case_amount_for_tier(params["tiers"], case) if isinstance(case, dict) else None
             if amount is None:
-                if config.case_unverified_count_enabled():
-                    if isinstance(case, dict):
-                        case["unverified"] = True
-                        case["unverified_reason"] = "amount_unverified"
-                    amount_unverified.append(case)
-                    continue
-                raise ValueError("金额分档的每个案例都必须有已核验金额")
-            if isinstance(case, dict) and case.get("amount_yuan") in (None, ""):
-                case["amount_yuan"] = str(amount)
-                case["amount_fallback"] = "highest_tier_from_visible_case"
+                # 宽口径 R1/R2（2026-12-01）：金额未载明不挂起——_case_amount_for_tier
+                # 对有原页/描述证据的案例已按最高档兜底；返回 None = 材料与描述
+                # 皆无（未见相关材料与描述）→ 该案例不计入（终态）。
+                if isinstance(case, dict):
+                    case["evidence_level"] = "none"
+                    case["material_note"] = "未见相关材料与描述"
+                continue
+            if isinstance(case, dict):
+                # 未载明/非法金额（NaN/负数）统一按最高档代表金额覆盖并标注——
+                # 计分段回查 case["amount_yuan"]，必须落成可查档的合法值。
+                _stored_ok = False
+                _stored = case.get("amount_yuan")
+                if _stored not in (None, ""):
+                    try:
+                        _pv = Decimal(str(_stored))
+                        _stored_ok = _pv.is_finite() and _pv >= 0
+                    except (InvalidOperation, TypeError, ValueError):
+                        _stored_ok = False
+                if not _stored_ok:
+                    case["amount_yuan"] = str(amount)
+                    case["amount_fallback"] = "highest_tier_from_visible_case"
+                    case["amount_unverified"] = True
+                    _amount_fallback_n += 1
             _amount_tier_rate(params["tiers"], amount)
             amount_verified.append(case)
-        if amount_unverified:
-            # 已提供案例原页但金额未绑定：不阻塞其它已核实案例的直接计分。
-            cases = amount_verified
-            conflict = True
+        if _amount_fallback_n:
+            conflict = True  # 金额未载明按最高档计入 → 落材料完整度清单
+            detail += f"；{_amount_fallback_n} 个案例金额未载明，按最高档计入"
+        cases = amount_verified
     if cases:
-        # 引文全部被 sanitize 降级（照抄要求文本/过短且无实体）→ 计数无依据，
-        # 不能把 0 分当成评审结论（与"机器看不见 ≠ 不符合"同一哲学）
+        # 引文全部被 sanitize 降级（照抄要求文本/过短且无实体）→ 案例无描述
+        # 证据，不计入（R4 终态 0）；仍回退确定性业绩清单计数（事实优先于猜）。
         clean_cases = [c for c in cases if str(c.get("sanitized") or "ok") == "ok"]
+        for c in cases:
+            if str(c.get("sanitized") or "ok") != "ok":
+                # 作弊/定位失败案例无描述证据 → 标注 none（清单可见，不静默消失）
+                c.setdefault("evidence_level", "none")
+                c.setdefault("material_note", "未见相关材料与描述")
         if not clean_cases:
-            unresolved = "cases_unverified"  # 诊断码（不弃评；scoring_service 一律写分）
             conflict = True
             from collections import Counter
 
@@ -1755,10 +1758,10 @@ def score_count(criterion: dict, params: dict, facts: BidFacts) -> CountResult:
             )
             _breakdown = "、".join(f"{k}={v}" for k, v in _reasons.items()) or "未知"
             # 级联：引文全不过 → 回退确定性业绩清单计数（事实优先于猜），避免
-            # "引文核验全毙 → 0 分"。仍无事实 → 保持当前分数（通常 0）并标疑问。
+            # "引文核验全毙 → 0 分"。仍无事实 → 保持当前分数（通常 0）并说明。
             if field == "performance" and facts.performance_amounts:
                 _fc = (
-                    len([a for a in facts.performance_amounts if a >= min_amount])
+                    len([a for a in facts.performance_amounts if a.is_finite() and a >= min_amount])
                     if min_amount > 0
                     else len(facts.performance_amounts)
                 )
@@ -1768,22 +1771,23 @@ def score_count(criterion: dict, params: dict, facts: BidFacts) -> CountResult:
                     score = max_score
                 detail = (
                     f"逐案例引文未通过核验（{_breakdown}），回退确定性业绩清单计数"
-                    f"{_fc} 个（标疑问）"
+                    f"{_fc} 个"
                 )
             else:
                 detail += (
                     f"；{len(cases)} 个案例的引文均未通过核验（{_breakdown}），"
-                    f"按 {score} 分计入并标疑问"
+                    f"未见相关材料与描述"
                 )
-            # 引文全毙且分数仍为 0：作弊型（requirement_shadow 等）→ 计数无依据
-            # （no_facts）；**定位失败型**（quote_not_in_bid/quote_too_short，OCR
-            # 串行噪声最常见）→ 归 unreadable 转人工——机器没核上 ≠ 没有材料
+            # 分数仍为 0：作弊型（requirement_shadow 等）→ 未见相关材料与描述
+            # （no_evidence）；**定位失败型**（quote_not_in_bid/quote_too_short，
+            # OCR 串行噪声）→ 归 technical_no_evidence（解析故障所致，如实注明）。
             if score == 0:
-                _locate_fail_kinds = {"quote_not_in_bid", "quote_too_short"}
-                if _reasons and all(k in _locate_fail_kinds for k in _reasons):
-                    zero_reason = "unreadable"
+                # 纯 quote_not_in_bid（OCR 噪声致引文定位失败）= 解析故障；
+                # quote_too_short/作弊/混合 = 未见相关材料与描述（终态 0）。
+                if _reasons and set(_reasons) == {"quote_not_in_bid"}:
+                    zero_reason = "technical_no_evidence"
                 else:
-                    zero_reason = "no_facts"
+                    zero_reason = "no_evidence"
         else:
             cases = clean_cases
             # 已有逐案例核验结果 = 计数有依据；清掉"字段缺失/未抽到事实"的 unresolved
@@ -1806,14 +1810,12 @@ def score_count(criterion: dict, params: dict, facts: BidFacts) -> CountResult:
                         detail += "；未识别到人员范围内的案例"
                 else:
                     conflict = True
-                    detail += "；模型未标注案例人员归属，按全部案例计（需人工核对）"
-                # 负责人经验"类似运维项目"类型确定性过滤（2026-10-29 三态重做）：
-                # 旧实现名称须含 运维|维护 才计——"二维码综合管理平台项目"这类
-                # 平台名运维案例被当"集成/建设类"系统性误杀（7.10 run 64 实证，
-                # 人工计满分）。按细则枚举改为三态：运维类标记 → 保留；**明确**
-                # 非运维单一形态（细则点名排除的设备维保/网络建设/系统集成/
-                # 软件开发）→ 剔除；两者皆无 → 机器无法确认类型 ≠ 确认不符，
-                # 保留并标疑问（同"机器看不见≠不符合"原则）。
+                    detail += "；模型未标注案例人员归属，按全部案例计入"
+                # 负责人经验"类似运维项目"类型确定性过滤（2026-10-29 三态重做，
+                # 2026-12-01 宽口径 R3 收口）：运维类标记 → 保留；**明确**非运维
+                # 单一形态（细则点名排除的设备维保/网络建设/系统集成/软件开发）
+                # → 剔除（规则结论）；两者皆无 → 类型无法确认，**按类似运维项目
+                # 计入**（R3：不确定时偏向给分，LLM 裁量注记）。
                 if person_scope == "leader" and cases:
                     _factor_text = (
                         str(criterion.get("name") or "")
@@ -1828,12 +1830,18 @@ def score_count(criterion: dict, params: dict, facts: BidFacts) -> CountResult:
                                 # Managed automatic reviews resolve project type
                                 # against the actual contract, not its short title.
                                 eligible = _c.get("type_eligible")
-                                if eligible is True:
-                                    kept.append(_c)
-                                elif eligible is False:
+                                if eligible is False:
                                     _ntype += 1
-                                else:
-                                    raise ValueError("已核验案例缺少明确的项目类型结论")
+                                    continue
+                                # True 或 None（无法确认）→ 计入；None 按 R3
+                                # 偏向给分并落裁量注记。
+                                if eligible is not True:
+                                    _nsure += 1
+                                    _c["discretion_note"] = (
+                                        str(_c.get("discretion_note") or "")
+                                        + "项目类型无法机器确认，按类似运维项目计入；"
+                                    )
+                                kept.append(_c)
                                 continue
                             st = type_gate_state(str(_c.get("name") or ""), _factor_text)
                             if st is True:
@@ -1842,7 +1850,11 @@ def score_count(criterion: dict, params: dict, facts: BidFacts) -> CountResult:
                                 _ntype += 1  # 明确非运维单一形态 → 剔除
                             else:
                                 kept.append(_c)
-                                _nsure += 1  # 类型无法确认 → 保留+疑问
+                                _nsure += 1  # 类型无法确认 → 按类似运维项目计入
+                                _c["discretion_note"] = (
+                                    str(_c.get("discretion_note") or "")
+                                    + "项目类型无法机器确认，按类似运维项目计入；"
+                                )
                         if _ntype or _nsure:
                             cases = kept
                             _type_dropped = _ntype
@@ -1850,8 +1862,8 @@ def score_count(criterion: dict, params: dict, facts: BidFacts) -> CountResult:
                             _type_gate_note = (
                                 (f"（按'类似运维项目'类型门槛剔除 {_ntype} 个"
                                  f"明确非运维类案例）" if _ntype else "")
-                                + (f"（{_nsure} 个案例类型无法机器确认，保留计分"
-                                   f"并标疑问，建议人工核看）" if _nsure else "")
+                                + (f"（{_nsure} 个案例类型无法机器确认，"
+                                   f"按类似运维项目计入）" if _nsure else "")
                             )
             # 金额门槛：明确低于门槛的不计；金额缺失的照计但标疑问
             min_amount = Decimal(str(params.get("min_amount_yuan") or 0))
@@ -1873,82 +1885,79 @@ def score_count(criterion: dict, params: dict, facts: BidFacts) -> CountResult:
                 cases = qualified
                 if unknown_amount:
                     conflict = True
-                    detail += f"；{unknown_amount} 个案例金额无法确认（需人工核对）"
+                    detail += f"；{unknown_amount} 个案例金额未载明，不作门槛剔除（照计）"
             required_flags = _required_flags(
                 artifacts,
                 person_scope=person_scope,
                 criterion_name=str(criterion.get("name") or ""),
                 rule_text=str(criterion.get("name") or "") + "\n" + str(criterion.get("description") or ""),
             )
-            # 窄版材料闸门（2026-10-30）：三态材料 True=确认有 / False=确认无 /
-            # None=机器看不清或没绑上（页不可读、案例名没链到材料页、页没送审）。
-            # 旧口径把 None 也扣 0，等于把管线故障（OCR 没读出/没绑上/没送审）算在
-            # 投标人头上——用友 c54/c55 材料在却判 0、人工给 4 实证。窄版：
-            #   any False（可读文本确认缺失）→ 不计（规则"不全不得分"硬口径不变）
-            #   all True → 计
-            #   否则含 None → 计入并标"未核验"+进人工队列（不再打 0）
-            # 开关 config.case_unverified_count_enabled()（BID_EVAL_CASE_UNVERIFIED_COUNT）
-            # 关 → 回退"None 不计"（保守），供 eval_suite 锚点对比与回滚。
+            # 宽口径证据分级（2026-12-01 用户拍板 R1/R2）：三件套/人员材料布尔
+            # 只作材料完整度标注，不再剔除案例——任一材料 True，或投标文件有该
+            # 案例的文字描述（描述证据），即全额计入；只有「无材料且无描述」
+            # （未见相关材料与描述）的案例不计入。细则「不提供/不全不得分」
+            # 条款同样适用宽口径：描述算「已提供」，理由标注「仅见描述未见原件」。
+            # 反作弊红线不变：requirement_shadow / project_header_not_person /
+            # 伪造名回不到标书 → 无描述证据（落 none）。
+            # evidence_level：full_material / partial_material / description_only / none
             complete: list[dict] = []
-            unverified_pool: list[dict] = []
-            unverified_counted = 0
-            null_dropped = 0  # 仅回退模式（None 不计）
-            dropped_false = 0
-            hard_material_rule = bool(re.search(
-                r"否则不予认可|未提供(?:的)?不得分|不提供(?:的)?不得分|以上资料未提供",
-                artifacts + str(criterion.get("description") or "") + str(criterion.get("source_quote") or ""),
-            ))
-            _unverified_on = config.case_unverified_count_enabled() and (
-                not hard_material_rule or any(_case_visible_source(c) for c in cases)
-            )
+            dropped_no_evidence = 0
+            _ZH_KEY = {
+                "contract": "合同", "invoice": "发票", "acceptance": "验收/业主证明",
+                "work_proof": "人员证明", "experience_proof": "经验证明",
+                "social_security": "社保证明", "cert_proof": "证书",
+                "name_reflected": "人员姓名体现",
+            }
+
+            def _zh_keys(keys):
+                return "、".join(_ZH_KEY.get(k, k) for k in keys)
+
             for c in cases:
                 vals = {k: c.get(k) for k in required_flags}
-                if any(v is False for v in vals.values()):
-                    # 确认缺失（三态 False=可读确认缺）→ 不计（细则"未提供的
-                    # 不得分"硬口径，run159 红线：False→0 不放宽）。
-                    # P0-B（2026-11-28）："给了案例原页"≠"给了点名材料"，不得
-                    # 降级成未核实计入；"材料没绑上"的双向防线由三态 None +
-                    # VL 翻案（只升不降）承担，不由 False 分支承担。
-                    dropped_false += 1
+                true_keys = [k for k, v in vals.items() if v is True]
+                gap_keys = [k for k in required_flags if k not in true_keys]
+                has_desc = _case_description_evidence(c)
+                if not true_keys and not has_desc:
+                    # 无材料且无描述 → 未见相关材料与描述（终态 0 理由，R4）
+                    c["evidence_level"] = "none"
+                    c["material_note"] = "未见相关材料与描述"
+                    dropped_no_evidence += 1
                     continue
-                if all(v is True for v in vals.values()):
-                    complete.append(c)  # 全部确认 → 计
-                    continue
-                # 无 False、非全 True → 存在 None（不可读/未绑上）
-                if _unverified_on:
-                    c["unverified"] = True
-                    # None 细分三因（audit）：unreadable=低证据页 / scan_unverified=
-                    # 扫描页无特征 / unlinked=案例没绑上材料页（classify_materials 口径）
-                    c["unverified_reason"] = _unverified_reason_of(c, required_flags)
-                    unverified_pool.append(c)
-                    unverified_counted += 1
-                    conflict = True
+                if not required_flags:
+                    c["evidence_level"] = "description_only"
+                    c["material_note"] = "按描述计入（细则未点名证明材料）"
+                elif not gap_keys:
+                    c["evidence_level"] = "full_material"
+                    c["material_note"] = f"证明材料齐全（{_zh_keys(true_keys)}）"
+                elif true_keys:
+                    c["evidence_level"] = "partial_material"
+                    c["material_note"] = (
+                        f"部分材料（仅见{_zh_keys(true_keys)}；未见{_zh_keys(gap_keys)}）"
+                    )
                 else:
-                    # 严口径（2026-11-24 run158 放水修正）：未核验不计入——只按
-                    # verified 计分，案例留痕待 VL 翻案/人工（zero_reason=
-                    # material_unverified，绝不静默 0）
-                    c["unverified"] = True
-                    c["unverified_reason"] = _unverified_reason_of(c, required_flags)
-                    unverified_pool.append(c)
-                    null_dropped += 1
-                    conflict = True
-            if dropped_false:
-                conflict = True  # 确认缺失 → 0 也标疑问（规则"不全不得分"，留人工复核）
-            # 排序收紧（2026-11-02 用户确认口径，次序规则非折扣系数）：verified 在前、
-            # unverified 在后——max_items 封顶先砍未核验案例，锚定且材料确认的案例
-            # 优先计满（run77 c41：11 个不可读案例全计满 4 分，人工只认 3 个有效）。
-            complete = complete + unverified_pool if _unverified_on else complete
+                    c["evidence_level"] = "description_only"
+                    c["material_note"] = (
+                        "仅见描述未见原件"
+                        + (f"（未见{_zh_keys(gap_keys)}）" if gap_keys else "")
+                    )
+                complete.append(c)
+            # 排序（2026-12-01 收编旧 verified-first 口径）：材料完整度高者在前，
+            # max_items 封顶先砍仅描述案例，锚定且材料确认的优先计满。
+            _LVL_RANK = {"full_material": 0, "partial_material": 1, "description_only": 2}
+            complete.sort(key=lambda c: _LVL_RANK.get(c.get("evidence_level"), 3))
             if managed_amount_tiers:
                 # Amount bands define the value of each case. A generic top-level
                 # per_item must never replace these frozen rates.
                 complete.sort(key=lambda case: _amount_tier_rate(
                     params["tiers"], Decimal(str(case.get("amount_yuan"))),
                 ), reverse=True)
-            _verified_n = len(complete) - unverified_counted
             kept = complete[:max_items] if max_items else complete
-            # 计入的未核验数（被封顶砍掉的不计入、不触发 need_human）——语义是
-            # "有多少未核验案例的分数进了总分"，双分值/机器状态都以它为准。
-            unverified_counted = sum(1 for c in kept if c.get("unverified"))
+            # 审计计数：计入案例中材料有缺口（partial/description）的个数——
+            # 只驱动「材料完整度/描述兜底清单」展示，不再驱动 need_human/暂定。
+            unverified_counted = sum(
+                1 for c in kept
+                if c.get("evidence_level") in ("partial_material", "description_only")
+            )
             effective = Decimal(len(kept))
             # R0 客观路由档表（"2个经验得1分；4个得2分"）：命中最高档，非 per_item 线性。
             # 形状守卫（2026-11-04）：只对**计数档**（min_count 形状）查表；金额档
@@ -1966,31 +1975,17 @@ def score_count(criterion: dict, params: dict, facts: BidFacts) -> CountResult:
                 score = (effective * per_item).quantize(Decimal("0.01"))
             if max_score and score > max_score:  # 封顶：真实规则"最高得 M 分"
                 score = max_score
-            # 可复算双分值：剔除全部未核验案例后的分数（warnings 附给人工一眼复算）
-            _kept_verified = min(_verified_n, max_items) if max_items else _verified_n
-            if managed_amount_tiers:
-                verified_cases = [case for case in complete if not case.get("unverified")]
-                if max_items:
-                    verified_cases = verified_cases[:max_items]
-                score_verified_only = sum((_amount_tier_rate(
-                    params["tiers"], Decimal(str(case.get("amount_yuan"))),
-                ) for case in verified_cases), Decimal(0)).quantize(Decimal("0.01"))
-            elif _use_tiers:
-                _tsv = _tier_score(params.get("tiers"), Decimal(_kept_verified))
-                score_verified_only = _tsv if _tsv is not None else Decimal(0)
-            else:
-                score_verified_only = (_kept_verified * per_item).quantize(Decimal("0.01"))
-            if max_score and score_verified_only > max_score:
-                score_verified_only = max_score
-            detail = (
-                f"逐案例核验：提供案例 {len(cases)} 个，其中可计 {len(complete)} 个"
-                + (f"（{dropped_false} 个缺证明材料不计分）" if dropped_false else "")
-                + (f"（{unverified_counted} 个案例材料不可读/未绑上，按未核验计入并标疑问，"
-                   f"剔除后为 {score_verified_only} 分，建议人工核看）"
-                   if unverified_counted else "")
-                + (f"（{null_dropped} 个案例材料不可读/未绑上，严口径不计入，"
-                   f"待视觉核验/人工，剔除口径 {score_verified_only} 分）"
-                   if null_dropped else "")
+            _lvl = {"full_material": 0, "partial_material": 0, "description_only": 0}
+            for c in kept:
+                _lvl[str(c.get("evidence_level"))] = _lvl.get(str(c.get("evidence_level")), 0) + 1
+            # 保留闸门前追加的疑问注记（人员归属/金额未载明等），不整体覆盖。
+            detail = ((detail + "；") if detail else "") + (
+                f"逐案例核验：提供案例 {len(cases)} 个，计入 {len(kept)} 个"
+                + (f"（{dropped_no_evidence} 个未见相关材料与描述，不计入）"
+                   if dropped_no_evidence else "")
+                + (f"（材料完整度：{_lvl['full_material']} 个材料齐全、"
+                   f"{_lvl['partial_material']} 个部分材料、"
+                   f"{_lvl['description_only']} 个仅见描述未见原件）" if kept else "")
                 + _type_gate_note
             )
             if managed_amount_tiers:
@@ -1999,88 +1994,76 @@ def score_count(criterion: dict, params: dict, facts: BidFacts) -> CountResult:
                     f"{_amount_tier_rate(params['tiers'], Decimal(str(case.get('amount_yuan'))))}分"
                     for case in kept
                 )
-            # 零分理由：unverified 案例已计入 → score>0，故下面只在回退模式/全 False/
-            # 类型剔空时可达。诚实化（2026-11-04）：线性路径下案例**已计入**却算不出
-            # 分值（per_item=0 的机器口径问题）绝不伪装"确认未提供"；计数档不命中
-            # （低于最低档）是规则结论，走既有 confirmed_absent 映射。
+            # 零分理由（宽口径 2026-12-01）：一切 0 分均为终态并如实注明——
+            # 「未见相关材料与描述」型记 no_evidence；规则剔除型记 type_gate/
+            # rule_zero；管线故障型记 technical_no_evidence。不再有"待核验"0 分。
             if score == 0:
                 if kept and zero_reason is None and not _use_tiers and not managed_amount_tiers and per_item <= 0:
-                    zero_reason = "cases_unverified"
+                    zero_reason = "rule_zero"
                     conflict = True
-                    detail += "；案例已计入但未算出分值（机器口径问题，非确认未提供，转人工核看）"
-                elif null_dropped:
-                    # 严口径：未核验剔除所致 0 分不是评审结论——material_unverified
-                    # 待 VL 翻案/人工复核（2026-11-24 run158 放水修正）
-                    zero_reason = "material_unverified"
-                elif dropped_false:
-                    zero_reason = "confirmed_absent"
+                    detail += "；案例已计入但规则未给出分值（per_item=0，计分口径问题）"
                 elif _type_dropped:
                     # 类型门槛剔空（"类似运维"过滤掉全部案例）：0 分是类型判断
-                    # 结论而非"未提供材料"——转人工核看（7.10 实证：集成/维保类
-                    # 案例被剔后伪装 confirmed_absent/pass）
+                    # 结论（明确非同类），非"未提供材料"。
                     zero_reason = "type_gate"
-            # LLM 案例核验批失败（scoring_service 注入）：案例清单可能不完整，
-            # 是机器故障不是"确认没提供"——标 cases_unverified 转人工（surviving
-            # 案例照计=计入+疑问，三态哲学）。
+                elif dropped_no_evidence:
+                    zero_reason = "no_evidence"
+                elif kept:
+                    zero_reason = "rule_zero"  # 计数有依据但档位/金额未达给分条件
+                else:
+                    zero_reason = "no_evidence"
+            # LLM 案例核验批失败（scoring_service 注入）：案例清单可能不完整——
+            # 按已核验案例照常计分（终态），0 分时如实标 technical_no_evidence。
             _bf = int(criterion.get("case_batches_failed") or 0)
             _bt = int(criterion.get("case_batches_total") or 0)
             if _bf:
                 conflict = True
-                if unresolved is None:
-                    unresolved = "cases_unverified"
                 detail += (
                     f"；LLM 案例核验 {_bf}/{_bt or '?'} 批失败，案例清单可能不完整"
-                    f"（按已核验 {len(kept)} 个计 {score} 分，建议人工核对或重跑）"
+                    f"（按已核验 {len(kept)} 个计 {score} 分）"
                 )
-                if score == 0 and zero_reason in (None, "confirmed_absent"):
-                    zero_reason = "cases_unverified"
+                if score == 0:
+                    zero_reason = "technical_no_evidence"
     elif artifacts and criterion.get("verified_facts") is not None and field in ("certificates", "cmmi"):
         detail += "；证书及本条要求的证明材料已逐本核验"
     elif artifacts:
         conflict = True
-        detail += "；该评分项含证明材料要求，材料齐全性需人工核对原件（AI 逐案例核验未执行）"
+        detail += "；该评分项含证明材料要求，AI 逐案例核验未执行，按已见材料/描述计分"
         if score == 0 and zero_reason is None:
-            zero_reason = "gate_named_missing"
+            zero_reason = "no_evidence"
 
     # 约定：score=0 必须给零分理由；score>0 不携带（避免下游误读）。
     if score != 0:
         zero_reason = None
     else:
-        # LLM 案例核验批失败优先（2026-11-04 诚实化）：无论前面落到哪个分支
-        # （含空 cases 的 no_facts 路径），机器故障都不得伪装"确认未提供/没抽到事实"。
+        # LLM 案例核验批失败优先：无论前面落到哪个分支（含空 cases 的 no_facts
+        # 路径），机器故障都不得伪装"确认未提供/没抽到事实"。
         if int(criterion.get("case_batches_failed") or 0):
-            zero_reason = "cases_unverified"
-            if unresolved is None:
-                unresolved = "cases_unverified"
+            zero_reason = "technical_no_evidence"
         elif zero_reason is None:
-            # 兜底：计数有依据的 0（如金额门槛过滤后 0 个、分档不命中）→ 确认未提供；
-            # unresolved 机器侧故障（口径缺失/没抽到事实）→ no_facts/cases_unverified
-            # 诚实细分（2026-11-04）：cases_unverified 是"核验没做完"，不得并进
-            # no_facts 也不得伪装 confirmed_absent。
-            if unresolved == "cases_unverified":
-                zero_reason = "cases_unverified"
-            elif unresolved in ("no_facts", "field_missing"):
+            # 兜底：计数有依据的 0（如金额门槛过滤后 0 个、分档不命中）→ rule_zero；
+            # unresolved 机器侧故障（口径缺失/没抽到事实）→ no_facts。
+            if unresolved in ("no_facts", "field_missing"):
                 zero_reason = "no_facts"
             else:
-                zero_reason = "confirmed_absent"
+                zero_reason = "rule_zero"
 
-    # PR1 盲态疑问（2026-11-24 run155 咏数实证）：截图节不可读（None）≠确认
-    # 未提供——ISO 照计并标疑问，绝不因"机器看不见"清零。
+    # 截图节不可读（None）≠确认未提供——ISO 照计并标注（宽口径：缺截图只标注）。
     if (field == "certificates"
             and "截图" in (str(criterion.get("required_artifacts") or "")
                           + str(criterion.get("required_artifacts_raw") or ""))
             and criterion.get("cert_section_present") is None and score > 0):
         conflict = True
-        detail += "；截图节不可读，未核验计入并标疑问"
+        detail += "；截图节不可读，按已见证书计入（未见平台查询截图）"
 
     return CountResult(
         score=score, detail=f"{detail}，得 {score} 分{inferred}", conflict=conflict,
         unresolved=unresolved,
         zero_reason=zero_reason,
-        score_verified_only=score_verified_only if unverified_counted else None,
-        # 严口径下 unverified_counted 报"未核验案例数"（need_human/审计驱动，
-        # 语义=多少未核验案例未计入）；冻结口径仍是"进了总分的未核验数"
-        unverified_counted=unverified_counted if _unverified_on else null_dropped,
+        # 双分值已退役（宽口径不剔除案例，score 即结论）。
+        score_verified_only=None,
+        # 审计：计入案例中材料有缺口的个数（驱动材料完整度清单，不驱动暂定）。
+        unverified_counted=unverified_counted,
     )
 
 
@@ -2178,27 +2161,50 @@ def _case_visible_source(case: dict) -> bool:
     return bool(str(case.get("quote_source") or "") in ("table_row", "page", "visual"))
 
 
+def _case_description_evidence(case: dict) -> bool:
+    """宽口径 R1/R2（2026-12-01 用户拍板）：案例描述证据 = 投标文件里对该案例的描述。
+
+    计分最小证据不再限于材料原件——业绩表行、正文叙述、人员表项目经历等
+    **描述文字**（quote 逐字摘录/案例名回标书锚）都算「已提供」。反作弊红线
+    保留：requirement_shadow（照抄要求文本）/project_header_not_person（项目
+    合同头冒充人员证据）/引文与案例名都回不到标书（quote_not_in_bid/
+    quote_too_short 且无锚）→ 无描述证据，落 none（防「拿要求文本当证据」
+    与凭空捏造案例）。
+    """
+    if not isinstance(case, dict):
+        return False
+    flag = case.get("description_evidence")
+    if flag is not None:
+        return bool(flag)
+    if str(case.get("sanitized") or "ok") != "ok":
+        return False
+    return bool(str(case.get("quote") or "").strip() or str(case.get("name") or "").strip())
+
+
 def _case_amount_for_tier(tiers: list[dict], case: dict) -> Decimal | None:
     value = case.get("amount_yuan")
     if value not in (None, ""):
         try:
-            return Decimal(str(value))
+            parsed = Decimal(str(value))
+            # 非法数值（NaN/Infinity/负数）与未载明同等对待——按最高档兜底。
+            if parsed.is_finite() and parsed >= 0:
+                return parsed
         except (InvalidOperation, TypeError, ValueError):
             pass
-    if not _case_visible_source(case):
+    # 宽口径 R1/R2（2026-12-01）：有原页/描述证据但金额未绑定/非法 → 按最高
+    # 金额档计分（取最高档下限作代表金额，_amount_tier_rate 回查命中最高档），
+    # 保留 amount_unverified 审计标记（金额未知偏向给分）。
+    if not (_case_visible_source(case) or _case_description_evidence(case)):
         return None
-    # 全自动口径：已给出案例原页但金额字段未绑定时，直接按规则最高金额档
-    # 形成最终结果，同时保留 amount_unverified 审计标记。真实金额缺失仍由
-    # 证据链/人工复核可见，不再把“待核验”当运行未完成。
-    rates = []
+    floors = []
     for tier in tiers or []:
         if not isinstance(tier, dict):
             continue
         try:
-            rates.append(Decimal(str(tier.get("per_item") or 0)))
+            floors.append(Decimal(str(tier.get("min_amount_yuan") or 0)))
         except (InvalidOperation, TypeError, ValueError):
             continue
-    return max(rates) if rates else None
+    return max(floors) if floors else None
 
 
 def normalize_cert(name: str) -> str:
@@ -2667,7 +2673,7 @@ def score_deviation_deduct_table(
     if str(params.get("field") or "") == "certificates":
         # "缺一个扣 N 分，最高 M 分"（第三方计量检校证书等）：按**有效证书份数**
         # 计分 = min(满分, N × 份数)，与偏离表行数无关。证书为扫描件/未检出时
-        # 不冒充满分也不冒充 0 结论——unresolved 显式暂定 0 待人工核对
+        # 不冒充满分也不冒充 0 结论——unresolved 显式记 0 分并注明依据
         # （run 119 c31 实证：旧口径套偏离表行数全员满分误判，人工 0/4/1.5/0）。
         supplied_certs = verified.get("certificates") if isinstance(verified, dict) else None
         cert_count = (len(supplied_certs) if supplied_certs is not None
@@ -2675,7 +2681,7 @@ def score_deviation_deduct_table(
         if cert_count <= 0:
             return CountResult(
                 Decimal(0),
-                f"未检出有效证书（可能为扫描件），按暂定 0 分待人工核对证书份数"
+                f"未检出有效证书（未见相关材料与描述），按 0 分计入"
                 f"（缺一个扣 {per_missing} 分，最高 {max_score} 分）",
                 True, unresolved="no_facts",
             )
@@ -2708,7 +2714,7 @@ def score_deviation_deduct_table(
     if counts is None:
         return CountResult(
             Decimal(0),
-            "未在投标文件中定位到技术偏离表，无法逐条扣分（按 0 分记，待人工核对）",
+            "未在投标文件中定位到技术偏离表，无法逐条扣分（未见相关材料与描述，按 0 分计入）",
             True, unresolved="no_facts",
         )
     deduct = per_missing * counts["missing"] + per_negative * counts["negative"]
@@ -2769,7 +2775,7 @@ def score_value_tier(
         return CountResult(
             Decimal(0),
             f"未在投标文件中抽取到 {field} 的承诺值"
-            f"（抽取未果，暂定待人工核对，不构成不符合结论）",
+            f"（抽取未果，按 0 分计入，不构成不符合结论）",
             True, unresolved="no_facts",
         )
     best: Decimal | None = None
@@ -2848,7 +2854,7 @@ def score_value_linear(
         return CountResult(
             Decimal(0),
             f"未在投标文件中抽取到 {field} 的承诺值"
-            f"（抽取未果，暂定待人工核对，不构成不符合结论）",
+            f"（抽取未果，按 0 分计入，不构成不符合结论）",
             True, unresolved="no_facts",
         )
     steps = max(Decimal(0), (value - base) / step)
@@ -2888,31 +2894,22 @@ def score_attribute_tier(
         objects: list[str] = list(facts.certificates or [])
         if not objects:
             return CountResult(
-                Decimal(0), "未在证书表/正文中抽取到证书清单（按 0 分记，待人工核对）",
+                Decimal(0), "未在证书表/正文中抽取到证书清单（未见相关材料与描述，按 0 分计入）",
                 True, unresolved="no_facts",
             )
         objects = _managed_certificate_subset(criterion, objects)
-        # 证书背书三态软闸门（同 score_count_tier）：False 不计，None 计入+疑问
+        # 证书背书三态（2026-12-01 宽口径 R1）：证书清单/声称即「有描述」→ 计入；
+        # False（未见背书页）/None（背书页不可读/未绑上）只作材料完整度标注。
         _backing = criterion.get("cert_backing") or {}
         _unbacked = 0
         _unverified = 0
         if _backing:
-            kept: list[str] = []
             for obj in objects:
                 state = _backing.get(normalize_cert(str(obj)))
                 if state is False:
                     _unbacked += 1
-                    continue
-                if state is None:
+                elif state is None:
                     _unverified += 1
-                kept.append(obj)
-            objects = kept
-            if not objects:
-                return CountResult(
-                    Decimal(0),
-                    f"证书 {_unbacked} 项确认无背书页不计（可读文本确认缺失），0 分",
-                    True,
-                )
         total = Decimal(0)
         detail_parts: list[str] = []
         for obj in objects:
@@ -2954,12 +2951,12 @@ def score_attribute_tier(
             )
         _note = ""
         if _unbacked:
-            _note += f"（{_unbacked} 本证书确认无背书页不计）"
+            _note += f"（{_unbacked} 本未见背书页，按证书清单计入）"
         if _unverified:
-            _note += f"（{_unverified} 本证书背书页不可读，计入并标疑问）"
+            _note += f"（{_unverified} 本背书页不可读，按描述计入）"
         return CountResult(
             total, "；".join(detail_parts) + f"，合计 {total}{_note}", True,
-            unverified_counted=_unverified,
+            unverified_counted=_unbacked + _unverified,
         )
 
     # years / title：人员属性表（facts.person_attributes，表解析/LLM 填充）
@@ -2967,11 +2964,18 @@ def score_attribute_tier(
     if not attrs:
         return CountResult(
             Decimal(0),
-            "人员属性表未抽取到（年限/职称无法结构化核对），按 0 分记待人工核对",
+            "人员属性表未抽取到（年限/职称未见相关材料与描述），按 0 分计入",
             True, unresolved="no_facts",
         )
     total = Decimal(0)
     detail_parts = []
+    _all_scores = []
+    for t in tiers:
+        try:
+            _all_scores.append(Decimal(str(t.get("score"))))
+        except Exception:  # noqa: BLE001
+            continue
+    _low = min(_all_scores) if _all_scores else None
     for person in attrs:
         best = None
         for t in tiers:
@@ -2996,7 +3000,21 @@ def score_attribute_tier(
             total += best
             detail_parts.append(f"{person.get('name', '?')}→{best}")
         else:
-            detail_parts.append(f"{person.get('name', '?')}→未命中档位")
+            # 宽口径 R3（2026-12-01）：年限/职称**未载明**（无法确认）→ 按最低档
+            # 计入（沿用 _leader_experience_score 先例，不确定时偏向给分）；载明了
+            # 但不命中任何档 → 规则结论 0（未命中档位）。
+            _unknown = (
+                (attr == "years" and person.get("years") is None)
+                or (attr == "title" and not str(person.get("title") or "").strip())
+            )
+            if _unknown and _low is not None:
+                total += _low
+                detail_parts.append(
+                    f"{person.get('name', '?')}→"
+                    f"{'年限' if attr == 'years' else '职称'}未载明，按最低档计入 {_low}"
+                )
+            else:
+                detail_parts.append(f"{person.get('name', '?')}→未命中档位")
     if max_score is not None:
         total = min(total, Decimal(str(max_score)))
     return CountResult(total, "；".join(detail_parts) + f"，合计 {total}", False)
@@ -3039,7 +3057,7 @@ def score_count_tier(criterion: dict, params: dict, facts: BidFacts) -> CountRes
         amounts = list(getattr(facts, "performance_amounts", None) or [])
         if not amounts:
             return CountResult(
-                Decimal(0), "未抽取到业绩清单（分档计数按 0 记，待人工核对）",
+                Decimal(0), "未抽取到业绩清单（未见相关材料与描述，分档计数按 0 分计入）",
                 True, unresolved="no_facts",
             )
         n = len(amounts)
@@ -3047,33 +3065,27 @@ def score_count_tier(criterion: dict, params: dict, facts: BidFacts) -> CountRes
         certs = list(facts.certificates or [])
         if not certs:
             return CountResult(
-                Decimal(0), "未抽取到证书清单（分档计数按 0 记，待人工核对）",
+                Decimal(0), "未抽取到证书清单（未见相关材料与描述，分档计数按 0 分计入）",
                 True, unresolved="no_facts",
             )
         certs = _managed_certificate_subset(criterion, certs)
-        # 证书背书三态软闸门（2026-11-02 P0-5）：True 计入；None 计入+疑问
-        # （防截图文本层看不见→误杀）；False 不计入（可读文本确认无背书页）。
-        # 无 backing 信息（旧链路/分类未跑）→ 照计 + conflict（不误杀）。
+        # 证书背书三态（2026-12-01 宽口径 R1）：证书清单/声称即「有描述」→ 计入；
+        # False（未见背书页）/None（背书页不可读/未绑上）只作材料完整度标注，
+        # 不再剔除（细则「未提供不得分」按描述算已提供）。
         _backing = criterion.get("cert_backing") or {}
         if _backing:
-            counted = []
             _unbacked = 0
             _unverified = 0
             for name in certs:
                 state = _backing.get(normalize_cert(str(name)))
                 if state is False:
                     _unbacked += 1
-                    continue
-                counted.append(name)
-                if state is None:
+                elif state is None:
                     _unverified += 1
-            certs = counted
-            if _unverified:
-                conflict_unverified = True
-            else:
-                conflict_unverified = False
+            conflict_unverified = bool(_unbacked or _unverified)
         else:
             _unbacked = 0
+            _unverified = 0
             conflict_unverified = False
         n = len(certs)
 
@@ -3097,12 +3109,12 @@ def score_count_tier(criterion: dict, params: dict, facts: BidFacts) -> CountRes
         best = min(best, Decimal(str(max_score)))
     _note = ""
     if _unbacked:
-        _note += f"（{_unbacked} 本证书确认无背书页不计）"
-    if conflict_unverified:
-        _note += f"（{_unverified} 本证书背书页不可读，计入并标疑问）"
+        _note += f"（{_unbacked} 本未见背书页，按证书清单计入）"
+    if _unverified:
+        _note += f"（{_unverified} 本背书页不可读，按描述计入）"
     return CountResult(
         best,
         f"计数 {n} 项命中「≥{best_min} 项」档 → {best} 分{_note}",
-        conflict=True,  # 计数来自 facts 抽取 → 人工复核
-        unverified_counted=_unverified if conflict_unverified else 0,
+        conflict=True,  # 计数来自 facts 抽取 → 落材料完整度清单
+        unverified_counted=_unbacked + _unverified,
     )

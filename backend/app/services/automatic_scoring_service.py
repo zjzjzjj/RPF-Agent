@@ -75,47 +75,23 @@ def _material_review_pending(criterion: dict, pages: list[dict], detail: str, *,
                              subtotal: Decimal | None = None, facts: dict | None = None,
                              missing: list[str] | None = None, evidence: list[dict] | None = None,
                              attempts: list[dict] | None = None) -> CellOutcome:
+    """R4（2026-12-01 用户拍板）：终态出分构造器（原「材料核验挂起」收口）。
+
+    自动核验受限时不再挂「暂定 0 待人工」：按已核实小计/描述计入（含 0 分
+    终态），理由注明缺什么、线索页在哪——一切格子有最终分。fallback 载荷
+    保留 required_materials/candidate_pages/unverified_records，驱动
+    「材料完整度/描述兜底清单」展示（透明审计，不是待办）。
+    """
     facts = facts or {}
     attempts = attempts or []
-    evidence = evidence or []
+    evidence = list(evidence or [])
     records = facts.get("unverified_records") or facts.get("verified_cases") or []
-    # 已核实小计 > 0 时，先按已核实材料直接计分；未核验案例只留警示，
-    # 不让额外待核验案例把已有正向证据整体清零或阻塞排名。
-    if subtotal is not None and Decimal(str(subtotal)) > 0:
-        partial = {
-            "reason": detail,
-            "value": str(subtotal),
-            "value_role": "verified_subtotal",
-            "required_materials": list(dict.fromkeys([*(missing or []), *parse_required_artifacts(
-                "\n".join(str(criterion.get(key) or "") for key in
-                           ("required_evidence", "description", "source_quote"))
-            )])),
-            "candidate_pages": [
-                {"document_id": p.get("document_id"), "page_no": p.get("page_no")}
-                for p in pages
-            ],
-            "unverified_records": records,
-        }
-        return CellOutcome(
-            "pass", f"{detail}；未核验案例暂不计入，按已核实小计 {subtotal} 分直接计分",
-            Decimal(str(subtotal)), evidence, pages, "deterministic", len(attempts) or 1,
-            {
-                "auto_review": {
-                    "state": "completed",
-                    "basis": "deterministic",
-                    "reasoning": detail,
-                    "calculation": f"按已核实小计 {subtotal} 分直接计分",
-                    "partial_material_review": partial,
-                    "coverage_complete": False,
-                },
-                "verified_facts": facts,
-                "attempt_history": attempts,
-            },
-            [{
-                "message": f"{detail}；已核实小计 {subtotal} 分直接计分，未核验案例暂不计入",
-                "partial_material_review": partial,
-            }],
-        )
+    scoring_cell = criterion.get("score_type") not in ("veto", "match")
+    value: Decimal | None = None
+    if subtotal is not None:
+        value = Decimal(str(subtotal))
+    elif scoring_cell:
+        value = Decimal(0)
     named_pages = list(evidence)
     for record in records:
         if isinstance(record, dict):
@@ -125,27 +101,51 @@ def _material_review_pending(criterion: dict, pages: list[dict], detail: str, *,
                          if (ref.get("document_id"), ref.get("page_no")) in source_keys)
     rule = "\n".join(str(criterion.get(key) or "")
                      for key in ("required_evidence", "description", "source_quote"))
+    required_materials = list(dict.fromkeys([*(missing or []), *parse_required_artifacts(rule)]))
+    note = str(detail or "自动核验受限")
+    if required_materials:
+        note += "；所需材料/线索：" + "、".join(str(m) for m in required_materials[:6])
+    if scoring_cell:
+        note += f"；按已见材料与描述计 {value} 分"
+    else:
+        note += "；未见确定性否决依据，按通过计入"
+    calculation = (
+        f"自动核验受限（{detail}），按已见材料与描述计 {value} 分"
+        if scoring_cell else f"自动核验受限（{detail}），未见确定性否决依据，按通过计入"
+    )
     fallback = {
         "kind": "material_review_pending", "basis": "machine_fallback",
-        "value": str(subtotal) if subtotal is not None else None,
+        "value": str(value) if value is not None else None,
         "reason": detail, "score_type": criterion.get("score_type"),
-        "required_materials": list(dict.fromkeys([*(missing or []), *parse_required_artifacts(rule)])),
+        "required_materials": required_materials,
         "candidate_pages": [{"document_id": doc, "page_no": page} for doc, page in keys],
         "unverified_records": records,
+        "terminal": True,
+    }
+    if scoring_cell:
+        verdict = "pass" if value is not None and value > 0 else "fail"
+    else:
+        verdict = "pass"  # 判定类歧义 → 偏向通过（R3/R4）
+    raw = {
+        "fallback": fallback, "coverage_complete": False, "attempt_history": attempts,
+        "verified_facts": facts,
+        "auto_finalized": True,
+        "calculation": calculation,
     }
     return CellOutcome(
-        "concern", detail, None, evidence, pages, "fallback", len(attempts) or 1,
-        {"fallback": fallback, "coverage_complete": False, "attempt_history": attempts,
-         "verified_facts": facts},
-        [{"message": detail, "fallback_score": fallback}],
+        verdict, note, value, evidence, pages, "fallback", len(attempts) or 1,
+        raw,
+        [{"message": note, "fallback_score": fallback, "auto_finalized": True}],
     )
 
 
 def _presence_outcome(result, criterion: dict, pages: list[dict]) -> CellOutcome:
-    """材料存在性结论 → CellOutcome（present/absent 确定性；unverified 暂定待复核）。"""
+    """材料存在性结论 → CellOutcome（present/absent 确定性；unverified 按 R3
+    偏向给分终态——2026-12-01 用户拍板，不再挂「暂定待复核」）。"""
     detail = str(getattr(result, "detail", "") or "")
+    state = getattr(result, "state", "unverified")
     presence_raw = {
-        "state": getattr(result, "state", "unverified"),
+        "state": state,
         "windows": getattr(result, "windows", []) or [],
         "material_pages": getattr(result, "material_pages", []) or [],
         "years": getattr(result, "years", {}) or {},
@@ -154,40 +154,48 @@ def _presence_outcome(result, criterion: dict, pages: list[dict]) -> CellOutcome
     raw = {
         "calculation": detail,
         "presence": presence_raw,
-        "coverage_complete": getattr(result, "state", "") != "unverified",
-        "confirmed_absent": getattr(result, "state", "") == "absent",
-        "zero_reason": "confirmed_absent" if getattr(result, "state", "") == "absent" else None,
+        "coverage_complete": state != "unverified",
+        "confirmed_absent": state == "absent",
+        "zero_reason": "confirmed_absent" if state == "absent" else None,
     }
-    if getattr(result, "state", "") == "unverified":
-        reason = "材料存在性尚未完成原页核验，未生成最终分"
+    if state == "unverified":
+        # R3/R4：存在性未能机器确认 → 偏向给分（按有利计入），终态出分并
+        # 注明裁量依据；所需材料线索保留在 fallback 载荷供材料完整度清单。
+        params = dict(criterion.get("params") or {})
+        maximum = Decimal(str(criterion.get("max_score") or 0))
+        try:
+            per_item = Decimal(str(params.get("per_item") or 0))
+        except (InvalidOperation, TypeError, ValueError):
+            per_item = Decimal(0)
+        bias_score = (min(per_item, maximum) if per_item > 0 else maximum).quantize(Decimal("0.01"))
+        reason = f"{detail}；存在性未能机器确认，按有利计入（裁量：不确定时偏向给分）"
+        raw["calculation"] = f"存在性未能机器确认，按有利计入 {bias_score} 分"
+        raw["discretion_note"] = "存在性未能机器确认，按有利计入"
         fallback = {
             "kind": "material_review_pending",
             "reason_code": "presence_unverified",
-            "value": None,
+            "value": str(bias_score),
             "value_role": "verified_subtotal",
             "basis": "machine_fallback",
             "reason": reason,
             "windows": presence_raw["windows"],
-            "missing_years": [year for year, state in presence_raw["years"].items()
-                              if state != "present"],
+            "missing_years": [year for year, ystate in presence_raw["years"].items()
+                              if ystate != "present"],
             "score_type": criterion.get("score_type"),
             "technical_error": True,
+            "terminal": True,
         }
         raw["fallback"] = fallback
         return CellOutcome(
-            "concern", reason, None, [], pages, "fallback", 1, raw,
-            [{
-                "message": reason,
-                "verdict_source": "deterministic",
-                "fallback_score": fallback,
-                "unresolved": "presence_unverified",
-            }],
+            "pass" if bias_score > 0 else "fail", reason, bias_score, [], pages,
+            "deterministic", 1, raw,
+            [{"message": reason, "verdict_source": "deterministic", "auto_finalized": True}],
         )
     score = getattr(result, "score", None)
     verdict = "pass" if score is not None and score > 0 else "fail"
     return CellOutcome(
         verdict, detail, score, [], pages, "deterministic", 1, raw,
-        [{"message": detail + "（需人工抽核）", "verdict_source": "deterministic"}],
+        [{"message": detail, "verdict_source": "deterministic"}],
     )
 
 
@@ -206,32 +214,36 @@ def _presence_unverified_outcome(
 def _value_extraction_unresolved_outcome(
     criterion: dict, pages: list[dict], detail: str,
 ) -> CellOutcome:
-    """承诺值抽取未果时保留人工复核，不生成暂定数值分。"""
-    reason = "承诺值抽取未形成可核验终态，未生成最终分"
+    """承诺值抽取未果（R4 终态，2026-12-01）：正则/全文/残差三级抽取均未见
+    承诺描述 → 按 0 分计入并注明（终态，不再「未生成最终分」）。"""
+    scoring_cell = criterion.get("score_type") not in ("veto", "match")
+    value = Decimal(0) if scoring_cell else None
+    reason = "未见相关承诺描述（正则/全文/残差抽取均未果），按 0 分计入"
     fallback = {
         "kind": "material_review_pending",
         "reason_code": "value_extraction_unresolved",
-        "value": None,
+        "value": str(value) if value is not None else None,
         "value_role": "verified_subtotal",
         "basis": "machine_fallback",
         "reason": reason,
         "score_type": criterion.get("score_type"),
         "technical_error": True,
+        "terminal": True,
     }
     raw = {
         "calculation": reason,
         "coverage_complete": False,
-        "zero_reason": "value_extraction_unresolved",
+        "zero_reason": "no_evidence",
         "fallback": fallback,
+        "auto_finalized": True,
         "technical_detail": str(detail or "").strip()[:500],
     }
     return CellOutcome(
-        "concern", reason, None, [], pages, "fallback", 1, raw,
+        ("fail" if scoring_cell else "pass"), reason, value, [], pages, "fallback", 1, raw,
         [{
             "message": reason,
             "verdict_source": "deterministic",
-            "fallback_score": fallback,
-            "unresolved": "no_facts",
+            "auto_finalized": True,
         }],
     )
 
@@ -794,8 +806,15 @@ def _inject_deterministic_cert_backing(criterion: dict, decision, pages: list[di
 def _verified_count(criterion: dict, decision, pages: list[dict]) -> tuple[Decimal, str, dict]:
     """AI supplies evidence-backed facts; existing rule engines supply arithmetic."""
     values = dict(decision.facts or {})
+    _notes: list[str] = []
     if not decision.coverage_complete:
-        raise _MaterialReviewPending("客观计分仍需核验相关原页", facts=values)
+        # R4（2026-12-01）：检索范围不完整不挂起——按已见材料/描述计入并注明。
+        _notes.append("检索范围不完整，按已见材料/描述计入")
+
+    def _done(score, detail):  # noqa: ANN001, ANN202
+        if _notes:
+            detail = f"{detail}；" + "；".join(_notes)
+        return score, detail, values
     params = dict(criterion.get("params") or {})
     _validate_objective_rule(criterion, params)
     amount_tiers = any(isinstance(t, dict) and ("min_amount_yuan" in t or "max_amount_yuan" in t)
@@ -894,13 +913,14 @@ def _verified_count(criterion: dict, decision, pages: list[dict]) -> tuple[Decim
         missing_certs = [cert for cert in certificates if normalize_cert(cert) not in queried
                          and backing.get(normalize_cert(cert)) is not False]
         if missing_certs:
-            raise _MaterialReviewPending("仍需核验对应证书的认证平台查询结果截图", facts=values,
-                                         missing=[f"{cert} 认证平台查询结果截图" for cert in missing_certs])
+            # R1（2026-12-01）：缺平台查询截图只标注不挂起——按证书清单计入。
+            _notes.append(f"{len(missing_certs)} 本证书未见认证平台查询结果截图，按证书清单计入")
         values["cert_section_present"] = bool(queried)
     if certificates and "截图" in material_rule:
         if not isinstance(values.get("cert_section_present"), bool):
-            raise _MaterialReviewPending("仍需核验本项认证证书及对应的查询截图", facts=values,
-                                         missing=["查询截图"])
+            # R1：截图节未能机器确认 → 按证书清单计入并标注。
+            _notes.append("未见平台查询截图，按证书清单计入")
+            values["cert_section_present"] = None
         if values["cert_section_present"] is False:
             prepared["cert_backing"] = {normalize_cert(cert): False for cert in certificates}
     cases = values.get("verified_cases")
@@ -922,7 +942,9 @@ def _verified_count(criterion: dict, decision, pages: list[dict]) -> tuple[Decim
                 raise LLMError("案例缺少可核验名称")
             if (str(case.get("sanitized") or "ok") != "ok"
                     or any(case.get(key) for key in ("unresolved", "verification_failed", "abstain", "provisional"))):
-                raise _MaterialReviewPending("案例仍有引文或材料须补评", facts=values)
+                # R2/R4（2026-12-01）：引文/核验未决不整格挂起——sanitize 未过
+                # 的案例无描述证据、由计分闸门剔除；未决案例有描述即计入。
+                _notes.append(f"案例「{str(case.get('name') or '')[:20]}」引文或核验未决，按已见材料/描述处置")
             identity = (re.sub(r"\s", "", case["name"]), str(case.get("person") or ""))
             if identity in identities:
                 raise LLMError("案例清单存在重复，须合并同一案例的跨页证明材料后重算")
@@ -938,20 +960,13 @@ def _verified_count(criterion: dict, decision, pages: list[dict]) -> tuple[Decim
                     case["role"] = role
             if params.get("min_amount_yuan") or amount_tiers:
                 if case.get("amount_yuan") is None or _decimal(case["amount_yuan"], "案例金额") < 0:
-                    if config.case_unverified_count_enabled():
-                        # 已提供了原页/案例，全自动口径不再把金额绑定失败当运行未完成；
-                        # score_count 会按最高金额档直接计分并保留 amount_unverified。
-                        case["unverified"] = True
-                        case["unverified_reason"] = "amount_unverified"
-                        case["amount_fallback"] = "highest_tier_from_visible_case"
-                    else:
-                        raise _MaterialReviewPending("仍需核验案例合同金额", facts=values,
-                                                     missing=["合同金额"])
-            if params.get("person_scope") == "leader" and "运维" in (
-                str(criterion.get("name") or "") + str(criterion.get("description") or "")
-            ) and not isinstance(case.get("type_eligible"), bool):
-                    raise _MaterialReviewPending("仍需核验类似运维案例的项目类型", facts=values,
-                                                 missing=["类似运维案例的项目类型"])
+                    # R1（2026-12-01）：金额未绑定不挂起——score_count 按最高档
+                    # 计入并保留 amount_unverified（金额未知偏向给分）。
+                    case["unverified"] = True
+                    case["unverified_reason"] = "amount_unverified"
+                    case["amount_fallback"] = "highest_tier_from_visible_case"
+            # 类型歧义（type_eligible 非 bool）不再挂起：score_count 按 R3
+            # 「不确定时偏向给分」保留案例并落裁量注记。
     if isinstance(values.get("cert_section_present"), bool):
         prepared["cert_section_present"] = values["cert_section_present"]
     engine = params.get("engine")
@@ -971,9 +986,8 @@ def _verified_count(criterion: dict, decision, pages: list[dict]) -> tuple[Decim
     if (params.get("field") == "cmmi" and result.unresolved == "certificate_unverified"
             and not prepared.get("certificate_details") and decision.coverage_complete
             and (facts.cert_claims or facts.certificates)):
-        return (Decimal(0),
-                "完整检索仅见认证标题或声称，未提供可核验的等级、有效期证书，按细则要求计 0 分",
-                values)
+        return _done(Decimal(0),
+                     "完整检索仅见认证标题或声称，未提供可核验的等级、有效期证书，按细则要求计 0 分")
     if result.unresolved:
         if decision.confirmed_absent and decision.coverage_complete and result.unresolved == "no_facts":
             rule = requirements + str(criterion.get("description") or "") + str(criterion.get("source_quote") or "")
@@ -981,9 +995,8 @@ def _verified_count(criterion: dict, decision, pages: list[dict]) -> tuple[Decim
                 scans = _unverified_scan_evidence(decision, pages)
                 if scans:
                     # 2026-11-19 run144 实证：纯文本模式下整页扫描件只剩页眉，
-                    # 模型会把“没读到”判成“未提供”，确定性计数再把这个
-                    # confirmed_absent 折成 0 分。只要复核页里有未 OCR 整页
-                    # 扫描件，就不能按材料缺失计 0——转人工/暂定。
+                    # 模型会把“没读到”判成“未提供”。只要复核页里有未 OCR 整页
+                    # 扫描件，就不能按材料缺失计 0——转存在性复核（R3 偏向给分）。
                     err = LLMError(
                         "材料缺失结论涉及未 OCR 整页扫描件，不能确认未提供；"
                         "已转材料存在性复核")
@@ -994,36 +1007,20 @@ def _verified_count(criterion: dict, decision, pages: list[dict]) -> tuple[Decim
                 if engine != "attribute_tier" and params.get("tiers") and not amount_tiers:
                     from app.engine.objective import _tier_score
                     score = _tier_score(params["tiers"], Decimal(0)) or Decimal(0)
-                return _score_in_range(score, criterion), f"完整检索确认符合计分条件的数量为 0，按冻结计数规则计 {score} 分", values
+                return _done(_score_in_range(score, criterion),
+                             f"完整检索确认符合计分条件的数量为 0，按冻结计数规则计 {score} 分")
             if re.search(r"不(?:予)?得分|不计分|(?:计|得|为|扣至)\s*0\s*分", rule):
-                return Decimal(0), "完整材料检索确认无所需证明，按细则明确规定计 0 分", values
-        if (result.unresolved == "cases_unverified" or params.get("field") == "cmmi"
-                or (result.unresolved == "no_facts"
-                and engine not in ("value_tier", "value_linear", "deviation_deduct_table"))):
-            raise _MaterialReviewPending(result.detail, facts=values)
-        raise LLMError(f"客观项事实或评分口径仍未解决：{result.unresolved}")
-    if result.unverified_counted:
-        verified_only = result.score_verified_only
-        if verified_only is None and params.get("field") == "certificates" and certificates:
-            checked_facts = BidFacts(text="", certificates=[cert for cert in certificates
-                                    if backing.get(normalize_cert(cert)) is True])
-            verified_only = scorer(prepared, params, checked_facts).score
-        if result.score > 0 and config.case_unverified_count_enabled():
-            # 全自动模式：已提供原页/案例且已有正向可计分时直接定分，
-            # 未核验案例只留审计警示，不再阻塞整格或排名。
-            return (_score_in_range(result.score, criterion),
-                    result.detail + "；未核验案例暂不计入，按已核实分直接计分",
-                    values)
-        raise _MaterialReviewPending(
-            result.detail, facts=values,
-            subtotal=_score_in_range(verified_only, criterion) if verified_only is not None else None,
-        )
-    if result.zero_reason in ("unreadable", "cases_unverified", "gate_named_missing",
-                              "material_unverified"):
-        raise _MaterialReviewPending(result.detail, facts=values)
+                return _done(Decimal(0), "完整材料检索确认无所需证明，按细则明确规定计 0 分")
+        if (result.unresolved == "no_facts" and not decision.coverage_complete
+                and engine not in ("value_tier", "value_linear", "deviation_deduct_table")):
+            # 检索范围不全 + 没抽到事实：走补读轮重试（可能找回案例/描述），
+            # 轮次穷尽后由终态构造器按已见材料/描述出分（含 0 分终态）。
+            raise _MaterialReviewPending(result.detail, facts=values,
+                                         subtotal=_score_in_range(result.score, criterion))
+        return _done(_score_in_range(result.score, criterion), result.detail)
     # Heuristic conflict alone is discharged by the evidence-backed second pass;
     # missing factual inputs above remain execution failures.
-    return _score_in_range(result.score, criterion), result.detail, values
+    return _done(_score_in_range(result.score, criterion), result.detail)
 
 
 def _verified_price_limit(criterion: dict, decision) -> tuple[str, str, dict]:
@@ -1276,24 +1273,28 @@ def _assess_cell(criterion: dict, pages: list[dict], data_class: str, gateway_fa
             if material_review and (isinstance(exc, EvidenceBindingError)
                                     or isinstance(exc.__cause__, EvidenceBindingError)):
                 attempts.append({"round": round_no, "state": "failed", "error": str(exc)})
-                return _material_review_pending(c, current_pages, "补核证明材料原页及其归属", attempts=attempts)
+                return _material_review_pending(
+                    c, current_pages,
+                    "证明材料原页未能绑定归属（证据页定位失败），按已见材料与描述计入",
+                    attempts=attempts)
             if getattr(exc, "presence_unverified", False):
                 if material_review and getattr(exc, "unverified_scan_pages", None):
                     attempts.append({"round": round_no, "state": "failed", "error": str(exc)})
-                    outcome = _material_review_pending(c, current_pages, "继续核对关联证明材料原页",
-                                                       facts=decision.facts if decision is not None else None,
-                                                       evidence=decision.evidence if decision is not None else [],
-                                                       attempts=attempts)
+                    outcome = _material_review_pending(
+                        c, current_pages,
+                        "材料缺失结论涉及未 OCR 扫描页，无法确认未提供，按已见材料与描述计入",
+                        facts=decision.facts if decision is not None else None,
+                        evidence=decision.evidence if decision is not None else [],
+                        attempts=attempts)
                     # These refs came from a coverage guard over the whole file.
                     # Leave ranking to the criterion's case/section evidence.
                     outcome.raw["unverified_scan_pages"] = exc.unverified_scan_pages
                     return outcome
-                # auto_review absence 防线：确认“未提供”的窗口里有未 OCR
-                # 整页扫描件 → 不能按材料缺失结项，也不能按 stop 让整轮停下；
-                # 定格为“未核验待人工复核”（不计入正式总分）。
+                # absence 防线：确认“未提供”的窗口里有未 OCR 整页扫描件 →
+                # 不能按材料缺失结项；转存在性复核按 R3 偏向给分（终态出分）。
                 outcome = _presence_unverified_outcome(
                     c, current_pages,
-                    str(exc) or "材料缺失结论涉及未 OCR 扫描页，需人工复核",
+                    str(exc) or "材料缺失结论涉及未 OCR 扫描页，不能确认未提供",
                 )
                 outcome.attempts = round_no + 1
                 return outcome
@@ -1348,17 +1349,15 @@ def _write_closure_fallback(s, row: ScoreRecord, criterion: dict, error: BaseExc
     unreadable_pages = list(getattr(error, "unreadable_pages", []) or [])
     candidate_pages = list(getattr(error, "candidate_pages", []) or unreadable_pages)
     required_materials = {
-        "reading_incomplete": "补读并核验原页",
-        "evidence_binding": "复核原批次证据绑定",
-        "model_output_incomplete": "人工复核模型输出与原页证据",
-        "execution_incomplete": "自动核验已完成的评审工作",
+        "reading_incomplete": "原页读取未完成（可补读原页后复算）",
+        "evidence_binding": "证据绑定未闭合（可复核证据页归属）",
+        "model_output_incomplete": "模型输出不完整（可重新核验）",
+        "execution_incomplete": "自动核验未走完（可重试执行）",
     }[reason_code]
     rejected = sanitize_rejected_evidence(getattr(error, "rejected_evidence", None))
-    # P0-A（2026-11-28）暂定分取值次序（「崩溃小计不外泄」的落实方式）：
-    #   ①确定性重算的 verified-only 小计（_maybe_vl_rescue 挂载）→ 暂定采用；
-    #   ②崩溃模型小计（auto_review 挂载，verified_subtotal_source="model_crash"）
-    #     只入审计，绝不进暂定/最终分；
-    #   ③其余 → 暂定 0（非评审结论，可续核翻案）。
+    # 取值次序（R4 终态，2026-12-01）：①确定性重算小计（_maybe_vl_rescue 挂载
+    # provisional_value）→ 定分；②崩溃模型小计（verified_subtotal_source=
+    # "model_crash"）只入审计，绝不进分（红线）；③其余 → 终态 0 并注明原因。
     crash_subtotal = (subtotal_value
                       if getattr(error, "verified_subtotal_source", None) == "model_crash" else None)
     deterministic_value = getattr(error, "provisional_value", None)
@@ -1369,15 +1368,22 @@ def _write_closure_fallback(s, row: ScoreRecord, criterion: dict, error: BaseExc
                 deterministic_value = None
         except (InvalidOperation, TypeError, ValueError):
             deterministic_value = None
+    if crash_subtotal is not None:
+        settled_value = None  # 崩溃小计只入审计
+    elif deterministic_value is not None:
+        settled_value = deterministic_value
+    elif subtotal_value is not None:
+        settled_value = subtotal_value
+    else:
+        settled_value = None
     fallback = {
         "kind": "material_review_pending",
         "reason_code": reason_code,
-        "value": (str(crash_subtotal) if crash_subtotal is not None
-                  else str(deterministic_value) if deterministic_value is not None
-                  else str(subtotal_value) if subtotal_value is not None else None),
+        "value": (str(settled_value) if settled_value is not None
+                  else str(crash_subtotal) if crash_subtotal is not None else None),
         "value_role": "verified_subtotal",
         "value_source": ("model_crash" if crash_subtotal is not None
-                         else "deterministic" if deterministic_value is not None
+                         else "deterministic" if settled_value is not None
                          else "unverified"),
         "basis": "machine_fallback",
         "reason": reason,
@@ -1386,6 +1392,7 @@ def _write_closure_fallback(s, row: ScoreRecord, criterion: dict, error: BaseExc
         "error_code": str(getattr(error, "code", type(error).__name__)),
         "required_materials": [required_materials],
         "candidate_pages": candidate_pages,
+        "terminal": True,
     }
     if unreadable_pages:
         fallback["unreadable_pages"] = unreadable_pages
@@ -1393,43 +1400,30 @@ def _write_closure_fallback(s, row: ScoreRecord, criterion: dict, error: BaseExc
         fallback["rejected_evidence"] = rejected
 
     scoring = criterion.get("score_type") not in ("veto", "match")
-    full_auto = config.full_auto_finalization_enabled()
-    provisional_on = config.technical_provisional_enabled()
-    if full_auto and provisional_on:
-        # P0-A「暂定分+保留续跑」：管线技术失败≠投标人缺材料——格记暂定分
-        # 计入总分直接排名（零未定分拍板），同时保留续跑可翻案；崩溃模型
-        # 小计只入审计（fallback.value，value_source=model_crash）。
-        if scoring:
-            provisional_value = deterministic_value if deterministic_value is not None else Decimal("0")
-        else:
-            provisional_value = None
-        provisional_source = "deterministic" if deterministic_value is not None else "none"
-        row.final_score = provisional_value
-        row.machine_score = (provisional_value
-                             if scoring and criterion.get("score_type") != "subjective" else None)
-        row.ai_suggested_score = (provisional_value
+    final_value = settled_value if settled_value is not None else (Decimal("0") if scoring else None)
+    if scoring:
+        row.final_score = final_value
+        row.machine_score = (final_value
+                             if criterion.get("score_type") != "subjective" else None)
+        row.ai_suggested_score = (final_value
                                   if criterion.get("score_type") == "subjective" else None)
-        row.machine_status = "concern"
+        row.machine_status = "pass" if final_value is not None and final_value > 0 else "fail"
     else:
-        final_value = subtotal_value if subtotal_value is not None else (Decimal("0") if scoring else None)
-        provisional_value = final_value
-        provisional_source = "legacy_settled" if full_auto else None
-        if full_auto:
-            row.final_score = final_value
-            row.machine_score = final_value if scoring and criterion.get("score_type") != "subjective" else None
-            row.ai_suggested_score = final_value if criterion.get("score_type") == "subjective" else None
-            row.machine_status = ("pass" if final_value is not None and final_value > 0 else "fail") if scoring else "concern"
-        else:
-            row.final_score = None
-            row.machine_score = None
-            row.ai_suggested_score = None
-            row.machine_status = "concern"
+        # 判定类技术受限 → 未见确定性否决依据，偏向通过（R3/R4）。
+        row.final_score = None
+        row.machine_score = None
+        row.ai_suggested_score = None
+        row.machine_status = "pass"
     row.review_status = "auto_confirmed"
     row.evidence_status = "none"
     row.ai_reasoning = reason
     row.evaluator_actor = "auto"
     row.confirm_time = utcnow()
-    provisional_cell = bool(full_auto and provisional_on)
+    calculation = (
+        f"自动核验受限（{reason}），按已见材料与描述计 {final_value} 分"
+        if scoring and final_value is not None
+        else f"自动核验受限（{reason}），未见确定性否决依据，按通过计入"
+    )
     row.ai_raw_json = {
         "attempt_history": sanitize_validation_history(getattr(error, "attempt_history", None)),
         "validation_history": sanitize_validation_history(getattr(error, "validation_history", None)),
@@ -1441,26 +1435,22 @@ def _write_closure_fallback(s, row: ScoreRecord, criterion: dict, error: BaseExc
             "basis": "fallback",
             "reasoning": reason,
             "fallback": fallback,
-            "auto_finalized": full_auto,
-            "coverage_complete": False if provisional_cell else full_auto,
-            "provisional": provisional_cell,
-            "provisional_value": (str(provisional_value)
-                                  if provisional_cell and provisional_value is not None else None),
-            "provisional_source": provisional_source if provisional_cell else None,
-            "resumable": provisional_cell,
-            "calculation": (f"自动核验未形成可核验终态，暂定 {provisional_value if provisional_value is not None else 0} 分"
-                            f"（非评审结论，续核后可重算）" if provisional_cell
-                            else f"自动核验完成，按当前材料计 {provisional_value if provisional_value is not None else 0} 分"
-                            if full_auto else None),
+            "auto_finalized": True,
+            "coverage_complete": False,
+            "provisional": False,
+            "provisional_value": None,
+            "provisional_source": None,
+            "resumable": False,
+            "calculation": calculation,
             "error_code": fallback["error_code"],
         },
     }
     warnings = [{
-        "message": reason if not provisional_cell else f"{reason}（暂定 {provisional_value if provisional_value is not None else 0} 分，非评审结论，续核后可重算）",
+        "message": f"{reason}（{calculation}）",
         "fallback_score": fallback,
         "technical_error": True,
-        "auto_finalized": full_auto,
-        "provisional": provisional_cell,
+        "auto_finalized": True,
+        "provisional": False,
     }]
     vl_note = getattr(error, "vl_fallback_note", None)
     if isinstance(vl_note, dict):
@@ -1483,7 +1473,7 @@ def _write_closure_fallback(s, row: ScoreRecord, criterion: dict, error: BaseExc
     s.add(ReviewRecord(
         subject_type="score", subject_id=str(row.id), action="confirm", actor="auto",
         reason=reason,
-        new_value_json={"verdict": "concern", "score": None,
+        new_value_json={"verdict": row.machine_status, "score": str(row.final_score) if row.final_score is not None else None,
                         "auto_review": row.ai_raw_json["auto_review"]},
     ))
 
@@ -1520,7 +1510,7 @@ def _vl_note(outcome: CellOutcome | None, note: dict,
         outcome.raw = raw
         outcome.warnings = [*list(outcome.warnings or []), {
             "verdict_source": "visual",
-            "message": f"视觉AI兜底未定分：{note.get('reason')}",
+            "message": f"视觉AI核验未产出计分事实：{note.get('reason')}",
         }]
     if error is not None:
         try:
@@ -2214,75 +2204,42 @@ def _persist_cell(run_id: int, bidder_id: int, criterion: dict, outcome: CellOut
             _write_closure_fallback(s, row, criterion, error)
             return
         else:
-            # 全自动口径：material_review_pending 收敛为已落值结果。
-            # 有确定性已核实小计（>0）按小计定分；没有小计按 P0-A「暂定分+
-            # 保留续跑」记暂定 0（非评审结论，可续核翻案），崩溃模型小计只
-            # 入审计（value_source=model_crash 不得作为定格值）。
-            if (config.full_auto_finalization_enabled()
-                    and outcome is not None and outcome.basis == "fallback"):
+            # 全自动收口（R4 终态，2026-12-01）：fallback 形状 outcome 恒定格——
+            # 按已核实小计/描述值定分（含 0 分终态），崩溃模型小计只入审计
+            # （value_source=model_crash 不得作为定格值，红线）。不再有
+            # 「暂定分+保留续跑」（P0-A 机制退役）。
+            if (outcome is not None and outcome.basis == "fallback"
+                    and (outcome.raw or {}).get("fallback")):
                 fallback_payload = (outcome.raw or {}).get("fallback") or {}
                 if (fallback_payload.get("kind")
                         and fallback_payload.get("kind") != "duplicate_summary"):
-                    try:
-                        finalized_value = Decimal(str(fallback_payload.get("value")))
-                    except (InvalidOperation, TypeError, ValueError):
-                        finalized_value = None
-                    if (finalized_value is not None and finalized_value > 0
-                            and fallback_payload.get("value_source") != "model_crash"):
-                        outcome.score = finalized_value
-                        outcome.verdict = ("pass" if finalized_value > 0 else "fail"
-                                           if criterion.get("score_type") not in ("veto", "match") else "concern")
-                        outcome.basis = "deterministic"
-                        outcome.reasoning = "自动核验完成，已按当前材料形成最终结果"
-                        outcome.raw = {
-                            **(outcome.raw or {}),
-                            "auto_finalized": True,
-                            "partial_material_review": fallback_payload,
-                            "calculation": f"自动核验完成，按当前材料计 {finalized_value} 分",
-                        }
-                    elif config.technical_provisional_enabled():
-                        # P0-A：无确定性已核实小计 → 暂定 0 + 保留续跑。
-                        scoring_cell = criterion.get("score_type") not in ("veto", "match")
-                        outcome.score = Decimal("0") if scoring_cell else None
-                        outcome.verdict = "concern"
-                        outcome.raw = {
-                            **(outcome.raw or {}),
-                            "auto_finalized": True,
-                            "provisional": True,
-                            "provisional_value": str(outcome.score) if outcome.score is not None else None,
-                            "provisional_source": "none",
-                            "partial_material_review": fallback_payload,
-                            "calculation": "自动核验未形成可核验终态，暂定 0 分（非评审结论，续核后可重算）",
-                        }
+                    if fallback_payload.get("value_source") == "model_crash":
+                        finalized_value = None  # 崩溃小计只入审计
                     else:
-                        # 回滚通道（BID_EVAL_TECHNICAL_PROVISIONAL=0）：旧收口语义。
-                        outcome.score = finalized_value if finalized_value is not None else Decimal("0")
-                        outcome.verdict = ("pass" if outcome.score > 0 else "fail"
-                                           if criterion.get("score_type") not in ("veto", "match") else "concern")
-                        outcome.basis = "deterministic"
-                        outcome.reasoning = "自动核验完成，已按当前材料形成最终结果"
-                        outcome.raw = {
-                            **(outcome.raw or {}),
-                            "auto_finalized": True,
-                            "partial_material_review": fallback_payload,
-                            "calculation": f"自动核验完成，按当前材料计 {outcome.score} 分",
-                        }
-            if outcome is not None and outcome.basis == "fallback" and outcome.score is None:
-                fallback_payload = (outcome.raw or {}).get("fallback") or {}
-                try:
-                    positive_subtotal = Decimal(str(fallback_payload.get("value")))
-                except (InvalidOperation, TypeError, ValueError):
-                    positive_subtotal = None
-                if (fallback_payload.get("kind")
-                        and fallback_payload.get("kind") != "duplicate_summary"
-                        and positive_subtotal is not None and positive_subtotal > 0):
-                    outcome.score = positive_subtotal
-                    outcome.verdict = "pass"
-                    outcome.basis = "deterministic"
+                        try:
+                            finalized_value = Decimal(str(fallback_payload.get("value")))
+                        except (InvalidOperation, TypeError, ValueError):
+                            finalized_value = None
+                    scoring_cell = criterion.get("score_type") not in ("veto", "match")
+                    if outcome.score is None:
+                        outcome.score = finalized_value
+                    if scoring_cell and outcome.score is None:
+                        outcome.score = Decimal("0")
+                    if scoring_cell:
+                        outcome.verdict = ("pass" if outcome.score is not None and outcome.score > 0
+                                           else "fail")
+                    elif outcome.verdict not in ("pass", "fail"):
+                        outcome.verdict = "pass"  # 判定类歧义 → 偏向通过（R3/R4）
                     outcome.raw = {
                         **(outcome.raw or {}),
+                        "auto_finalized": True,
                         "partial_material_review": fallback_payload,
-                        "calculation": f"按已核实小计 {positive_subtotal} 分直接计分",
+                        "calculation": (
+                            f"按已见材料与描述计 {outcome.score} 分"
+                            if scoring_cell and outcome.score is not None
+                            else str((outcome.raw or {}).get("calculation")
+                                     or "自动核验受限，按当前材料形成终态结论")
+                        ),
                     }
             if (criterion.get("score_type") in ("veto", "match")
                     and outcome is not None and outcome.verdict == "fail"
@@ -2683,16 +2640,16 @@ def _price_stage(run_id: int, manifest: dict, criteria: list[dict], prices: dict
                                or bool(gate_fallback_codes) or evidence_warning is not None)
                 reason = result.explanation
                 if evidence_warning:
-                    reason += ("；暂定价格：证据页未能加载（报价为开标一览表确定性抽取，"
-                               "证据展示降级），复核报价后应定分")
+                    reason += ("；报价为开标一览表确定性抽取（证据页未能加载，"
+                               "证据展示降级）")
                 if missing_gate:
-                    reason += (f"；暂定价格：门槛所需评分尚未完成（{', '.join(missing_gate)}），"
-                               "按未剔除处理")
+                    reason += (f"；门槛所需评分尚未完成（{', '.join(missing_gate)}），"
+                               "按未剔除计入")
                 if gate_fallback_codes:
-                    reason += (f"；暂定价格：门槛输入含暂定分（{', '.join(gate_fallback_codes)}），"
-                               "定分后应复核门槛与基准价")
+                    reason += (f"；门槛输入含描述兜底分（{', '.join(gate_fallback_codes)}），"
+                               "基准价按当前分计算")
                 if strict_error:
-                    reason += f"；严格门槛无法形成基准价（{strict_error}），按门槛前口径暂定计算"
+                    reason += f"；严格门槛无法形成基准价（{strict_error}），按门槛前口径计算"
                 _persist_cell(run_id, result.bidder_id, criterion, CellOutcome(
                     "pass", reason,
                     result.price_score, source.get("evidence") or [], pages,
@@ -2919,16 +2876,9 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
                 "zero_reason": result.zero_reason,
                 "deterministic_plan": True,
             }
-            # 严口径未核验格（2026-11-24 run158 放水修正）→ fallback 形状
-            # （basis=fallback）：自动落入 _maybe_vl_rescue 触发集——VL 看图
-            # 有据则翻案计入（页级证据），弃权/失败维持 verified 分（0 或部分
-            # 分）+疑问待人工，绝不无据计入、也不静默 0。
-            unverified_records = (result.facts or {}).get("unverified_records") or []
-            if unverified_records or result.zero_reason == "material_binding_conflict":
-                maximum = Decimal(str(criterion["max_score"]))
-                if result.score < maximum:
-                    return _material_review_pending(criterion, pages, result.detail,
-                                                    subtotal=result.score, facts=result.facts)
+            # 宽口径（2026-12-01 R1/R2）：unverified_records 只作材料完整度
+            # 标注（进「材料完整度/描述兜底清单」），不再落 fallback 形状——
+            # 分数已按描述计入，VL 翻案不再承担解挂。
             if result.zero_reason == "no_facts" and not result.complete:
                 return None  # Search the text path before deciding which original pages to supplement.
             return CellOutcome(

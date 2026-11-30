@@ -405,14 +405,12 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
     rejected: list[str] = []
     unverified_notes: list[str] = []
     unverified_records: list[dict] = []
-    guard_escalated = False
     date_dropped = type_dropped = 0
     date_unsure = type_unsure = seal_unverified = 0
-    # 严口径（2026-11-24 run158 放水修正）：未核实（不可读/未绑上）不再计入
-    # ——只按 verified 案例计分（部分分保留），未核验案例留 VL 翻案/人工复核。
-    # BID_EVAL_CASE_UNVERIFIED_COUNT=1 回退旧"未核实计入+疑问"（回滚通道）。
-    from app import config as _config
-    strict_unverified = not _config.case_unverified_count_enabled()
+    # 宽口径（2026-12-01 用户拍板 R1/R2）：合同记录本身（名称/金额/页码，来自
+    # 业绩表行/合同块）即「描述」——缺件/未核实只作材料完整度标注，不再剔除；
+    # 只有日期窗外/明确非同类（规则结论）才剔除。细则「未提供的不得分」按
+    # 描述算已提供。VL 翻案链保留（只升不降，补全材料标注）。
     for record in inventory.contracts:
         if record.source == "person_proof":
             continue
@@ -433,10 +431,8 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
         amount = record.amount_yuan
         fallback_rate = None
         if amount is None:
-            if not record.pages or not _config.case_unverified_count_enabled():
-                rejected.append(f"{record.name}（无金额）")
-                continue
-            # 已给案例原页但金额未绑定：按最高金额档直接计分并保留审计标记。
+            # 宽口径 R1（2026-12-01）：金额未载明但案例有记录（名称/来源）→
+            # 按最高金额档计入，保留 amount_unverified 审计标记（偏向给分）。
             rates = [Decimal(str(t.get("per_item") or 0)) for t in tiers if isinstance(t, dict)]
             fallback_rate = max(rates) if rates else None
             if fallback_rate is None:
@@ -460,38 +456,23 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
         if d_state is None and (date_window[0] or date_window[1]):
             date_unsure += 1
         record_unverified: list[str] = []
+        if fallback_rate is not None:
+            record_unverified.append("金额未载明，按最高档计入")
         if required_materials:
             missing, unverified = _missing_required_materials(
                 record, required_materials, or_group)
-            # PR4 护栏（2026-11-24 用户口径"不允许漏评分"）：目录/索引列有该
-            # 材料页但绑定未闭合 → **禁止按缺件判 0**，转"未核实"（护栏
-            # 报警）；目录也没有 → 真缺件判 0（红线保留）。翻转方向只升不降。
-            if (missing and _guard_on(inventory)
-                    and not (record.materials_state or {}).get("_case_block_complete")):
-                _kind_of_label = {"合同": "contract", "发票": "invoice",
-                                  "验收证明": "acceptance", "业主证明": "acceptance"}
-                escalated = [m for m in missing
-                             if (inventory.locator_index or {}).get(
-                                 _kind_of_label.get(m, ""))]
-                if escalated:
-                    record_unverified.append(
-                        f"{'/'.join(escalated)}目录列有材料页但绑定未闭合")
-                    guard_escalated = True
-                    missing = [m for m in missing if m not in escalated]
-            # P0-B（2026-11-28）：删「已提供原页→清 missing」放宽分支——
-            # "提供了案例页"≠"提供了点名材料"，确认缺失（三态 False）不得清成
-            # 未核实（run159 红线：False→0；细则"未提供的不得分"）。
+            # 2026-12-01 宽口径 R1：缺件/未核实只作材料完整度标注，不剔除——
+            # 合同记录本身（名称/金额/页码，来自业绩表行/合同块）即「描述」，
+            # 细则「未提供的不得分」按描述算已提供（PR4 护栏与严口径剔除退役）。
             if missing:
-                rejected.append(f"{record.name}（缺{'/'.join(missing)}，细则：未提供的不得分）")
-                continue
+                record_unverified.append(f"缺{'/'.join(missing)}")
             if unverified:
                 record_unverified.append(f"{'/'.join(unverified)}不可读/未绑上")
         elif not _contract_material_ok(record, requires_material):
-            rejected.append(f"{record.name}（缺发票/验收）")
-            continue
-        if record_unverified and strict_unverified:
+            record_unverified.append("缺发票/验收")
+        if record_unverified:
             unverified_notes.append(
-                f"{record.name}（{'；'.join(record_unverified)}，严口径不计入，待视觉核验/人工）")
+                f"{record.name}（{'；'.join(record_unverified)}，计入并标注）")
             unverified_records.append({
                 "name": record.name,
                 "reason": "；".join(record_unverified),
@@ -499,10 +480,6 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
                 "materials": {k: list(v or [])
                               for k, v in (record.materials or {}).items()},
             })
-            continue
-        if record_unverified:
-            unverified_notes.append(
-                f"{record.name}（{'；'.join(record_unverified)}，计入并标疑问）")
         if seal_required and (record.materials_state or {}).get("seal") is not True:
             # 盖章三态：VL has_seal=true→True；其余→None。文本路无法核验盖章
             # ≠未盖章——不阻计，记疑问（确认缺判 0 仅对可读确认缺）
@@ -525,23 +502,21 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
     else:
         detail = "未定位到业绩章节或合同金额"
     if unverified_notes:
-        detail += (("；未核实不计入（严口径，待视觉核验/人工）："
-                    if strict_unverified and unverified_records else "；未核实计入：")
-                   + "；".join(unverified_notes[:6]))
+        detail += "；材料完整度标注：" + "；".join(unverified_notes[:6])
     if type_dropped:
         detail += f"（按'类似运维项目'类型门槛剔除 {type_dropped} 个明确非运维类案例）"
     if date_dropped:
         detail += f"（按细则时间窗剔除 {date_dropped} 个签订时间窗外案例）"
     if type_unsure:
-        detail += f"（{type_unsure} 个案例类型无法机器确认，保留计分并标疑问）"
+        detail += f"（{type_unsure} 个案例类型无法机器确认，按类似运维项目计入）"
     if date_unsure:
-        detail += f"（{date_unsure} 个案例签订时间无法确认，保留计分并标疑问）"
+        detail += f"（{date_unsure} 个案例签订时间无法确认，按有利计入）"
     if seal_unverified:
-        detail += f"（{seal_unverified} 个案例盖章未核验，计入并标疑问）"
+        detail += f"（{seal_unverified} 个案例盖章未核验，按有利计入）"
     score = _cap(score, criterion)
-    # A zero is a confirmed conclusion only when contracts were actually
-    # located and every one carries a readable amount.  Otherwise let the LLM
-    # path attempt the missing blocks; the closure pass is still the backstop.
+    # 终态零分理由（2026-12-01 宽口径）：一切 0 分如实注明——未见相关材料与
+    # 描述（no_evidence）/ 类型门槛（type_gate）/ 时间窗（date_gate）/ 规则
+    # 未达给分条件（rule_zero）。不再有"未核实待翻案"的 0 分。
     company_contracts = [
         record for record in inventory.contracts
         if record.source != "person_proof"
@@ -551,21 +526,17 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
                 and not unknown_amounts and not unverified_notes)
     zero_reason = None
     if score == 0:
-        if unverified_notes:
-            # 0 分不是评审结论：未核实案例剔除所致——待 VL 翻案/人工复核
-            if strict_unverified and unverified_records:
-                zero_reason = ("material_binding_conflict" if guard_escalated
-                               else "material_unverified")
-            else:
-                zero_reason = "material_binding_conflict"
-        elif type_dropped:
-            # 类型门槛剔空：0 分是类型判断结论而非"未提供材料"
+        if type_dropped:
             zero_reason = "type_gate"
+        elif date_dropped:
+            zero_reason = "date_gate"
+        elif company_contracts:
+            zero_reason = "rule_zero"  # 有案例但金额/档位不达给分条件
         else:
-            zero_reason = "confirmed_absent" if complete else "no_facts"
+            zero_reason = "no_evidence"  # 未见相关材料与描述
     warnings = []
     if unverified_notes:
-        warnings.append({"code": "material_unverified",
+        warnings.append({"code": "material_gap",
                          "message": "；".join(unverified_notes[:6])})
     gate_concern = bool(type_unsure or date_unsure or seal_unverified)
     if gate_concern:
@@ -577,13 +548,12 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
         if seal_unverified:
             _gate_msgs.append(f"{seal_unverified} 个案例盖章未核验")
         warnings.append({"code": "gate_unverified",
-                         "message": "、".join(_gate_msgs) + "（保留计分并标疑问）"})
+                         "message": "、".join(_gate_msgs) + "（按有利计入）"})
     return FastPathResult(
         score=score, detail=detail + f"；合计 {score} 分",
-        # 三闸"无法确认"（类型/日期/盖章）只落 warnings+detail 注记（机器局限
-        # ≠材料问题，不翻 verdict 免淹没复核队列）；材料未核实才 concern
-        verdict=("concern" if unverified_notes else "pass") if score > 0
-                else ("fail" if complete else "concern"),
+        # 一切格子终态（R4）：有分 pass / 0 分 fail；材料缺口与三闸歧义
+        # 只落 warnings+detail 标注（进材料完整度清单）。
+        verdict="pass" if score > 0 else "fail",
         warnings=warnings,
         facts={"contracts": [
             {"name": r.name, "amount_yuan": str(r.amount_yuan), "pages": r.pages,
@@ -1190,7 +1160,7 @@ def _person_cert_score(criterion: dict, inventory: MaterialInventory) -> FastPat
         detail = "团队人员情况表中未检出规则点名的证书"
     doubts = [name for name, state in backing.items() if state is None]
     if doubts:
-        detail += f"（{'、'.join(doubts)} 仅见申报、未见复印件页，按未核验计入并标疑问）"
+        detail += f"（{'、'.join(doubts)} 仅见申报、未见复印件页，按证书清单计入）"
     missing = [name for name, state in backing.items() if state is False]
     if missing:
         detail += f"（{'、'.join(missing)} 确认无证书复印件，不计）"

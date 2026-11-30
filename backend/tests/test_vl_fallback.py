@@ -381,7 +381,13 @@ def test_visual_proof_requires_correct_document_and_accepts_amountless_fragment(
 
 
 @pytest.mark.parametrize("source_changed", [False, True])
-def test_material_resume_reuses_evidence_and_moves_to_unread_pages(tmp_path, monkeypatch, source_changed):
+def test_material_resume_reuses_authenticated_evidence_or_rereviews_changed_source(
+        tmp_path, monkeypatch, source_changed):
+    """R4 终态（2026-12-01）：首轮补读即定格（不再挂 score=None 待续）。
+
+    源页未变 → checkpoint 证据经 sha 认证后复用，重算达封顶即 checkpoint_rescored
+    收口，不再重复送图；源页已变 → 旧证据作废，重新视觉核验。两支都终态出分。
+    """
     from app.services import automatic_scoring_service as scoring
 
     _png_env(tmp_path, monkeypatch)
@@ -410,22 +416,32 @@ def test_material_resume_reuses_evidence_and_moves_to_unread_pages(tmp_path, mon
 
     monkeypatch.setattr(vl_fallback, "rescue", rescue)
     initial = review()
-    assert initial.score is None and reviewed == [1]
+    # 首轮即终态：1 个案例过闸 → 1 分（发票缺口只标注，不挂起）
+    assert initial.score == Decimal("1.00") and reviewed == [1]
+    assert initial.verdict == "pass" and initial.basis == "visual_fallback"
     previous_image = initial.pages[0]
-    checkpoint = {"visual_fallback_note": initial.raw["visual_fallback_note"],
+    checkpoint = {"visual_fallback_note": initial.raw["visual_fallback"],
                   "visual_evidence": [{**initial.evidence[0], "sha256": previous_image["sha256"],
                                        "image_sha256": previous_image["image_sha256"]}]}
     if source_changed:
         pages[0]["sha256"] = "changed"
     result = review(checkpoint)
+    assert result.score == Decimal("1.00")
+    assert result.verdict == "pass"
     if source_changed:
-        assert result.score is None and reviewed == [1, 1]
+        # 源页哈希不匹配 → 证据作废，重新送图核验（reviewed 重审第 1 页）
+        assert reviewed == [1, 1]
+        assert result.raw["visual_fallback"]["reason"] != "checkpoint_rescored"
     else:
-        assert result.score == 1 and reviewed == [1, 2]
-        assert {entry["page_no"] for entry in result.evidence} == {1, 2}
+        # 证据复用 + 重算已达封顶 → 不再送图（不再移动到未读页）
+        assert reviewed == [1]
+        assert result.raw["visual_fallback"]["reason"] == "checkpoint_rescored"
+        assert {entry["page_no"] for entry in result.evidence} == {1}
 
 
-def test_resumed_bounded_material_review_keeps_verified_subtotal_pending(tmp_path, monkeypatch):
+def test_resumed_bounded_material_review_finalizes_terminal_zero(tmp_path, monkeypatch):
+    """R4：有界补读 checkpoint 收口（24 页已审、零事实）→ 终态 0 分，
+    禁止 need_human/暂定/续核；vision 不再被调用。"""
     from app.services import automatic_scoring_service as scoring
 
     _png_env(tmp_path, monkeypatch)
@@ -451,9 +467,13 @@ def test_resumed_bounded_material_review_keeps_verified_subtotal_pending(tmp_pat
         inventory_factory=lambda _: _empty_inv(), checkpoint=checkpoint,
     )
     assert error is None
-    assert result.score is None
-    assert result.verdict == "concern"
+    assert result.score == Decimal(0)
+    assert result.verdict == "fail"
+    assert "按已见材料与描述计 0 分" in result.reasoning
     assert result.raw["fallback"]["kind"] == "material_review_pending"
+    assert result.raw["fallback"]["terminal"] is True
+    assert result.raw["auto_finalized"] is True
+    assert result.raw["visual_fallback_note"]["visual_fallback"] == "bounded_sample_not_final"
 
 def test_material_resume_rechecks_omitted_certificate_page_once(tmp_path, monkeypatch):
     from app.services import automatic_scoring_service as scoring

@@ -6,15 +6,13 @@ a) 送审窗口抽不到、全文文本命中（含"30 分钟内到场"单位换
    且全程零 OCR/零视觉/零 LLM 调用；
 b) 锚词命中但正则解析不出 → 残差 LLM 抽值轮（mock）：抽值 + 逐字引文 +
    数值复算校验通过才出分；
-c) 全文也抽不到 → fallback kind=value_extraction_unresolved，未定分、
-   不是"不符合"结论、不进 final_score 定格；
+c) 全文也抽不到 → fallback kind=value_extraction_unresolved，终态 0 定格
+   （zero_reason=no_evidence），理由注明「未见相关承诺描述」、不是"不符合"结论；
 d) confirmed_absent + 细则制裁句 → 仍按 0 分结论（反向锁，禁合并）；
 e) BID_EVAL_VALUE_EXTRACT_LLM=0 → 残差轮一次都不调用。
 """
 from decimal import Decimal
 from types import SimpleNamespace
-
-import pytest
 
 from app.engine.auto_review import AutoReviewDecision
 from app.engine.facts import BidFacts
@@ -23,7 +21,6 @@ from app.engine.objective import (
     _extract_response_hours, score_value_tier, value_anchor_snippets,
 )
 from app.engine.objective_fastpath import build_objective_plan, score_objective
-from app.llm.base import LLMError
 from app.llm.gateway import Gateway
 from app.parsing import paddle_client
 from app.services import automation_service as automation
@@ -171,27 +168,36 @@ def test_residual_rejects_quote_missing_from_bid_text():
     assert outcome is None
 
 
-# ---- c) 全文也抽不到 → 暂定兜底（未定分，非不符合） ------------------------
+# ---- c) 全文也抽不到 → 终态 0 出分（注明未见承诺描述，非「不符合」） -------
 
-def test_extraction_failure_remains_pending_not_noncompliance():
+def test_extraction_failure_settles_annotated_zero_terminal():
+    """R4：三级抽取均未果 → 终态 0 定格，理由注明「未见相关承诺描述」。
+
+    0 分依据是「没见到承诺描述」，不是「承诺违约/不符合」——结论口径不同。"""
     pages = [{"document_id": 1, "page_no": 2, "source": "text", "text": "无关材料，没有承诺值。"}]
     criterion = _criterion()
-    detail = ("未在投标文件中抽取到 response_hours 的承诺值"
-              "（抽取未果，暂定待人工核对，不构成不符合结论）")
+    detail = "未在投标文件中抽取到 response_hours 的承诺值（正则/全文/残差均未果）"
     outcome = scoring._value_extraction_unresolved_outcome(criterion, pages, detail)
     assert outcome.basis == "fallback"
-    assert outcome.verdict == "concern"  # 不是 "fail"（不符合）
-    assert outcome.score is None
-    assert outcome.raw["fallback"]["kind"] == "material_review_pending"
-    assert outcome.raw["fallback"]["reason_code"] == "value_extraction_unresolved"
-    assert outcome.raw["fallback"]["value"] is None
-    assert "未生成最终分" in outcome.reasoning
+    assert outcome.verdict == "fail"  # 计分格终态 0（R4），但非「不符合」结论
+    assert outcome.score == Decimal("0")
+    fallback = outcome.raw["fallback"]
+    assert fallback["kind"] == "material_review_pending"
+    assert fallback["reason_code"] == "value_extraction_unresolved"
+    assert fallback["value"] == "0"
+    assert fallback["terminal"] is True
+    assert outcome.raw["zero_reason"] == "no_evidence"
+    assert outcome.raw["auto_finalized"] is True
+    assert "未见相关承诺描述" in outcome.reasoning
+    assert "按 0 分计入" in outcome.reasoning
+    assert "provisional" not in outcome.raw  # 暂定概念已退役
 
-    # _persist_cell 同构落库形态 → _valid_cell 认它（已定格兜底暂定分，计完成）
+    # _persist_cell 同构落库形态 → _valid_cell 认它（终态已定分，计完成）
     row = SimpleNamespace(
         ai_raw_json={**outcome.raw, "auto_review": {
             "state": "completed", "attempts": 1, "basis": outcome.basis,
             "reasoning": outcome.reasoning, "coverage_complete": False,
+            "auto_finalized": True,
             "calculation": outcome.raw.get("calculation"),
             "fallback": outcome.raw.get("fallback"),
         }},
@@ -202,8 +208,10 @@ def test_extraction_failure_remains_pending_not_noncompliance():
         warnings_json=outcome.warnings,
     )
     assert automation._valid_cell(row, criterion, []) is True
-    assert automation.material_review_pending(row) is not None
-    assert row.final_score is None
+    assert automation.material_review_pending(row) is None
+    assert automation.provisional_fallback(row) is None
+    assert automation.technical_fallback_kind(row) == "material_review_pending"
+    assert row.final_score == Decimal("0")
 
 
 # ---- d) 反向锁：确认缺失 + 制裁句仍按 0 分结论 -----------------------------
@@ -227,14 +235,17 @@ def test_confirmed_absent_with_sanction_still_scores_zero_conclusion():
     assert "完整材料检索确认" in detail
 
 
-def test_unconfirmed_extraction_failure_is_not_a_zero_conclusion():
-    """没有 confirmed_absent 时，抽取失败必须报错（走补评/兜底），不得返回 0 结论。"""
+def test_unconfirmed_extraction_failure_settles_annotated_zero_not_noncompliance():
+    """R4：没有 confirmed_absent 的抽取失败也不再抛错挂起——终态 0 并注明
+    「抽取未果」，0 分依据是未见承诺描述，不是「不符合」结论。"""
     criterion = _criterion()
     decision = AutoReviewDecision(
         verdict="pass", reasoning="尚未核实承诺值", coverage_complete=True, facts={})
-    with pytest.raises(LLMError, match="no_facts"):
-        scoring._verified_count(
-            criterion, decision, [{"text": "服务承诺章节（本页无响应时间承诺）"}])
+    score, detail, _facts = scoring._verified_count(
+        criterion, decision, [{"text": "服务承诺章节（本页无响应时间承诺）"}])
+    assert score == Decimal(0)
+    assert "抽取未果" in detail
+    assert "不构成不符合结论" in detail
 
 
 # ---- e) 开关关闭 → 残差轮不调用 -------------------------------------------

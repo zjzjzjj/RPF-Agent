@@ -133,7 +133,7 @@ MACHINE_VERDICT_LABELS = {
     "execution_failed": "评审执行失败",
     "pass": "通过",
     "recommend_reject": "建议否决",
-    "need_human": "待人工判定",
+    "need_human": "存疑",
     "conflict_flagged": "冲突待裁决",
     "fail": "不通过",
     "unknown": "无法自动判定",
@@ -435,7 +435,7 @@ def _build_item(
             labels = LIGHTWEIGHT_VERDICT_LABELS
         else:
             labels = MACHINE_VERDICT_LABELS
-        verdict = ("自动核验已完成" if (auto_review_out or {}).get("material_review_pending")
+        verdict = ("已核验（含描述兜底）" if (auto_review_out or {}).get("material_review_pending")
                    else labels.get(score.machine_status, score.machine_status))
 
     cit_out = [
@@ -488,10 +488,11 @@ def _build_item(
         "machine_status": score.machine_status if score is not None else None,
         "auto_review": auto_review_out,
         "fallback": (
+            # R4（2026-12-01）：fallback=「按已见材料与描述计入」的材料缺口格
+            # （终态已定分），驱动「材料完整度/描述兜底清单」展示。
             (auto_review_out or {}).get("basis") == "fallback"
             and (((score.ai_raw_json or {}).get("auto_review") or {}).get("fallback") or {}).get("kind")
-            != "duplicate_summary"
-            and settled_fallback_score(score) is None
+            not in (None, "duplicate_summary")
         ),
         "ai_suggested": _s(_dec(score.ai_suggested_score)) if ai_visible and score is not None else None,
         "ai_level_label": score.ai_level_label if ai_visible and score is not None else None,

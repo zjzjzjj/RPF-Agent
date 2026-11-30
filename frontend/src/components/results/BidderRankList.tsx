@@ -27,7 +27,7 @@ function Metric({
     <div style={{ flex: 1, textAlign: "center" }}>
       <div style={{ fontSize: 11, color: "#888" }}>{label}</div>
       <div style={{ fontSize: 13, fontWeight: 600, color: missingOnly ? "#b26a00" : undefined }}>
-        {missingOnly ? "未定分" : (value ?? "—")}
+        {missingOnly ? "未完成" : (value ?? "—")}
       </div>
     </div>
   );
@@ -134,7 +134,7 @@ export default function BidderRankList({
             ) : (
               <Space size={4} wrap style={{ marginTop: 8 }}>
                 {showRef && (
-                  <Tooltip title="参考名次（含暂定分/未完成项，仅供人工定位，不构成评审结论）">
+                  <Tooltip title="参考名次（运行未定稿，仅供定位，不构成评审结论）">
                     <Tag color="blue">参考名次（非评审结论）</Tag>
                   </Tooltip>
                 )}
@@ -155,8 +155,8 @@ export default function BidderRankList({
                   </Tag>
                 )}
                 {(b.summary?.missing_count ?? 0) > 0 && (
-                  <Tooltip title={`${managed ? "以下项目已自动完成评分" : "未定分项不计入总分"}：${(b.summary?.missing_criteria ?? []).join("、")}`}>
-                    <Tag color="green">{b.summary?.missing_count} 项{managed ? "自动评分完成" : "未定分"}</Tag>
+                  <Tooltip title={`${managed ? "以下项目已自动完成评分" : "未完成项不计入总分"}：${(b.summary?.missing_criteria ?? []).join("、")}`}>
+                    <Tag color="green">{b.summary?.missing_count} 项{managed ? "自动评分完成" : "未完成"}</Tag>
                   </Tooltip>
                 )}
                 {b.summary && !b.summary.consistent && (

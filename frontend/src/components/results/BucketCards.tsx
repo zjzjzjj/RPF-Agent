@@ -10,7 +10,7 @@ interface Props {
 const VERDICT_META: Record<string, { label: string; color: string }> = {
   pass: { label: "通过", color: "#389e0d" },
   recommend_reject: { label: "建议否决", color: "#cf1322" },
-  need_human: { label: "待人工", color: "#d46b08" },
+  need_human: { label: "存疑", color: "#d46b08" },
   fail: { label: "不通过", color: "#cf1322" },
   concern: { label: "存疑", color: "#d46b08" },
   unverifiable: { label: "现有材料无法证实", color: "#ad8b00" },
@@ -142,11 +142,11 @@ export default function BucketCards({ bidder, managed = false, provisional = fal
                     color: missingOnly ? "#b26a00" : "#29745a",
                   }}
                 >
-                  {missingOnly ? "未定分" : (t.score ?? "—")}
+                  {missingOnly ? "未完成" : (t.score ?? "—")}
                 </span>
                 {missingOnly ? (
                   <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    {bucket?.missing_count} 项{managed ? "自动评分完成" : "待人工"}
+                    {bucket?.missing_count} 项{managed ? "自动评分完成" : "未完成"}
                   </Typography.Text>
                 ) : (
                   t.max && (

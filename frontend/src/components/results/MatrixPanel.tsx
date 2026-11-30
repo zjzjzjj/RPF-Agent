@@ -113,10 +113,10 @@ export default function MatrixPanel({ pid, matrix, isLoading, managed = false }:
             <Tag color="green">已确认</Tag> 人工确认的分数
           </span>}
           {!managed && <span>
-            <Tag color="purple">AI建议</Tag> 待人工确认（未解锁不显示分值）
+            <Tag color="purple">AI建议</Tag> 未解锁不显示分值
           </span>}
           {!managed && <span>
-            <Tag color="orange">待人工/冲突</Tag> 需人工裁决
+            <Tag color="orange">存疑/冲突</Tag> 依据见理由
           </span>}
           {managed && <span><Tag color="blue">自动评审中</Tag> 自动补检与复评</span>}
           {managed && <span><Tag color="red">执行失败</Tag> 保留进度，恢复后续评</span>}
@@ -128,7 +128,7 @@ export default function MatrixPanel({ pid, matrix, isLoading, managed = false }:
             <Tag color="green">✓ 有据</Tag>
             <Tag color="orange">证据待核</Tag>
             <Tag color="red">无证据</Tag>
-            {managed ? "格内证据角注：证据由系统自动核验；确定性项的计算过程可复算" : "格内证据角注：红＝AI 评审项缺引文需人工处置；规则评审项（判定/计算）无引文属设计"}
+            {managed ? "格内证据角注：证据由系统自动核验；确定性项的计算过程可复算" : "格内证据角注：红＝AI 评审项缺引文（见理由）；规则评审项（判定/计算）无引文属设计"}
           </span>
         </Space>
       </div>

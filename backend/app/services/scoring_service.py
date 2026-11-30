@@ -1122,18 +1122,13 @@ def execute_run(
     # Phase2：串行落库（SQLite 单写者）
     for bid_id, c, result, unresolved, doubt, audit in count_results:
         _warn_entry, _unreadable_zero = _count_zero_warn_entry(result, audit)
-        _unverified_n = getattr(result, "unverified_counted", 0) or 0
         _upsert_score(
             run_id, bid_id, c,
             machine_score=result.score,
-            # unreadable/cases_unverified 零分：机器不可见/核验未做完 ≠ 确认缺失
-            # → 强制转人工（不因全自动模式被收敛成 auto_confirmed——doubt=True
-            # 已保住复核态）。含未核验案例（>0）同理转人工：分数进了总分但口径
-            # 未定（双分值）。批失败（unresolved=cases_unverified）无论分数
-            # 大小都转人工：案例清单可能不完整。
-            machine_status="need_human"
-            if (_unreadable_zero or _unverified_n or result.unresolved == "cases_unverified")
-            else "pass",
+            # 2026-12-01 宽口径 R4：计分格一律终态出分。unverified_counted
+            # 已改为材料缺口审计计数（不再转人工）；unreadable/cases_unverified
+            # 零分仍走 doubt 疑问标记（人工管线的复核态保留，不影响自动运行）。
+            machine_status="pass",
             review_status="conflict_flagged" if doubt else "pending",
             # 全自动化评分（用户要求零未定分）：计分项**一律写分**。
             # unresolved 只作疑问标记（落 warnings 供报告判读），不再决定弃评；
@@ -2124,6 +2119,10 @@ def _sanitize_case(
     case["sanitized"] = reason
     if tier is not None:
         case["match_tier"] = tier
+    # 宽口径 R1/R2（2026-12-01）：描述证据 = 引文/案例名锚可回标书（ok）。
+    # requirement_shadow/project_header_not_person（作弊）与定位失败无锚
+    # （伪造风险）→ False（无描述证据，落 none）。评分闸门据此兜底计分。
+    case["description_evidence"] = (reason == "ok")
     return case
 
 
@@ -2141,8 +2140,9 @@ def _overlay_social_security(cases: list[dict], pages: list[tuple[int, str, str]
     - 该人员姓名出现在社保材料页 → True；
     - 社保材料含单位级参保证明（"单位专用"/参保总人数/人员信息表）→ True
       （本单位员工全员覆盖，截断名单找不到姓名不因此判 False）；
-    - 逐人缴费名单（无单位级表述）且姓名不在其中 → False；
-    - 完全无社保材料 → False。
+    - 逐人缴费名单（无单位级表述）且姓名不在其中 → False（标注，宽口径不阻计）；
+    - 完全无社保材料 → None（2026-12-01 宽口径：未见≠确认缺失，标「未见社保
+      材料」由证据分级闸决定计分，不再全员硬 0）。
     """
     ss_parts: list[str] = []
     for _no, t, _src in pages:
@@ -2155,7 +2155,7 @@ def _overlay_social_security(cases: list[dict], pages: list[tuple[int, str, str]
     ss_text = "\n".join(ss_parts)
     if not ss_text.strip():
         for c in cases:
-            c["social_security"] = False
+            c["social_security"] = None
         return
     unit_wide = bool(_SS_UNIT_WIDE.search(ss_text))
     for c in cases:
@@ -2265,6 +2265,8 @@ def _overlay_leader_table_proof(cases: list[dict], pages: list[tuple[int, str, s
 
 # ai_raw_json["verified_cases"] 白名单：落库保留的案例键。三态/审计补键（2026-11-02）：
 # unverified 标记与三因细分曾不在白名单、落库即丢，只能从 warnings 中文文案反读。
+# 2026-12-01 宽口径补键：description_evidence/evidence_level/material_note/
+# discretion_note（理由三要素：给分依据+材料完整度+裁量注记）。
 _AUDIT_CASE_KEYS = (
     "name", "person", "role", "quote", "sanitized",
     "match_tier", "quote_source", "case_source", "page_hint",
@@ -2273,6 +2275,8 @@ _AUDIT_CASE_KEYS = (
     "work_proof", "experience_proof", "social_security", "cert_proof",
     "person_name", "duplicate",
     "unverified", "unverified_reason", "truncated_review",
+    "description_evidence", "evidence_level", "material_note", "discretion_note",
+    "amount_fallback", "amount_unverified", "type_eligible",
 )
 
 

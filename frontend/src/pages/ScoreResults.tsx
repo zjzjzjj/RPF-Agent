@@ -168,38 +168,13 @@ export default function ScoreResults() {
     onError: (e: Error) => message.error(e.message),
   });
 
-  const resumeRun = useMutation({
-    mutationFn: async (id: number) => {
-      // 材料待核验是已有运行的技术恢复，不改变已冻结的故障策略。
-      // 终态运行先 PATCH 会被“已结束的评分结果不能修改执行策略”拦截，
-      // 导致 POST /resume 根本没有机会执行。
-      const materialPending = (automation?.material_pending ?? 0) > 0;
-      if (!materialPending) {
-        await api.patch(`/runs/${id}/failure-policy`, { failure_policy: "continue" });
-      }
-      return api.post<{ run_id: number; job_id: number }>(`/runs/${id}/resume`);
-    },
-    onSuccess: (r) => {
-      setJobId(r.job_id);
-      setRunId(r.run_id);
-      qc.invalidateQueries({ queryKey: ["runs", pid] });
-      invalidateResults();
-      message.success(
-        (automation?.material_pending ?? 0) > 0
-          ? "已继续核验材料，恢复任务已创建"
-          : "已继续评审，已记录故障直接跳过，其余项目继续评分",
-      );
-    },
-    onError: (e: Error) => message.error(e.message),
-  });
-
   // 取消当前运行（与是否在本页发起无关）：后端 POST /runs/{id}/cancel 会找到
   // 对应 evaluate 任务并置 cancel_requested，任务在下一个检查点退出。
   const cancelRun = useMutation({
     mutationFn: (id: number) => api.post<{ ok: boolean }>(`/runs/${id}/cancel`),
     onSuccess: (r) => {
       if (r.ok) {
-        message.info("已请求取消：当前这次模型调用结束后生效，未完成项会标记为未定分");
+        message.info("已请求取消：当前这次模型调用结束后生效，未完成项按已见材料与描述计分");
       } else {
         message.warning("该运行已不在执行中（可能刚结束），请刷新");
       }
@@ -293,21 +268,10 @@ export default function ScoreResults() {
         <Button icon={<ReloadOutlined />} onClick={invalidateResults}>
           刷新
         </Button>
-        {automation?.resumable && runId != null && (
-          <Button
-            type="primary"
-            icon={<PlayCircleOutlined />}
-            loading={resumeRun.isPending}
-            disabled={hasActiveRun}
-            onClick={() => resumeRun.mutate(runId)}
-          >
-            {automation.material_pending ? "继续核验材料" : "继续评审"}
-          </Button>
-        )}
         {currentRunActive && runId != null && (
           <Popconfirm
             title="取消这次评分运行？"
-            description="已写入的评分保留；未完成项标记为未定分。取消后即可重新发起。"
+            description="已写入的评分保留，未完成项按已见材料与描述计分。取消后即可重新发起。"
             okText="取消运行"
             cancelText="继续等待"
             okButtonProps={{ danger: true }}
@@ -412,7 +376,7 @@ export default function ScoreResults() {
         />
       )}
       {/* incomplete_reason 同时被服务端塞进 warnings——不滤掉就双条同文黄幅。
-          提醒默认折叠（2026-11-11 用户要求：十几条暂定分黄幅平铺太占屏）。 */}
+          提醒默认折叠（2026-11-11 用户要求：十几条提醒黄幅平铺太占屏）。 */}
       {(() => {
         const warns = (summary?.warnings ?? []).filter(
           (w) => w !== summary?.run.incomplete_reason,
@@ -423,7 +387,7 @@ export default function ScoreResults() {
             items={[
               {
                 key: "warnings",
-                label: `提醒（${warns.length} 条，需人工复核等）`,
+                label: `提醒（${warns.length} 条）`,
                 children: warns.map((w, i) => (
                   <Alert
                     key={i}
@@ -492,7 +456,7 @@ export default function ScoreResults() {
                             {selected.name}
                           </Typography.Title>
                           {selected.rank == null && refRankOf(selected) != null && (
-                            <Tooltip title="参考名次（含暂定分/未完成项，仅供人工定位，不构成评审结论）">
+                            <Tooltip title="参考名次（运行未定稿，仅供定位，不构成评审结论）">
                               <Tag color="blue">参考名次（非评审结论）</Tag>
                             </Tooltip>
                           )}
@@ -539,7 +503,7 @@ export default function ScoreResults() {
                                   {bucket.max ? ` / ${bucket.max}` : ""}
                                   {`　${bucket.item_count} 项`}
                                   {`（AI ${bucket.ai_count ?? 0}·规则 ${bucket.rule_count ?? 0}·混合 ${bucket.mixed_count ?? 0}）`}
-                                  {bucket.missing_count > 0 ? `（${bucket.missing_count} 项未定分）` : ""}
+                                  {bucket.missing_count > 0 ? `（${bucket.missing_count} 项未完成）` : ""}
                                 </Typography.Text>
                               ) : (
                                 <Space size={6}>
@@ -583,7 +547,7 @@ export default function ScoreResults() {
                         <Alert
                           type="warning"
                           showIcon
-                          message={managed ? "系统已完成自动评分，当前显示最终汇总结果" : `${selected.summary?.missing_count} 项未定分，不计入总分（与排名口径一致）`}
+                          message={managed ? "系统已完成自动评分，当前显示最终汇总结果" : `${selected.summary?.missing_count} 项未完成，不计入总分（与排名口径一致）`}
                           description={(selected.summary?.missing_criteria ?? []).join("、")}
                         />
                       )}

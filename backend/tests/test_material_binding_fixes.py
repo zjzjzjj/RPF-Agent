@@ -2,9 +2,11 @@
 """PR1 材料链绑定修复契约测试（2026-11-24 run155 实证）。
 
 三病灶：①业绩材料绑定断链（键名+三态）②证书↔查询截图断链（盲态/ISO20000）
-③CMMI 四层识别失败。红线：确认缺判 0 保留；未核实不计入→VL 翻案/人工
-（run158 放水修正，BID_EVAL_CASE_UNVERIFIED_COUNT=1 回退旧"计入+疑问"）；
-绝不静默 0（zero_reason+疑问标记）。证书链盲态"计入+疑问"不动（对齐人工实证）。
+③CMMI 四层识别失败。口径（2026-12-01 R1/R2 宽口径）：缺件/未核实不再剔除，
+按描述兜底全额计入 + 材料完整度标注（material_gap / unverified_records 供
+清单）；zero_reason 新词表（no_evidence/type_gate/date_gate/rule_zero），
+material_binding_conflict 与 BID_EVAL_CASE_UNVERIFIED_COUNT 回退通道已退役；
+绝不静默 0（零分必带 zero_reason）。证书链盲态"计入+疑问"不动（对齐人工实证）。
 """
 from __future__ import annotations
 
@@ -404,12 +406,10 @@ def _perf_rule(description=None, **param_changes):  # noqa: ANN001, ANN202
             "max_score": "2", "description": description or RULE10, "params": params}
 
 
-def test_guard_escalates_missing_to_unverified(monkeypatch) -> None:  # noqa: ANN001
-    """护栏：目录列有材料页但绑定未闭合 → 不按缺件判 0，转"未核实"（护栏报警）。
-
-    严口径（run158 放水修正）：未核实案例不计入（verified-only 计分），zero_reason=
-    material_binding_conflict + 疑问标记，交 VL 翻案/人工——禁止无据给分，也
-    禁止静默 0。
+def test_guard_gap_case_counts_with_material_gap_annotation(monkeypatch) -> None:  # noqa: ANN001
+    """R1/R2 宽口径（2026-12-01）：目录列有材料页但绑定未闭合 → 不再升级
+    "未核实剔除"（material_binding_conflict 已退役），按描述兜底全额计入 +
+    material_gap 标注；护栏开关（LOCATOR/GUARD）不再改变计分路径。
     """
     from app.engine.facts import BidFacts
     from app.engine.material_inventory import ContractRecord, MaterialInventory
@@ -427,17 +427,21 @@ def test_guard_escalates_missing_to_unverified(monkeypatch) -> None:  # noqa: AN
     inv.contracts = [record]
     monkeypatch.setenv("BID_EVAL_MATERIAL_LOCATOR", "on")
     monkeypatch.setenv("BID_EVAL_MATERIAL_GUARD", "1")
-    monkeypatch.setenv("BID_EVAL_CASE_UNVERIFIED_COUNT", "0")
     result = _score_contracts(_perf_rule(RULE10), inv)
-    assert result.score == 0, "严口径：未核实不计入（禁止放水）"
-    assert result.zero_reason == "material_binding_conflict", result.zero_reason
-    assert any("目录列有材料页" in (w.get("message") or "") for w in result.warnings)
-    assert result.verdict == "concern"
-    assert (result.facts or {}).get("unverified_records"), "留 VL 翻案页源"
+    assert result.score == Decimal("1.00"), "绑定缺口按描述全额计入（R2 不挂起）"
+    assert result.verdict == "pass"
+    assert result.zero_reason is None
+    assert not any(w.get("code") == "material_binding_conflict" for w in result.warnings)
+    gap = [w for w in result.warnings if w.get("code") == "material_gap"]
+    assert gap and "缺验收证明/发票" in gap[0].get("message", "")
+    assert "计入并标注" in gap[0].get("message", "")
+    assert (result.facts or {}).get("unverified_records"), "留材料完整度清单页源"
 
 
-def test_guard_zero_reason_material_binding_conflict(monkeypatch) -> None:  # noqa: ANN001
-    """护栏升级后 0 分 -> zero_reason=material_binding_conflict（非评审结论）。"""
+def test_zero_reason_rule_zero_when_no_tier_with_gap(monkeypatch) -> None:  # noqa: ANN001
+    """无档位细则 + per_item=0 → 有案例但不达给分条件：zero_reason=rule_zero
+    （新词表），材料缺口只落 material_gap 标注；material_binding_conflict
+    已随严口径剔除通道退役。"""
     from app.engine.facts import BidFacts
     from app.engine.material_inventory import ContractRecord, MaterialInventory
     from app.engine.objective_fastpath import _score_contracts
@@ -453,18 +457,19 @@ def test_guard_zero_reason_material_binding_conflict(monkeypatch) -> None:  # no
         materials_state={"contract": True, "invoice": False})]
     monkeypatch.setenv("BID_EVAL_MATERIAL_LOCATOR", "on")
     monkeypatch.setenv("BID_EVAL_MATERIAL_GUARD", "1")
-    monkeypatch.setenv("BID_EVAL_CASE_UNVERIFIED_COUNT", "0")
-    # 无档位细则 + per_item=0：护栏升级留痕但计分 0 → 零因必须是
-    # binding_conflict（0 分不是评审结论）
     no_tier_rule = ("投标产品业绩：每个得1分，最高得2分。【证明材料】须提供"
                     "业绩合同、验收证明及发票复印件，以上资料未提供的不得分。")
     result = _score_contracts(_perf_rule(no_tier_rule, per_item="0"), inv)
     assert result.score == 0
-    assert result.zero_reason == "material_binding_conflict", result.zero_reason
+    assert result.zero_reason == "rule_zero", result.zero_reason
+    assert result.verdict == "fail"
+    assert "材料完整度标注" in result.detail
+    assert any(w.get("code") == "material_gap" for w in result.warnings)
 
 
-def test_guard_off_keeps_confirmed_absence_zero(monkeypatch) -> None:  # noqa: ANN001
-    """护栏关闭：确认缺件仍判 0（红线）。"""
+def test_guard_off_still_counts_gap_case_with_annotation(monkeypatch) -> None:  # noqa: ANN001
+    """护栏关闭（BID_EVAL_MATERIAL_GUARD=0）不再改变计分：确认缺件同样按
+    描述全额计入 + 材料完整度标注（R1 宽口径，护栏剔除/升级通道退役）。"""
     from app.engine.facts import BidFacts
     from app.engine.material_inventory import ContractRecord, MaterialInventory
     from app.engine.objective_fastpath import _score_contracts
@@ -481,5 +486,9 @@ def test_guard_off_keeps_confirmed_absence_zero(monkeypatch) -> None:  # noqa: A
     monkeypatch.setenv("BID_EVAL_MATERIAL_LOCATOR", "on")
     monkeypatch.setenv("BID_EVAL_MATERIAL_GUARD", "0")
     result = _score_contracts(_perf_rule(RULE10), inv)
-    assert result.score == 0
-    assert "未提供的不得分" in result.detail
+    assert result.score == Decimal("1.00"), "护栏开关不影响计分（R1 描述算已提供）"
+    assert result.verdict == "pass"
+    assert result.zero_reason is None
+    assert "缺验收证明/发票" in result.detail
+    assert "计入并标注" in result.detail
+    assert any(w.get("code") == "material_gap" for w in result.warnings)

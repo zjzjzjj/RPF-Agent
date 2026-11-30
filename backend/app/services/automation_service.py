@@ -57,7 +57,7 @@ def _scoring_config(*, prompt_version: str | None = None) -> dict:
             "objective_route_enabled",
             "auto_review_rounds", "llm_seed", "llm_thinking", "llm_disable_thinking",
             "llm_default_max_tokens", "llm_max_output_tokens", "llm_context_tokens",
-            "case_unverified_count_enabled", "leader_table_proof_enabled",
+            "leader_table_proof_enabled",
             "cert_backing_per_cert_enabled", "case_tag_prior_enabled",
             "case_evidence_pages_per_material", "case_digest_chars", "case_max_batches",
             "case_max_batches_ceiling", "case_section_max_pages", "case_table_scan_pages",
@@ -142,23 +142,11 @@ def failed_keys(run_id: int) -> set[tuple[int, int]]:
 
 
 def _is_reading_gap_row(row: ScoreRecord) -> bool:
-    """补读、证据或模型核验未完成的格可在原冻结输入下续评。"""
-    if material_review_pending(row) is not None:
-        return True
-    # P0-A：全自动下的技术失败暂定格同样可续核翻案（暂定分不锁死）。
-    if provisional_fallback(row) is not None:
-        return True
-    # 已核实小计为正数的历史 fallback 也允许续核一次，
-    # 让新执行器按全自动口径把正向小计正式定分。
-    meta = (row.ai_raw_json or {}).get("auto_review") or {}
-    fallback = meta.get("fallback") or {}
-    if meta.get("basis") != "fallback" or fallback.get("technical_error"):
-        return False
-    try:
-        value = Decimal(str(fallback.get("value")))
-    except (InvalidOperation, TypeError, ValueError):
-        return False
-    return fallback.get("kind") == "material_review_pending" and value > 0
+    """R4（2026-12-01）：一切格子终态出分，无「待核验可续评」的格。
+
+    历史暂定格/材料挂起格不再视为可续核（续核按钮已删）；resume_run 只对
+    显式执行失败（state=failed）的格重试。"""
+    return False
 
 
 def settled_fallback_score(score: ScoreRecord | None) -> Decimal | None:
@@ -190,47 +178,34 @@ def settled_fallback_score(score: ScoreRecord | None) -> Decimal | None:
 
 
 def material_review_pending(score: ScoreRecord | None) -> dict | None:
-    """Return technical pending work, including legacy provisional fallbacks."""
+    """已退役（R4，2026-12-01）：「材料核验挂起」概念取消，恒返回 None。
+
+    一切格子终态出分；材料缺口展示改由 technical_fallback_kind + meta.fallback
+    直读（材料完整度/描述兜底清单）。历史数据的挂起标记只读转终态措辞展示。"""
+    return None
+
+
+def technical_fallback_kind(score: ScoreRecord | None) -> str | None:
+    """fallback 形状格的 kind（材料完整度/描述兜底清单的识别信号）。
+
+    R4（2026-12-01）：fallback 格是**终态已定分**（含 0），不再是「暂定/待
+    核验」——本函数只服务清单展示与审计，不驱动挂起/续核。"""
     if score is None:
         return None
     meta = (score.ai_raw_json or {}).get("auto_review") or {}
     fallback = meta.get("fallback") or {}
     kind = fallback.get("kind")
     if meta.get("basis") == "fallback" and kind in TECHNICAL_FALLBACK_KINDS:
-        try:
-            value = Decimal(str(fallback.get("value")))
-        except (InvalidOperation, TypeError, ValueError):
-            value = None
-        # 已核实小计为正数时，按已核实材料直接定分；剩余未核验案例只留
-        # 警示，不再把它当成阻塞排名的 material_review_pending。
-        if config.full_auto_finalization_enabled():
-            return None
-        return fallback
+        return str(kind)
     return None
 
 
-def technical_fallback_kind(score: ScoreRecord | None) -> str | None:
-    pending = material_review_pending(score) or provisional_fallback(score)
-    return str(pending.get("kind")) if pending else None
-
-
 def provisional_fallback(score: ScoreRecord | None) -> dict | None:
-    """P0-A（2026-11-28）：全自动收口下的技术失败**暂定格**。
+    """已退役（R4，2026-12-01）：「暂定格」概念取消，恒返回 None。
 
-    basis=fallback 且带 provisional 标记：暂定分已落值（计入总分直接排名，
-    零未定分拍板），但不是评审结论——保留续跑可翻案（_is_reading_gap_row
-    / resume_run 据此重评）。人工模式下 material_review_pending 语义不变，
-    此函数只服务全自动口径。"""
-    if score is None or not config.full_auto_finalization_enabled():
-        return None
-    meta = (score.ai_raw_json or {}).get("auto_review") or {}
-    if not meta.get("provisional"):
-        return None
-    fallback = meta.get("fallback") or {}
-    kind = fallback.get("kind")
-    if not kind or kind == "duplicate_summary" or kind not in TECHNICAL_FALLBACK_KINDS:
-        return None
-    return fallback
+    一切格子终态出分；历史数据的 provisional 标记只读展示（public_output
+    转终态措辞），不再视为待核验/可续跑。"""
+    return None
 
 
 def public_auto_review(score: ScoreRecord | None) -> dict | None:
@@ -264,12 +239,14 @@ def public_auto_review(score: ScoreRecord | None) -> dict | None:
     ) if key in meta}
     if technical_evidence:
         result["review_note"] = "证据绑定已自动核验，已保留原批次核验记录"
-    if pending := material_review_pending(score):
+    if technical_fallback_kind(score):
+        # R4（2026-12-01）：fallback 格是终态已定分——透出材料完整度/描述
+        # 兜底信息（缺什么/线索页），供理由抽屉与材料完整度清单展示。
         result["material_review_pending"] = {
-            key: clean(pending[key]) for key in (
+            key: clean(fallback[key]) for key in (
                 "reason_code", "reason", "value", "value_role",
-                "required_materials", "candidate_pages",
-            ) if key in pending
+                "required_materials", "candidate_pages", "terminal",
+            ) if key in fallback
         }
     result["visual_evidence"] = [
         {key: clean(item[key]) for key in (
@@ -454,16 +431,19 @@ def _valid_cell(score: ScoreRecord, criterion: dict, citations: list[EvidenceCit
     if basis == "external":
         return False
     if basis == "fallback":
-        # Closure policy: the cell is settled with an explicit provisional
-        # score (or a non-scoring concern conclusion).  The fallback payload
+        # Closure policy: the cell is settled with an explicit terminal
+        # score (or a non-scoring conclusion).  The fallback payload
         # is mandatory so report/UI can label it and a later run can refresh.
         fallback = meta.get("fallback")
         if not isinstance(fallback, dict) or not fallback.get("kind"):
             return False
         if scoring:
             return bool(score.ai_reasoning or meta.get("reasoning"))
-        return score.machine_status in ("concern", "not_deeply_reviewed", "unverifiable") and bool(
-            score.ai_reasoning or meta.get("reasoning"))
+        # R4（2026-12-01）：判定格 fallback 是终态结论（歧义偏向通过 pass/fail），
+        # 不再要求旧 concern 三态——否则判定格技术故障后运行永远无法收口。
+        return score.machine_status in (
+            "concern", "not_deeply_reviewed", "unverifiable", "pass", "fail",
+        ) and bool(score.ai_reasoning or meta.get("reasoning"))
     if basis == "model":
         # Direct subjective scoring: a finite in-range score with reasoning is
         # enough; citations are optional and recorded when they verify.
@@ -812,36 +792,7 @@ def finish_run(run_id: int) -> dict:
     if error:
         raise ValidationFailed(error)
     state_after = progress(run_id)
-    _maybe_auto_retry(run_id, state_after)
     return state_after
-
-
-def _maybe_auto_retry(run_id: int, state: dict | None) -> None:
-    """P0-A（2026-11-28）：全自动收口后仍有技术失败暂定格时自动入队一次续核
-    （「暂定分+保留续跑」拍板的自动重试；auto_retry_count 防环，耗尽即停）。
-    不影响 finish_run 的发布结果：失败只留审计日志，暂定分与排名照常可见。"""
-    import logging
-
-    if not state or not config.technical_auto_retry_enabled():
-        return
-    if not config.full_auto_finalization_enabled():
-        return
-    if not state.get("material_pending") or not state.get("resumable"):
-        return
-    try:
-        with session_scope() as s:
-            run = s.get(EvaluationRun, run_id)
-            if run is None:
-                return
-            cfg = dict(run.config_json or {})
-            attempts = int(cfg.get("auto_retry_count") or 0)
-            if attempts >= config.technical_auto_retry_limit():
-                return
-            cfg["auto_retry_count"] = attempts + 1
-            run.config_json = cfg
-        resume_run(run_id, "auto_retry")
-    except Exception:  # noqa: BLE001 - 自动重试失败不得影响已发布的暂定结果
-        logging.getLogger(__name__).exception("暂定格自动重试入队失败 run=%s", run_id)
 
 
 def resume_run(run_id: int, actor: str) -> tuple[int, int]:

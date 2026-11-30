@@ -1022,7 +1022,7 @@ export default function TenderRules() {
             <Checkbox>不符合即建议否决（须评标委员会认定）</Checkbox>
           </Form.Item>
           <Form.Item name="source_quote" label="原文依据（逐字）">
-            <Input.TextArea rows={2} placeholder="招标文件原文；留空则该条目需人工核验来源" />
+            <Input.TextArea rows={2} placeholder="招标文件原文；留空则该条目来源待核验" />
           </Form.Item>
           <Form.Item
             name="reason"

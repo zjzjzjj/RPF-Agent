@@ -726,27 +726,22 @@ def test_reading_gap_cell_remains_pending_without_score(managed):
         assert fallback["reason_code"] == "reading_incomplete"
 
 
-def test_reading_gap_run_can_resume_and_reruns_only_gap_cells(managed):
-    from app.db.models import EvidenceCitation
-
+def test_reading_gap_rows_are_terminal_and_not_resumable(managed):
+    """R4（2026-12-01）：「材料挂起格」概念取消——fallback 格是终态已定分，
+    不再可续核；resume_run 对无执行失败的运行报 Conflict（续核按钮已删）。"""
     _cell(managed, managed["veto_id"])
-    gap_id = _cell(managed, managed["score_id"], score=None, verdict="concern",
-                   meta=_reading_gap_meta(),
-                   warnings=[{"message": "材料读取待补核", "fallback_score": {
-                       "kind": "material_review_pending", "value": None}}])
+    _cell(managed, managed["score_id"], score=Decimal("0"), verdict="fail",
+          meta=_reading_gap_meta(),
+          warnings=[{"message": "材料读取待补核", "fallback_score": {
+              "kind": "material_review_pending", "value": None, "terminal": True}}])
     with session_scope() as s:
-        s.add(EvidenceCitation(score_record_id=gap_id, criterion_id=managed["score_id"],
-                               document_id=None, page_no=1, quote="x", created_by="llm"))
         s.get(EvaluationRun, managed["run_id"]).status = "succeeded"
     state = auto.progress(managed["run_id"])
-    assert state["material_pending"] == 1 and not state["is_final"]
-    run_id, job_id = auto.resume_run(managed["run_id"], "tester")
-    assert job_id is not None
-    with session_scope() as s:
-        rows = {r.criterion_id: r for r in s.execute(select(ScoreRecord)).scalars()}
-        assert managed["score_id"] not in rows
-        assert managed["veto_id"] in rows
-        assert s.get(EvaluationRun, run_id).status == "queued"
+    assert state["material_pending"] == 0
+    assert state["resumable"] is False
+    assert state["is_final"]
+    with pytest.raises(Conflict):
+        auto.resume_run(managed["run_id"], "tester")
 
 
 def test_succeeded_run_without_reading_gap_still_rejects_resume(managed):

@@ -102,7 +102,7 @@ export default function EvidenceWorkbench() {
             : "建议否决（轻量预检，仅报告，投标人继续参与计分和排名）"
           : score.machine_status === "not_deeply_reviewed"
             ? "未深评（v1 旧数据，未做完整资格审查）"
-            : "存疑（轻量预检，待人工核对原件）"
+            : "存疑（轻量预检，建议核对原件）"
       : isVeto || isMatch
         ? score.machine_status === "unverifiable"
           ? "现有材料无法证实（已评审的外部事实风险结论）"
@@ -126,7 +126,7 @@ export default function EvidenceWorkbench() {
         </Tag>
         <Tag>{managed && score.machine_status === "execution_failed" ? "自动评审已完成" : managed && !["auto_confirmed", "not_applicable"].includes(score.review_status) ? "自动评审完成" : REVIEW_STATUS_LABELS[score.review_status] ?? score.review_status}</Tag>
         {score.evidence_status === "verified" && <Tag color="green">证据已核验</Tag>}
-        {score.evidence_status === "unverified" && <Tag color="orange">{managed ? "证据自动核验中" : "证据待人工核对"}</Tag>}
+        {score.evidence_status === "unverified" && <Tag color="orange">{managed ? "证据自动核验中" : "证据待核对"}</Tag>}
         {/* 「无证据」警示只给主观项——判定/计算项设计上不产引文，标红是误报 */}
         {score.evidence_status === "none" && isSubjective && !managed && <Tag color="red">无证据</Tag>}
       </Space>
@@ -211,8 +211,8 @@ export default function EvidenceWorkbench() {
                               : "建议否决（轻量预检，仅报告）"
                             : "不通过（已自动裁决）"
                           : score.machine_status === "conflict_flagged"
-                            ? "冲突，需人工裁决"
-                            : "待人工"}
+                            ? "存在冲突（见理由）"
+                            : "存疑"}
                   </Tag>
                 </Typography.Paragraph>
                 {score.warnings_json?.map((w, i) => (
