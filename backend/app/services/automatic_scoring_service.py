@@ -1954,7 +1954,9 @@ def _maybe_vl_rescue(run_id: int, bid_id: int, criterion: dict,
         return {"data_url": page["image_url"], "document_id": page["document_id"], "page_no": page["page_no"]}
 
     def rescore():
-        if inventory is None or not facts:
+        # 2026-11-30：不再要求 VL 事实非空——人员表行级案例/确定性合同在
+        # inventory 里，空事实也应重算（视觉没读出≠没有其他证据）。
+        if inventory is None:
             return None
         try:
             merged = merge_vl_facts(inventory, facts)
@@ -2021,6 +2023,9 @@ def _maybe_vl_rescue(run_id: int, bid_id: int, criterion: dict,
         if at_verified_maximum(res) or at_confirmed_zero(res):
             halt_reason = "checkpoint_rescored"
 
+    if pending and res is None:
+        # inventory 基线重算（视觉事实未产出时也能按描述/材料计分）。
+        res = rescore()
     prior_pages = {(ref["document_id"], ref["page_no"]) for ref in reviewed_pages}
     ranked_pages = _material_recovery_pages(criterion, list(page_map.values()), fallback, inventory)
     retry_pages = set()
@@ -3398,6 +3403,44 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
         inventory_by_bidder.pop(bid_id, None)
         return True
 
+    def _fallback_value(outcome):  # noqa: ANN001, ANN202
+        if outcome is None:
+            return None
+        if outcome.basis != "fallback":
+            return Decimal(str(outcome.score or 0))
+        fb = (outcome.raw or {}).get("fallback") or {}
+        try:
+            return Decimal(str(fb.get("value") or 0))
+        except (InvalidOperation, TypeError, ValueError):
+            return Decimal(0)
+
+    def _prefer_outcome(primary, rerun):  # noqa: ANN001, ANN202
+        """OCR 重跑后择优（2026-11-30）：重跑非 fallback 或小计更高才替换——
+        视觉/确定性重算得到的正向小计不得被重跑的 0 覆盖。"""
+        if rerun is None:
+            return primary
+        if rerun.basis != "fallback":
+            return rerun
+        old_val = _fallback_value(primary) or Decimal(0)
+        new_val = _fallback_value(rerun) or Decimal(0)
+        return rerun if new_val > old_val else primary
+
+    def _finalize_unrecovered(outcome):  # noqa: ANN001, ANN202
+        """恢复链未推进的 fallback 格收敛为诚实终态（技术原因+页号）。"""
+        fb = (outcome.raw or {}).get("fallback") or {}
+        if fb.get("kind") != "material_review_pending":
+            return outcome
+        if (_fallback_value(outcome) or Decimal(0)) > 0:
+            return outcome  # 已有正向小计 → 保持可计分形态
+        scans = fb.get("unverified_scan_pages") or []
+        refs = _page_refs_text(scans) if scans else "未定位到具体页"
+        note = (f"技术原因：{refs} 经视觉与 OCR 恢复仍未识别，不能确认未提供；"
+                "按已见材料与描述计 0 分")
+        outcome.reasoning = note
+        outcome.raw = {**(outcome.raw or {}),
+                       "fallback": {**fb, "terminal": True, "reason": note}}
+        return outcome
+
     def worker_guarded(bid_id, criterion):  # noqa: ANN001, ANN202
         """VL 兜底在 worker 线程内并行执行（run 151 实证：收口线程串行拖死尾盘）。
 
@@ -3441,7 +3484,12 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
                 if _ocr_recover_cell(bid_id, criterion, fb, note):
                     rerun = rerun_after_ocr()
                     if rerun is not None:
-                        return rerun
+                        try:
+                            old_val = Decimal(str(getattr(err, "provisional_value", 0) or 0))
+                        except (InvalidOperation, TypeError, ValueError):
+                            old_val = Decimal(0)
+                        if (_fallback_value(rerun) or Decimal(0)) >= old_val:
+                            return rerun
             raise err
         if outcome is not None:
             outcome, _ = _maybe_vl_rescue(
@@ -3454,8 +3502,8 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
                                        "presence_unverified", "material_unverified")
                         and _ocr_recover_cell(bid_id, criterion, fb, note)):
                     rerun = rerun_after_ocr()
-                    if rerun is not None:
-                        return rerun
+                    return _finalize_unrecovered(_prefer_outcome(outcome, rerun))
+            return _finalize_unrecovered(outcome)
         return outcome
     workers = min(config.llm_concurrency_ceiling(), len(cells) or 1, max(1, config.llm_max_concurrency()))
     cancelled = False

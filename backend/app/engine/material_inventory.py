@@ -1124,8 +1124,48 @@ def _persons_from_leader_forms(pages: list[dict]) -> list[PersonRecord]:
                 if token in compact:
                     title = _table_title(token)
                     break
-        out.append(PersonRecord(name=name, role="项目负责人", title=title, pages=[number]))
+        person = PersonRecord(name=name, role="项目负责人", title=title, pages=[number],
+                              document_id=int(page.get("document_id") or 0) or None)
+        from app import config as _config
+        if _config.person_table_rows_enabled():
+            for row in _leader_form_project_rows(text, number, person.document_id):
+                if not any(existing.get("name") == row["name"] for existing in person.project_rows):
+                    person.project_rows.append(row)
+        out.append(person)
     return out
+
+
+_RE_LEADER_ROW_QUOTED = re.compile(r"[“「]([^”」]{6,100}?(?:项目|平台|系统|服务)[^”」]{0,20})[”」]")
+_RE_LEADER_ROW_ASCII = re.compile(r'\"([^\"]{6,100}?(?:项目|平台|系统|服务)[^\"]{0,20})\"')
+_RE_LEADER_ROW_YEARS = re.compile(
+    r"(?:19|20)\d{2}\s*[-—~至]\s*(?:(?:19|20)?\d{2})?\s*年?\s*([^。；\n]{6,80}?项目)")
+
+
+def _leader_form_project_rows(text: str, page_no: int, document_id: int | None) -> list[dict]:
+    """负责人情况表「业绩及承担的主要工作情况」列 → 项目行级案例（2026-11-30）。
+
+    只认高置信形态：引号项目名、年份区间+项目名；去重后最多 4 行。
+    """
+    rows: list[dict] = []
+    seen: set[str] = set()
+
+    def push(name: str) -> None:
+        name = re.sub(r"\s+", " ", str(name or "")).strip(" \t、，,。：:")
+        if len(re.sub(r"\s", "", name)) < 4:
+            return
+        norm = re.sub(r"[\s（）()：:\-—、，,。.]+", "", name)
+        if norm in seen:
+            return
+        seen.add(norm)
+        rows.append({"name": name[:120], "quote": name[:300], "page_no": page_no,
+                     "document_id": document_id})
+
+    for pattern in (_RE_LEADER_ROW_QUOTED, _RE_LEADER_ROW_ASCII, _RE_LEADER_ROW_YEARS):
+        for match in pattern.finditer(text):
+            push(match.group(1))
+            if len(rows) >= 4:
+                return rows
+    return rows
 
 
 def _persons_from_pages(pages: list[dict]) -> list[PersonRecord]:

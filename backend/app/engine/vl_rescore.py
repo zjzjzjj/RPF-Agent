@@ -111,7 +111,10 @@ def rescore_from_merged_facts(
     params = dict(criterion.get("params") or {})
     if params.get("person_scope"):
         text = _rule_text(criterion) + str(criterion.get("name") or "")
-        if any(k in text for k in ("业绩", "合同金额", "类似项目")):
+        # 2026-11-30：c58「每提供一个案例得X分」类描述不含"业绩/类似项目"字面，
+        # 旧门槛把这些人员业绩格挡在重算门外 → 放宽到案例/经验措辞。
+        if any(k in text for k in ("业绩", "合同金额", "类似项目", "案例",
+                                   "实施/服务经验", "项目经验", "类似系统")):
             return _rescore_person_cases(criterion, inventory, params)
         return None  # 人员级证书格等：维持放弃（不硬算）
     if _infer_field(criterion) in ("certificates", "cmmi"):

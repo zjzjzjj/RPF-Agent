@@ -120,6 +120,55 @@ def test_person_table_rows_score_chengdao_like_team() -> None:
     assert result is not None and result.score > 0
 
 
+def test_c58_case_wording_dispatches_to_person_rescore() -> None:
+    """2026-11-30：c58「每提供一个案例得X分」不含"业绩/类似项目"字面——
+    分派门槛必须放宽，人员表行级案例要真的进重算（否则合并路径恒 None）。"""
+    from app.engine.material_inventory import MaterialInventory, PersonRecord
+    from app.engine.vl_rescore import rescore_from_merged_facts
+
+    persons = [PersonRecord(name="王耘", role="项目负责人", years=Decimal("19"),
+                            pages=[211], document_id=63,
+                            project_rows=[
+                                {"name": "2025年宁波卷烟厂智慧动力管控一体化集成系统维保服务",
+                                 "quote": "2025年宁波卷烟厂智慧动力管控一体化集成系统维保服务",
+                                 "page_no": 211, "document_id": 63},
+                            ])]
+    inventory = MaterialInventory(bidder_id=1,
+                                  pages=[{"document_id": 63, "page_no": 211,
+                                          "text": "项目负责人情况表"}],
+                                  full_text="", facts=BidFacts(text=""), contracts=[],
+                                  persons=persons, personnel_table_found=True,
+                                  personnel_detail_found=True)
+    criterion = {"code": "c58", "name": "项目负责人", "score_type": "count",
+                 "max_score": "4",
+                 "description": "项目负责人具有五年及以上工作经验且具有类似系统运维项目的实施/服务经验的，每提供一个案例得2分，最高得4分。",
+                 "params": {"field": "performance", "person_scope": "leader",
+                            "per_item": "2", "max_items": 2}}
+    result = rescore_from_merged_facts(criterion, inventory)
+    assert result is not None and result.score > 0
+
+
+def test_leader_form_quoted_project_rows() -> None:
+    """致成 c58 形态：负责人情况表业绩列引号项目名 → 行级案例。"""
+    from app.engine.material_inventory import _leader_form_project_rows
+
+    text = ("项目负责人情况表 姓名 王兆君 业绩及承担的主要工作情况，曾担任项目经理的"
+            "项目应列明细 担任“国网陕西渭南供电公司2024年信息系统运维服务项目-学习平台运维”项目负责人。"
+            "组织完成项目，协调解决甲、乙双方在项目实施过程中的问题")
+    rows = _leader_form_project_rows(text, 91, 65)
+    assert rows and "国网陕西渭南" in rows[0]["name"]
+
+
+def test_leader_form_year_range_project_rows() -> None:
+    """先进数通形态：年份区间+项目名 → 行级案例。"""
+    from app.engine.material_inventory import _leader_form_project_rows
+
+    text = ("业绩及承担的主要工作情况，曾担任项目经理的 项目应列明细 "
+            "2007-2009 建行北京分行华为设备维保项目任项目经理组织协调项目工作，项目实施。")
+    rows = _leader_form_project_rows(text, 183, 64)
+    assert rows and "建行北京分行" in rows[0]["name"]
+
+
 def test_bad_source_id_drop_leaves_no_binding_crash() -> None:
     """致成 c58 形态：坏 source_id 不再整批作废（唯一匹配重绑/无匹配丢弃）。"""
     import json
