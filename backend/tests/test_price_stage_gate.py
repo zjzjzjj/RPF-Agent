@@ -203,3 +203,53 @@ def test_evidence_load_failure_does_not_zero_other_bidders(app_env):
     warns_b = row_b.warnings_json or []
     assert any("evidence_pages_unavailable" in w for w in warns_b)
     assert not any("evidence_pages_unavailable" in w for w in (row_a.warnings_json or []))
+
+
+def test_qualification_signals_never_exclude_from_benchmark(app_env):
+    """基准价集合政策锁（2026-11-30 用户拍板，浩鲸实证 run205/208）。
+
+    资格审核信号——存疑/建议否决/确定性 AI fail——**一律不剔除**：照常评分、
+    照常进基准价；只有**人工确认无效标**（confirm_reject → status=rejected）
+    才剔除。反向回归（旧行为）：AI 确定性建议否决把甲剔出 → 基准错成 乙价、
+    甲反被标"未计入基准价"——本用例两向都锁。
+    """
+    run_id, ids, tech_crit, formula_crit = _seed(app_env, mode="real")
+    # 去掉门槛干扰（本用例锁的是"谁进基准池"，不是门槛读数）
+    formula_crit["formula"] = {
+        "formula_type": "deviation_deduct", "benchmark_method": "average",
+        "k": 1, "max_score": "50", "deduct_rate": "0.5",
+    }
+    with session_scope() as s:
+        pkg = s.execute(select(RulePackage).where(
+            RulePackage.project_id == "price-gate")).scalar_one()
+        veto = Criterion(package_id=pkg.id, code="V1", name="资格否决点",
+                         category="qualification", score_type="veto",
+                         status="verified")
+        s.add(veto)
+        s.flush()
+        # 甲：AI 确定性建议否决（资格信号）——政策：不得剔出基准价
+        s.add(ScoreRecord(
+            run_id=run_id, bidder_id=ids["甲"], criterion_id=veto.id,
+            score_type="veto", machine_status="recommend_reject",
+            warnings_json=[{"verdict_source": "deterministic",
+                            "message": "资格存疑（AI 建议否决）"}],
+        ))
+        # 乙：人工确认无效标（confirm_reject 的落库形态）——政策：剔除
+        s.get(Bidder, ids["乙"]).status = "rejected"
+    manifest = {"bidders": [{"id": ids["甲"], "name": "甲"}, {"id": ids["乙"], "name": "乙"}],
+                "criteria": [tech_crit, formula_crit]}
+    scoring._price_stage(
+        run_id, manifest, [tech_crit, formula_crit],
+        {ids["甲"]: Decimal("100"), ids["乙"]: Decimal("120")},
+        completed=set(),
+    )
+    cells = _price_cells(run_id)
+    reason_a, raw_a = cells[ids["甲"]]
+    reason_b, _ = cells[ids["乙"]]
+    # 池 = {甲}（乙人工无效标剔除；甲的 AI 信号不剔）→ 基准 = 100
+    assert raw_a.get("benchmark") == "100.00"
+    assert "未计入基准价" not in reason_a   # 甲照常进基准
+    assert "未计入基准价" in reason_b       # 乙（人工无效标）被剔
+    # 双方照常产出价格分（资格信号/无效标都不吞分）
+    assert "满分" in reason_a or "0.00%" in reason_a or "偏离基准" in reason_a
+    assert "偏离基准" in reason_b

@@ -552,12 +552,11 @@ def execute_run(
     # ---- ① 资格/符合性（三态）----
     stats = {"objective": 0, "price": 0, "subjective": 0, "match": 0,
              "need_human": 0, "citations_verified": 0, "citations_total": 0}
-    excluded_bidders: set[int] = set()  # 客观审查未通过 → 不进基准价（exclude_invalid）
-    # 确定性资格硬 fail（auto 模式下 recommend_reject 只来自确定性判定——LLM 的
-    # fail 已降级 need_human）→ 仅剔出价格基准价（benchmark_ineligible），
-    # 「AI 不否决」不变：照常评分/排名/展示。对齐人工"有效标均价"口径
-    # （2026-10-27 测试2 实证：无效标进基准 → 价格分系统性 +4~7）。
-    benchmark_ineligible: set[int] = set()
+    # 基准价集合政策（2026-11-30 用户拍板）：资格审核信号（存疑/建议否决/
+    # 确定性 AI fail）一律不剔除——照常评分、照常进基准价；只有**人工已确认**
+    # 的否决（confirm_reject）才剔除。AI 信号剔除通道（benchmark_ineligible）
+    # 已按此政策移除。
+    excluded_bidders: set[int] = set()
 
     # 两段式（阶段 2，2026-10-30）：Phase0 全格确定性预检（无 LLM）→ Phase1
     # human_only 组批（refine_with_llm_batch）+ single 单格 LLM 并行。开关
@@ -596,11 +595,6 @@ def execute_run(
         # 者同样参与排序，供人工交叉验证"如果否决不成立他会排第几"。
         if result["verdict"] == "recommend_reject" and review_status == "human_confirmed":
             excluded_bidders.add(bid_id)
-        # 基准价剔除（第 5 类，2026-10-27）：确定性硬 fail（auto 模式 recommend_reject
-        # 必来自 run_check 结构化/文本事实，LLM fail 已降级）→ benchmark_ineligible
-        # 仅剔基准价，不否决。开关 BID_EVAL_BENCHMARK_EXCLUDE_SUSPECT 可回退。
-        if result["verdict"] == "recommend_reject" and config.benchmark_exclude_suspect():
-            benchmark_ineligible.add(bid_id)
         stats["objective"] += 1
 
     # ---- ② 价格分 ----
@@ -1468,8 +1462,9 @@ def execute_run(
                 bidder = s.get(Bidder, bid_id)
                 excluded = (
                     bid_id in excluded_bidders
-                    or bidder.status in ("recommend_reject", "rejected")
-                    or bid_id in benchmark_ineligible  # 确定性资格硬 fail → 剔基准价
+                    # 仅人工确认无效标（confirm_reject → rejected）；
+                    # 资格存疑/建议否决（recommend_reject）不剔（2026-11-30 政策）
+                    or str(bidder.status or "") == "rejected"
                 )
                 # 报价缺失/0 不能崩掉整个 run：价格引擎会按"无效报价"记 0 并排除基准
                 price_dec = (
@@ -1514,7 +1509,11 @@ def execute_run(
                 bidder = s.get(Bidder, bid_id)
                 if bidder is None:
                     continue
-                bidder.status = "rejected" if bid_id in excluded_bidders else "scored"
+                # 人工确认的无效标状态必须保留（不得被自动复评重置回 scored，
+                # 否则下次价格基准价会把人工无效标算回去——2026-11-30 政策锁）
+                bidder.status = ("rejected"
+                                 if bid_id in excluded_bidders or bidder.status == "rejected"
+                                 else "scored")
                 s.add(bidder)
 
     return {

@@ -54,7 +54,7 @@ def _scoring_config(*, prompt_version: str | None = None) -> dict:
         name: getattr(config, name)()
         for name in (
             "committee_size", "review_mode", "review_clusters", "selection_mode",
-            "benchmark_exclude_suspect", "objective_route_enabled",
+            "objective_route_enabled",
             "auto_review_rounds", "llm_seed", "llm_thinking", "llm_disable_thinking",
             "llm_default_max_tokens", "llm_max_output_tokens", "llm_context_tokens",
             "case_unverified_count_enabled", "leader_table_proof_enabled",

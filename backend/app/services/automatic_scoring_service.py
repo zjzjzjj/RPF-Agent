@@ -2540,25 +2540,17 @@ def _price_stage(run_id: int, manifest: dict, criteria: list[dict], prices: dict
                 bid_id = int(bid["id"])
                 bidder = s.get(Bidder, bid_id)
                 price = prices.get(bid_id)
-                # 人工确认否决/无效标不反馈到自动价格计算；自动结果保持独立。
+                # 基准价集合政策（2026-11-30 用户拍板，浩鲸实证 run205/208：
+                # AI 存疑被剔出基准 → 5 家基准错成 4 家、价格分全员偏离人工）：
+                # ①资格审核信号——存疑/建议否决/确定性 AI fail——**一律不剔除**，
+                #    照常评分、照常进基准价；
+                # ②只有**人工确认无效标**（confirm_reject → status=rejected）
+                #    才剔除；
+                # ③报价缺失/≤0（机械原因，无法参与"报价"平均）剔除。
                 if price is None or Decimal(str(price)) <= 0:
                     excluded_bidders.add(bid_id)
-                if config.benchmark_exclude_suspect():
-                    veto_rows = list(s.execute(select(ScoreRecord).where(
-                        ScoreRecord.run_id == run_id,
-                        ScoreRecord.bidder_id == bid_id,
-                        ScoreRecord.score_type.in_(("veto", "match")),
-                        ScoreRecord.machine_status.in_(("recommend_reject", "fail")),
-                    )).scalars())
-                    for row in veto_rows:
-                        warnings = row.warnings_json or []
-                        deterministic = any(
-                            str((item or {}).get("verdict_source")) in ("deterministic", "machine")
-                            for item in warnings
-                        )
-                        if deterministic:
-                            excluded_bidders.add(bid_id)
-                            break
+                if str(bidder.status or "") == "rejected":
+                    excluded_bidders.add(bid_id)
             effective_bidder_count = sum(
                 1 for bid in manifest["bidders"]
                 if int(bid["id"]) not in excluded_bidders

@@ -384,15 +384,6 @@ def job_workers() -> int:
     return max(1, int(os.environ.get("BID_EVAL_JOB_WORKERS", 1)))
 
 
-def benchmark_exclude_suspect() -> bool:
-    """确定性资格硬 fail（date_valid/结构化事实类）是否剔出价格基准价（默认开）。
-
-    「AI 不否决」不变：投标人照常评分/排名/展示，只影响基准价口径（对齐人工
-    "有效标均价"实践，2026-10-27 训练集测试2 实证：无效标进基准 → 价格分 +4~7）。
-    """
-    return os.environ.get("BID_EVAL_BENCHMARK_EXCLUDE_SUSPECT", "1").strip() not in ("0", "false", "")
-
-
 def calibration_profile() -> dict:
     """主观档位校准参数（data/calibration/<name>.json，2026-10-27 训练集校准）。
 
