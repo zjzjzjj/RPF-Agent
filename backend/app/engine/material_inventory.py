@@ -1139,6 +1139,13 @@ _RE_LEADER_ROW_QUOTED = re.compile(r"[“「]([^”」]{6,100}?(?:项目|平台|
 _RE_LEADER_ROW_ASCII = re.compile(r'\"([^\"]{6,100}?(?:项目|平台|系统|服务)[^\"]{0,20})\"')
 _RE_LEADER_ROW_YEARS = re.compile(
     r"(?:19|20)\d{2}\s*[-—~至]\s*(?:(?:19|20)?\d{2})?\s*年?\s*([^。；\n]{6,80}?项目)")
+# 表格列被 PyMuPDF 按视觉行交错输出（业绩文字与右侧 职称/毕业时间/页码 穿插），
+# 用「担任…项目负责人」跨行捕获 + 右侧列噪声清洗（致成 p91 实证）。
+_RE_LEADER_ROW_DANREN = re.compile(
+    r"担任\s*[“\"]([^。]{6,240}?)[”\"]?\s*项目负责人", re.S)
+_RE_RIGHT_COL_NOISE = re.compile(
+    r"(?:职称|毕业时间|所学专业|上岗证书|资质证书编号|其他资质情况|联系电话|性别|年龄|学历)"
+    r"[^\n]{0,30}|\bPMP\b|\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|\b\d{2,3}\b")
 
 
 def _leader_form_project_rows(text: str, page_no: int, document_id: int | None) -> list[dict]:
@@ -1165,6 +1172,12 @@ def _leader_form_project_rows(text: str, page_no: int, document_id: int | None) 
             push(match.group(1))
             if len(rows) >= 4:
                 return rows
+    for match in _RE_LEADER_ROW_DANREN.finditer(text):
+        cleaned = _RE_RIGHT_COL_NOISE.sub(" ", match.group(1))
+        cleaned = re.sub(r"\s+", "", cleaned).strip("“”\"、，,。：:-— ")
+        push(cleaned)
+        if len(rows) >= 4:
+            return rows
     return rows
 
 

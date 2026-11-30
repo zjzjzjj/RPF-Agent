@@ -169,6 +169,24 @@ def test_leader_form_year_range_project_rows() -> None:
     assert rows and "建行北京分行" in rows[0]["name"]
 
 
+def test_leader_form_interleaved_columns_extract_clean_project_name() -> None:
+    """致成 p91 真实形态：PyMuPDF 把表格列按视觉行交错（业绩文字与右侧
+    职称/毕业时间/页码穿插）——跨行捕获后必须清洗成干净项目名。"""
+    from app.engine.material_inventory import _leader_form_project_rows
+
+    text = ("拟派项目负责人及服务团队情况项目负责人情况表 业绩及承担的主要工作情况，"
+            "曾担任项目经理的项目应列明细 姓名 王兆君 页码 136\n"
+            "担任“国网陕西渭南供电公司2024\nPMP  141  职称\n"
+            "年信息系统运维服务项目-“陕电安 2014 年4 月15 日 136  毕业时间\n"
+            "全”“陕电同质”学习平台运维服务” 136  所学专业  数控技术\n"
+            "项目负责人。组织完成项目，协调解 上岗证书 ")
+    rows = _leader_form_project_rows(text, 91, 65)
+    assert rows
+    name = rows[0]["name"]
+    assert "国网陕西渭南" in name and "学习平台运维服务" in name
+    assert "数控技术" not in name and "PMP" not in name
+
+
 def test_bad_source_id_drop_leaves_no_binding_crash() -> None:
     """致成 c58 形态：坏 source_id 不再整批作废（唯一匹配重绑/无匹配丢弃）。"""
     import json
