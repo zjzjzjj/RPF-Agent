@@ -1,0 +1,151 @@
+# -*- coding: utf-8 -*-
+"""run212（测试1 c58/c59）回归锚：四类 0 分路径不再复现（2026-11-30）。
+
+A 扫描页读取缺口 → 恢复链（视觉优先/OCR 兜底）而非直接终态；
+B 人员清单重复 → 合并计分；
+C 坏 source_id → 唯一逐字重绑 / 丢弃留痕；
+D 人员表项目经历 → 行级描述证据计分。
+"""
+from __future__ import annotations
+
+from decimal import Decimal
+
+import pytest
+
+from app.engine.facts import BidFacts
+from app.engine.material_inventory import MaterialInventory, PersonRecord
+
+
+def _scan_page(page_no: int) -> dict:
+    return {"document_id": 66, "page_no": page_no, "text": "", "source": "text",
+            "unreadable": True, "requires_vision": True,
+            "stored_path": "/nonexistent.pdf", "page_count": 1}
+
+
+def _reviewer_must_not_run(*_a, **_k):
+    raise AssertionError("读取缺口在视觉优先路径下不应先调用文本评审")
+
+
+def test_scan_pages_route_to_visual_recovery_not_terminal(monkeypatch) -> None:
+    from app.services import automatic_scoring_service as scoring
+
+    monkeypatch.setenv("BID_EVAL_RECOVERY_VISUAL_FIRST", "1")
+    criterion = {"name": "项目团队", "score_type": "count", "max_score": 6,
+                 "params": {"field": "performance"}}
+    outcome = scoring._assess_cell(criterion, [_scan_page(180)], "synthetic",
+                                   lambda: None, reviewer=_reviewer_must_not_run)
+    assert outcome.basis == "fallback"
+    fb = outcome.raw["fallback"]
+    assert fb.get("terminal") is False
+    refs = fb.get("unverified_scan_pages") or []
+    assert refs and refs[0]["page_no"] == 180
+    assert "已转原页视觉核验" in outcome.reasoning
+
+
+def test_scan_pages_after_exhausted_recovery_settle_honest_terminal(monkeypatch) -> None:
+    from app.services import automatic_scoring_service as scoring
+    from app.llm.base import LLMError
+
+    def presence_error(*_a, **_k):
+        err = LLMError("材料缺失结论涉及未 OCR 整页扫描件，不能确认未提供；已转材料存在性复核")
+        err.presence_unverified = True
+        err.unverified_scan_pages = [{"document_id": 66, "page_no": 180}]
+        raise err
+
+    from app.services.execution_version import bind_run_execution
+
+    criterion = {"name": "项目团队", "score_type": "count", "max_score": 6,
+                 "params": {"field": "performance"},
+                 "_reading_recovery_exhausted": True}
+    manifest = {"executor_version": 1, "prompt_version": "test-prompt",
+                "scoring_config": {"auto_review_rounds": 0}}
+    plain_page = {"document_id": 66, "page_no": 180, "text": "项目团队人员情况表 姓名 邵逸超",
+                  "source": "text"}
+    with bind_run_execution(manifest):
+        outcome = scoring._assess_cell(criterion, [plain_page], "synthetic",
+                                       lambda: None, reviewer=presence_error)
+    assert outcome.basis == "fallback"
+    fb = outcome.raw["fallback"]
+    assert fb.get("terminal") is True
+    assert "经视觉与 OCR 恢复仍未识别" in outcome.reasoning
+    assert "文档66第180页" in outcome.reasoning
+
+
+def test_duplicate_members_merge_into_single_scored_person() -> None:
+    """龙即 c58/c59 形态：同一负责人两条记录 → 合并计一次，不再整格 0。"""
+    from app.engine.auto_review import AutoReviewDecision
+    from app.services import automatic_scoring_service as scoring
+
+    decision = AutoReviewDecision(
+        verdict="pass", reasoning="同一人员在简历及项目经历中重复出现", coverage_complete=True,
+        facts={"person_attributes": [
+            {"name": "郑峪嘉", "years": "10"},
+            {"name": "郑 峪 嘉", "years": "10"},
+        ]})
+    score, detail, values = scoring._verified_count(
+        {"score_type": "count", "max_score": "2",
+         "params": {"engine": "attribute_tier", "attr": "years",
+                    "tiers": [{"min": "5", "score": "1"}]}},
+        decision, [])
+    assert score == Decimal("1")
+    assert len(values["person_attributes"]) == 1
+
+
+def test_person_table_rows_score_chengdao_like_team() -> None:
+    """诚道 c59 形态：人员表项目经历列 → 行级描述证据计分。"""
+    from app.engine.vl_rescore import _rescore_person_cases
+
+    rows = [
+        {"name": "2022年公安交通集成指挥平台使用项目", "quote": "2022年公安交通集成指挥平台使用项目",
+         "page_no": 179, "document_id": 66},
+        {"name": "滨江交警大队交通事故便捷通平台日常维护项目",
+         "quote": "滨江交警大队交通事故便捷通平台日常维护项目", "page_no": 179, "document_id": 66},
+    ]
+    persons = [PersonRecord(name="邵逸超", role="运维人员", pages=[179], document_id=66,
+                            project_rows=rows),
+               PersonRecord(name="王国强", role="远程技术服务人员", pages=[179], document_id=66,
+                            project_rows=rows[:1])]
+    inventory = MaterialInventory(bidder_id=1,
+                                  pages=[{"document_id": 66, "page_no": 179,
+                                          "text": "项目团队人员情况表"}],
+                                  full_text="", facts=BidFacts(text=""), contracts=[],
+                                  persons=persons, personnel_table_found=True,
+                                  personnel_detail_found=True)
+    criterion = {"code": "c59", "name": "项目团队成员有类似项目实施经验",
+                 "score_type": "count", "max_score": "6",
+                 "description": "项目团队成员有类似系统项目实施/服务经验的，每提供一个案例得1.5分，最高6分。",
+                 "params": {"field": "performance", "person_scope": "member",
+                            "per_item": "1.5", "max_items": 4}}
+    result = _rescore_person_cases(criterion, inventory, criterion["params"])
+    assert result is not None and result.score > 0
+
+
+def test_bad_source_id_drop_leaves_no_binding_crash() -> None:
+    """致成 c58 形态：坏 source_id 不再整批作废（唯一匹配重绑/无匹配丢弃）。"""
+    import json
+
+    from app.engine.auto_review import review_criterion
+    from app.llm.base import LLMError
+
+    quote = "国网陕西渭南供电公司2024年信息系统运维服务项目"
+    page = {"document_id": 65, "page_no": 143, "text": quote, "source": "text"}
+    rule = {"name": "项目负责人业绩", "score_type": "count", "max_score": "4"}
+
+    class Gateway:
+        def __init__(self):
+            self.payloads = []
+
+        def chat_json(self, system, user, out_model, **kwargs):
+            payload = json.loads(user.split("\n", 1)[1].rsplit("\n", 1)[0])
+            self.payloads.append(payload)
+            ref = {"source_id": payload["pages"][0]["source_id"]}
+            if not hasattr(self, "_sent"):
+                self._sent = True
+                ref = {"source_id": "d65p172_badbeef00", "document_id": 65,
+                       "page_no": 143, "quote": quote}
+            return out_model.model_validate(
+                {"verdict": "pass", "reasoning": "合同页载明项目名称。", "evidence": [ref]}), None
+
+    got = review_criterion(Gateway(), rule, [page])
+    assert got is not None
+    assert got.evidence and got.evidence[0]["page_no"] == 143

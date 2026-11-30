@@ -828,7 +828,8 @@ def test_prompt_owner_proof_red_line() -> None:
     assert "业主证明" in vl_fallback.SYSTEM_PROMPT and "不算" in vl_fallback.SYSTEM_PROMPT
 
 
-def test_vl_budget_default_30_per_bidder() -> None:
+def test_vl_budget_default_60_per_bidder() -> None:
     from app import config
 
-    assert config.vl_fallback_max_per_bidder() == 30
+    assert config.vl_fallback_max_per_bidder() == 60
+    assert config.vl_fallback_max_per_cell() == 3

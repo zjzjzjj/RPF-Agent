@@ -68,12 +68,17 @@ def test_source_id_selects_actual_original_without_model_retyping():
     assert got.evidence[0]["page_no"] == 3
 
 
-def test_unknown_source_id_is_rejected_even_with_exact_quote():
+def test_unknown_source_id_with_unique_exact_match_rebinds_with_audit():
+    """2026-11-30（用户拍板）：未知 ID 但 doc+page+kind+引文逐字唯一匹配
+    → 自动重绑并写审计，不再整批作废；相似度不通过。"""
     gateway = Gateway(result(evidence=[{"source_id": "mistyped", "document_id": 75,
                                         "page_no": 3, "quote": QUOTE}]))
-    with pytest.raises(LLMError, match="原ID未知"):
-        review_criterion(gateway, RULE, [PAGE])
-    assert gateway.payloads[0]["allowed_source_ids"] == [p["source_id"] for p in gateway.payloads[0]["pages"]]
+    got = review_criterion(gateway, RULE, [PAGE])
+    allowed = [p["source_id"] for p in gateway.payloads[0]["pages"]]
+    ev = got.evidence[0]
+    assert ev["source_id"] in allowed
+    assert ev.get("source_id_rebound", {}).get("reason") == "doc_page_kind_content_unique"
+    assert gateway.payloads[0]["allowed_source_ids"] == allowed
     assert gateway.payloads[0]["allowed_evidence_ids"] == []
 
 
@@ -85,7 +90,9 @@ def test_unknown_source_id_is_rejected_even_with_exact_quote():
     {"source_id": "mistyped", "document_id": 75, "page_no": 3, "quote": QUOTE.replace("有效", "无效")},
 ])
 def test_typo_id_never_recovers_an_ambiguous_wrong_or_invented_source(reference):
-    with pytest.raises(LLMError, match="原ID未知"):
+    """2026-11-30：无唯一逐字匹配的未知 ID → 该证据条目丢弃留痕，不按相似度洗白；
+    丢弃后结论没有可核验原页证据 → 批级校验失败（非 EvidenceBinding 绑定错误）。"""
+    with pytest.raises(LLMError, match="没有可核验"):
         review_criterion(Gateway(result(evidence=[reference])), RULE, [PAGE, {**PAGE, "page_no": 4}])
 
 
@@ -123,7 +130,9 @@ def test_synthesis_reuses_checked_evidence_ids_and_reports_each_batch(monkeypatc
             assert payload["collection_only"]
             return result(evidence=[{"source_id": payload["pages"][0]["source_id"]}])
         assert payload["pages"] == []
-        assert payload["allowed_source_ids"] == []
+        # 2026-11-30：合成阶段允许列表包含台账全部规范 ID（含原始 source_id），
+        # 模型回填合法原始 ID 不再成未知 ID。
+        assert payload["allowed_source_ids"]
         assert payload["allowed_evidence_ids"] == [item["evidence_id"]
             for batch in payload["batch_results"] for item in batch["evidence"]]
         return result(evidence=[{"evidence_id": item["evidence_id"]}
@@ -137,13 +146,15 @@ def test_synthesis_reuses_checked_evidence_ids_and_reports_each_batch(monkeypatc
     assert any("综合" in message for message in messages)
 
 
-def test_unknown_synthesis_evidence_id_is_rejected(monkeypatch):
+def test_unknown_synthesis_evidence_id_is_dropped_with_audit(monkeypatch):
+    """2026-11-30：合成阶段未知 evidence_id → 丢弃留痕；该条被丢弃后若结论
+    仍缺可核验证据，由批级校验失败（不再是 EvidenceBinding 整批作废）。"""
     monkeypatch.setattr(auto_review, "TEXT_BUDGET", 2000)
     pages = [{**PAGE, "text": QUOTE + "甲" * 1100}, {**PAGE, "page_no": 4, "text": QUOTE + "乙" * 1100}]
     def reply(payload):
         ref = {"evidence_id": "not-reviewed"} if payload["batch_results"] else {"source_id": payload["pages"][0]["source_id"]}
         return result(evidence=[ref])
-    with pytest.raises(LLMError, match="原ID未知"):
+    with pytest.raises(LLMError):
         review_criterion(Gateway(reply), {**RULE, "score_type": "count"}, pages)
 
 

@@ -943,20 +943,68 @@ def vl_facts_enabled() -> bool:
 
 
 def vl_fallback_max_per_cell() -> int:
-    """每格 VL 调用次数上限（默认 2）。"""
+    """每格 VL 调用次数上限（默认 3，2026-11-30 恢复链视觉优先后 2→3：
+    c58/c59 类案例格候选页 16+，一次 8 图需 2-3 次才覆盖）。"""
     try:
-        return max(1, int(os.environ.get("BID_EVAL_VL_FALLBACK_MAX_PER_CELL", "2")))
+        return max(1, int(os.environ.get("BID_EVAL_VL_FALLBACK_MAX_PER_CELL", "3")))
     except ValueError:
-        return 2
+        return 3
 
 
 def vl_fallback_max_per_bidder() -> int:
-    """每家 VL 调用总次数上限（默认 30，2026-11-25 翻案通道收口 10→30：
-    run160 每家 5+ 翻案格恰打满 10；30=15 格×2 封顶余量，每格 2 不变）。"""
+    """每家 VL 调用总次数上限（默认 60，2026-11-30 恢复链视觉优先 30→60：
+    材料恢复格与翻案格共用预算，20 格×3 次封顶余量）。"""
     try:
-        return max(1, int(os.environ.get("BID_EVAL_VL_FALLBACK_MAX_PER_BIDDER", "30")))
+        return max(1, int(os.environ.get("BID_EVAL_VL_FALLBACK_MAX_PER_BIDDER", "60")))
     except ValueError:
-        return 30
+        return 60
+
+
+def recovery_visual_first_enabled() -> bool:
+    """材料恢复链：视觉优先（失败格先送页图给视觉模型报事实，OCR 兜底）。
+
+    2026-11-30 用户拍板。置 0 回退旧顺序（round 1 先 OCR）。"""
+    return os.environ.get("BID_EVAL_RECOVERY_VISUAL_FIRST", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+def recovery_ocr_max_pages_per_bidder() -> int:
+    """恢复链 OCR 每家总页数上限（默认 80 = 40 页/格 × 2 个失败格余量）。"""
+    try:
+        return max(0, int(os.environ.get("BID_EVAL_RECOVERY_OCR_MAX_PAGES_PER_BIDDER", "80")))
+    except ValueError:
+        return 80
+
+
+def stop_cell_isolation_enabled() -> bool:
+    """stop 策略格级隔离（2026-11-30）：格级故障（LLMError/绑定/超限/读取）
+    不停止整场调度，只收口该格；系统级故障（模型未配置/取消）仍停。
+    置 0 回退旧「首错即停」。"""
+    return os.environ.get("BID_EVAL_STOP_CELL_ISOLATION", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+def person_merge_enabled() -> bool:
+    """人员清单同名合并（2026-11-30）：合并成一条按 R3 计分，不再 raise。"""
+    return os.environ.get("BID_EVAL_PERSON_MERGE", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+def source_rebind_enabled() -> bool:
+    """证据 source_id 唯一逐字匹配自动重绑（2026-11-30）。"""
+    return os.environ.get("BID_EVAL_SOURCE_REBIND", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+def person_table_rows_enabled() -> bool:
+    """人员表「项目经历」列拆行成案例（2026-11-30，宽口径描述证据）。"""
+    return os.environ.get("BID_EVAL_PERSON_TABLE_ROWS", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
 
 
 def vl_fallback_max_pages_per_segment() -> int:

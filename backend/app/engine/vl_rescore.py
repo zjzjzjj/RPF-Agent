@@ -21,6 +21,7 @@ import re
 from decimal import Decimal
 from typing import Any
 
+from app import config
 from app.engine.material_inventory import MaterialInventory
 from app.engine.objective import (
     documented_project_type_state, normalize_cert, parse_required_artifacts, score_count,
@@ -447,6 +448,25 @@ def _rescore_person_cases(criterion: dict, inventory: MaterialInventory,
             if any(case.get(key) is not None
                    for key in ("name_reflected", "work_proof", "experience_proof")):
                 cases.append(case)
+    if config.person_table_rows_enabled():
+        # 2026-11-30：人员表「项目经历」行 = 宽口径描述证据，构造行级案例。
+        for person in people.values():
+            for row in getattr(person, "project_rows", None) or []:
+                row_name = str(row.get("name") or "").strip()
+                if not row_name:
+                    continue
+                cases.append({
+                    "name": row_name,
+                    "person_name": person.name,
+                    "role": scope or "member",
+                    "quote": str(row.get("quote") or row_name),
+                    "quote_source": "table_row",
+                    "case_source": "person_table",
+                    "description_evidence": True,
+                    "sanitized": "ok",
+                    "page_hint": row.get("page_no"),
+                    "table_page": row.get("page_no"),
+                })
     cases.sort(key=lambda row: (row.get("type_eligible") is False,
                                 row.get("work_proof") is not True,
                                 row.get("social_security") is not True))
@@ -482,44 +502,8 @@ def _rescore_person_cases(criterion: dict, inventory: MaterialInventory,
         cases = [case for rows in candidates_by_person.values() for case in rows[:maximum_cases]]
     cases = [c for c in cases if c.get("name")]
     if not cases:
-        proof_names = {
-            "".join(name.split()).lower()
-            for record in inventory.contracts if record.source == "person_proof"
-            for name in record.person_proofs
-        }
-        people_names = {"".join(str(name or "").split()).lower() for name in people}
-        if people and not (people_names & proof_names):
-            # P1-②（2026-11-28）：「未检出个人经验证明」≠「确认没有」——
-            # 人员证明存在但姓名对不上=绑定缺口；人员页缺失/不可读=读取缺口。
-            # 两类缺口不得锁 confirmed_absent（结论 0 绕过 VL 翻案救不回），
-            # 交回 fallback → 暂定+续跑 / VL 翻案（只升不降）。只有人员页齐读
-            # 且全文确无任何个人证明记录时才按细则"未提供的不得分"结 0。
-            if proof_names:
-                return None
-            page_text_by_no = {
-                int(p.get("page_no") or 0): str(p.get("text") or "")
-                for p in inventory.pages
-            }
-            person_page_nos: set[int] = set()
-            for person in people.values():
-                person_page_nos.update(int(no or 0) for no in (person.pages or []))
-                for page in inventory.pages:
-                    if person.name and person.name in str(page.get("text") or ""):
-                        person_page_nos.add(int(page.get("page_no") or 0))
-            if not person_page_nos or any(
-                    not page_text_by_no.get(no, "").strip() for no in person_page_nos):
-                return None
-            return FastPathResult(
-                score=Decimal("0.00"),
-                detail="已定位项目团队人员，但未检出满足细则的个人类似项目经验证明；合计 0.00 分",
-                verdict="fail",
-                facts={"persons": [{"name": person.name, "role": person.role}
-                                   for person in people.values()]},
-                pages=sorted({page for person in people.values() for page in person.pages}),
-                zero_reason="confirmed_absent",
-                complete=True,
-                confidence="high",
-            )
+        # 2026-11-30：cases 空不再确定性锁 confirmed_absent 0——人员页齐读也
+        # 可能有未识别的经历描述；交回恢复链/VL/终态（技术缺页≠确认没有）。
         return None
     _apply_overlays(cases, inventory, scope)
     relaxed = 0

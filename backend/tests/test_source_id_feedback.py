@@ -80,20 +80,28 @@ def test_ambiguous_exact_quote_still_fails_with_field_and_original_id():
 
 
 @pytest.mark.parametrize("has_visual_candidate", [True, False])
-def test_unknown_visual_id_never_suggests_text_id_or_accepts_made_up_id(has_visual_candidate):
+def test_unknown_visual_id_rebinds_only_on_unique_exact_match(has_visual_candidate):
+    """2026-11-30：视觉未知 ID —— 有唯一逐字匹配（同页同观察）→ 自动重绑；
+    无匹配 → 报错时不得把文本 ID 或他页视觉 ID 当候选洗白。"""
     sources = {"text-one": TEXT, "text-two": TEXT,
                "other-page-visual": {**VISUAL, "page_no": 4}}
     if has_visual_candidate:
         sources["checked-visual"] = VISUAL
+    payload = {"evidence": [{"source_id": "d7p3_visual", "document_id": 7,
+                             "page_no": 3, "kind": "visual", "observation": OBSERVATION}]}
+    if has_visual_candidate:
+        got = review._resolve_source_ids(payload, sources)
+        ev = got["evidence"][0]
+        assert ev["source_id"] == "checked-visual"
+        assert ev["source_id_rebound"]["reason"] == "doc_page_kind_content_unique"
+        return
     with pytest.raises(LLMError) as failure:
-        review._resolve_source_ids({"evidence": [{"source_id": "d7p3_visual", "document_id": 7,
-                                                 "page_no": 3, "kind": "visual", "observation": OBSERVATION}]}, sources)
+        review._resolve_source_ids(payload, sources)
     message = str(failure.value)
     assert "$.evidence[0].source_id" in message and '原ID "d7p3_visual"' in message
     assert "不得生成或改写ID" in message and "初评没有可用visual ID" in message
     assert "不填source_id/evidence_id" in message and "综合时只选已核验visual" in message
     assert all(reference not in message for reference in ("text-one", "text-two", "other-page-visual"))
-    assert ("checked-visual" in message) is has_visual_candidate
 
 
 @pytest.mark.parametrize("reference", [
@@ -219,9 +227,9 @@ def test_unknown_visual_id_is_repaired_with_sent_page_observation_without_genera
             reference["source_id"] = "d7p3_visual"
         else:
             feedback = payload["validation_feedback"]["error"]
-            assert "$.evidence[0].source_id" in feedback and '原ID "d7p3_visual"' in feedback
-            assert "不得生成或改写ID" in feedback and "不填source_id/evidence_id" in feedback
-            assert "合法候选ID" not in feedback and len(feedback) <= 500
+            # 2026-11-30：未知视觉 ID 先被丢弃留痕，随后由「缺图像观察」校验
+            # 触发修复反馈（不再是 source_id 绑定指引）。
+            assert "图像观察" in feedback and len(feedback) <= 600
         return [reference], {}
 
     gateway = RepairGateway(respond)

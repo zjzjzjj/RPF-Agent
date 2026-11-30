@@ -351,6 +351,7 @@ def merge_vl_facts(inventory: MaterialInventory,
     persons = [replace(
         p, pages=list(p.pages or []), certs=list(p.certs or []),
         experience_pages=list(p.experience_pages or []),
+        project_rows=[dict(row) for row in (getattr(p, "project_rows", None) or [])],
     ) for p in inventory.persons]
     cert_section_present = inventory.cert_section_present
     # Main contract pages establish identity and total before detached proof

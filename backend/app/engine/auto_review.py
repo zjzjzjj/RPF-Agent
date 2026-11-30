@@ -15,6 +15,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator, model_serializer
 
+import logging
+
 from app import config
 from app.engine.subjective import _norm_name, parse_subitems
 from app.errors import LLMNotConfigured
@@ -334,18 +336,23 @@ def direct_subjective_pages(criterion: dict, pages: list[dict], *,
 
 
 def _batches(pages: list[dict], *, images: bool = False) -> list[list[dict]]:
+    # 动态批预算（2026-11-30）：按冻结上下文/输出/图片预留反推，杜绝固定
+    # 48000 字符在 65536 token 下必然超限（run212 龙即 c59 ReviewContextExceeded
+    # 直终态 0 的根因之一）。预算只缩不放，旧口径（TEXT_BUDGET）仍为上界。
+    from app.llm.request_sizing import text_budget_chars
+    batch_budget = min(TEXT_BUDGET, text_budget_chars(images=IMAGE_BATCH_SIZE if images else 0))
     batches: list[list[dict]] = []
     current: list[dict] = []
     chars = 0
     for page in pages:
         text = str(page.get("text") or "")
         # Oversized pages remain bound to their original source coordinates.
-        slices = [text[i:i + TEXT_BUDGET - 1000] for i in range(0, len(text), TEXT_BUDGET - 1000)] or [""]
+        slices = [text[i:i + batch_budget - 1000] for i in range(0, len(text), batch_budget - 1000)] or [""]
         offset = int(page.get("_text_start", 0))
         for fragment in slices:
             part = {**page, "text": fragment, "_text_start": offset, "_text_end": offset + len(fragment)}
             offset += len(fragment)
-            if current and (chars + len(fragment) + 120 > TEXT_BUDGET
+            if current and (chars + len(fragment) + 120 > batch_budget
                             or (images and sum(bool(p.get("image_url")) for p in current) >= IMAGE_BATCH_SIZE)):
                 batches.append(current)
                 current, chars = [], 0
@@ -1452,7 +1459,7 @@ def _source_material(pages: list[dict]) -> tuple[list[dict], dict[str, dict]]:
             source_id = f'd{page["document_id"]}p{page["page_no"]}_{hashlib.sha256(span.encode()).hexdigest()[:10]}'
             entry["source_id"] = source_id
             sources[source_id] = {"document_id": int(page["document_id"]), "page_no": int(page["page_no"]),
-                                  "kind": "text", "quote": span.strip()}
+                                  "kind": "text", "quote": span.strip(), "source_id": source_id}
             material.append(entry)
     return material, sources
 
@@ -1477,10 +1484,58 @@ def _source_id_feedback(path: str, reference_path: str, reference, reason: str, 
     return detail
 
 
-def _resolve_source_ids(value, sources: dict[str, dict], *, _path: str = "$"):
+def _rebind_source_id(result: dict, sources: dict[str, dict]) -> str | None:
+    """未知 source_id 的唯一逐字重绑（2026-11-30，反伪造红线内）。
+
+    仅在 document_id+page_no+kind 一致、且 quote/observation 逐字匹配
+    （_original_quote 只做空白/全半角归一，不做相似度）的候选**恰好一个**时
+    重绑；0 个或多个一律不通过。
+    """
+    doc, page = result.get("document_id"), result.get("page_no")
+    if doc is None or page is None:
+        return None
+    kind = result.get("kind")
+    obs = result.get("observation")
+    quote = result.get("quote")
+    hits: list[str] = []
+    for source_id, candidate in sources.items():
+        if str(candidate.get("document_id")) != str(doc):
+            continue
+        if str(candidate.get("page_no")) != str(page):
+            continue
+        cand_kind = candidate.get("kind", "text")
+        if kind is not None and str(kind) != str(cand_kind):
+            continue
+        if cand_kind == "visual":
+            if obs is None or str(obs) != str(candidate.get("observation")):
+                continue
+        else:
+            if not quote:
+                continue
+            if _original_quote(str(quote), str(candidate.get("quote") or "")) is None:
+                continue
+        hits.append(str(source_id))
+        if len(hits) > 1:
+            return None
+    if len(hits) != 1:
+        return None
+    return hits[0]
+
+
+_DROPPED_EVIDENCE = object()
+
+
+def _resolve_source_ids(value, sources: dict[str, dict], *, _path: str = "$",
+                        rejected: list | None = None):
     if isinstance(value, list):
-        return [_resolve_source_ids(item, sources, _path=f"{_path}[{index}]")
-                for index, item in enumerate(value)]
+        out = []
+        for index, item in enumerate(value):
+            resolved = _resolve_source_ids(item, sources, _path=f"{_path}[{index}]",
+                                           rejected=rejected)
+            if resolved is _DROPPED_EVIDENCE:
+                continue
+            out.append(resolved)
+        return out
     if not isinstance(value, dict):
         return value
 
@@ -1488,13 +1543,36 @@ def _resolve_source_ids(value, sources: dict[str, dict], *, _path: str = "$"):
         name = str(key)
         return f"{_path}.{name}" if name.isidentifier() else f"{_path}[{json.dumps(name, ensure_ascii=False)}]"
 
-    result = {k: _resolve_source_ids(v, sources, _path=field_path(k)) for k, v in value.items()}
+    result = {k: _resolve_source_ids(v, sources, _path=field_path(k), rejected=rejected)
+              for k, v in value.items() if v is not _DROPPED_EVIDENCE}
     reference = value.get("evidence_id", value.get("source_id"))
     if reference is None:
         return result
     reference_path = field_path("evidence_id" if "evidence_id" in value else "source_id")
     source = sources.get(str(reference))
+    if source is None and config.source_rebind_enabled():
+        # 2026-11-30（用户拍板）：唯一逐字匹配 → 自动重绑并留审计；
+        # 不按相似度洗白，多候选/零候选不通过。
+        hit = _rebind_source_id(result, sources)
+        if hit is not None:
+            result = {**result, "source_id_rebound": {
+                "from": str(reference), "to": hit,
+                "reason": "doc_page_kind_content_unique",
+            }}
+            reference = hit
+            source = {**sources[hit], "source_id": hit}
     if source is None:
+        if rejected is not None and isinstance(rejected, list):
+            # 无唯一匹配：丢弃该证据条目留痕后继续（不再整批作废）。
+            rejected.append({
+                "path": reference_path,
+                "reference": str(reference)[:80],
+                "reason": "unknown_source_id_dropped",
+                "document_id": result.get("document_id"),
+                "page_no": result.get("page_no"),
+                "kind": result.get("kind"),
+            })
+            return _DROPPED_EVIDENCE
         candidates = []
         doc_hint, page_hint = value.get("document_id"), value.get("page_no")
         if doc_hint is not None:
@@ -1682,7 +1760,8 @@ def _call(gateway: Gateway, criterion: dict, pages: list[dict], *, data_class: s
                "allowed_verdicts": ["pass", "fail", "unverifiable"] if allow_abstention else ["pass", "fail"],
                "round": round_no, "pages": material, "prior": semantic_value(previous),
                "batch_results": summaries, "collection_only": collection_only,
-               "allowed_source_ids": [p["source_id"] for p in material],
+               "allowed_source_ids": list(dict.fromkeys(
+                   [p["source_id"] for p in material] + [str(key) for key in sources])),
                "allowed_evidence_ids": evidence_ids,
                "response_schema": response_model.model_json_schema()}
     if supplied_fact_policy:
@@ -1756,7 +1835,9 @@ def _call(gateway: Gateway, criterion: dict, pages: list[dict], *, data_class: s
     # into skipped objective scores (run 88: 42/42 count cells skipped).
     objective = (criterion.get("score_type") == "count"
                  or bool(criterion.get("_objective_route")))
-    max_attempts = (2 if (continue_after_errors() and objective)
+    # 2026-11-30：continue 下 objective/synthesis 与 stop 同给 3 次调用
+    # （2 次修复）——绑定/契约类错误需要同等修复预算。
+    max_attempts = (3 if (continue_after_errors() and (objective or summaries is not None))
                     else 1 if continue_after_errors() else 3)
     for attempt in range(max_attempts):
         def serialize(value):
@@ -1807,7 +1888,19 @@ def _call(gateway: Gateway, criterion: dict, pages: list[dict], *, data_class: s
                 gateway._evict_failed(cache_key)
 
         try:
-            decision = AutoReviewDecision.model_validate(_resolve_source_ids(response.model_dump(), sources))
+            _rejected_sources: list = []
+            decision = AutoReviewDecision.model_validate(
+                _resolve_source_ids(response.model_dump(), sources, rejected=_rejected_sources))
+            if _rejected_sources:
+                # 2026-11-30：未知 source_id 证据条目已丢弃留痕（不再整批作废）。
+                logging.getLogger(__name__).warning("丢弃 %d 条未知 source_id 证据引用：%s",
+                                                    len(_rejected_sources), _rejected_sources[:3])
+                try:
+                    facts_map = dict(decision.facts or {})
+                    facts_map["_rejected_evidence"] = _rejected_sources
+                    decision.facts = facts_map
+                except Exception:  # noqa: BLE001 —— 审计挂载失败不影响主流程
+                    pass
             _anchor_person_sources(decision, pages)
             _validate_evidence(decision, pages, use_vision=use_vision)
             if images:
@@ -1879,7 +1972,7 @@ def _call(gateway: Gateway, criterion: dict, pages: list[dict], *, data_class: s
             history.append({"attempt": attempt, "state": "failed", "error": str(exc)[:500]})
             if attempt == max_attempts - 1:
                 error = LLMError(("本批评审失败，记录后跳过：" if max_attempts == 1
-                                  else "本批原页证据定向补抽 2 次后仍未通过：") + str(exc))
+                                  else f"本批原页证据定向补抽 {max_attempts - 1} 次后仍未通过：") + str(exc))
                 error.validation_history = history
                 error.review_attempts_exhausted = True
                 for attr in ("rejected_evidence", "verified_facts", "verified_subtotal",

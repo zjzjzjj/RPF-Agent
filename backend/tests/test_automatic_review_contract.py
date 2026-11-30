@@ -673,16 +673,17 @@ def test_readable_long_subjective_input_may_finish_from_sufficient_selected_evid
     assert got.score == 4 and not got.coverage_complete
 
 
-def test_continue_mode_gives_objective_count_one_semantic_repair():
+def test_continue_mode_gives_objective_count_two_semantic_repairs():
+    """2026-11-30：continue 下 objective/synthesis 与 stop 同给 3 次调用（2 次修复）。"""
     from app.services.execution_version import bind_run_execution
 
     rule = {"name": "投标人业绩", "score_type": "count", "max_score": "3"}
     bad = decision(facts={"person_attributes": [{"name": "张三"}]})
-    gateway = Replies(deepcopy(bad), deepcopy(bad))
+    gateway = Replies(deepcopy(bad), deepcopy(bad), deepcopy(bad))
     manifest = {"executor_version": 1, "prompt_version": "test-prompt"}
     with bind_run_execution(manifest, failure_policy="continue"), pytest.raises(LLMError):
         review_criterion(gateway, rule, [PAGE])
-    assert len(gateway.calls) == 2
+    assert len(gateway.calls) == 3
 
 
 def test_direct_subjective_context_is_a_single_bounded_batch():

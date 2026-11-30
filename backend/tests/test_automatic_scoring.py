@@ -215,20 +215,25 @@ def test_exhausted_cell_failure_stops_dispatching_more_items(managed_run, monkey
     monkeypatch.setattr(scoring, "_assess_cell", fail)
     with pytest.raises(LLMError, match="保留"):
         scoring.execute_automatic_run(managed_run["id"])
-    assert calls == ["Q1"]
+    # 2026-11-30（stop 格级隔离）：格级故障只收口该格，后续格继续调度——
+    # 不再因首错停止把未调度格经 closure 封成 0；运行末尾仍按 stop 语义 failed。
+    assert calls == ["Q1", "S1"]
     state = automation.progress(managed_run["id"])
-    # R4：不再有「材料核验挂起」格；故障格是终态而非 failed。
     assert state["failed"] == 0 and state["material_pending"] == 0
     with session_scope() as s:
-        row = s.execute(select(ScoreRecord).where(ScoreRecord.run_id == managed_run["id"])).scalar_one()
-        assert len(row.ai_raw_json["validation_history"]) == 3
-        assert all("error" not in item for item in row.ai_raw_json["validation_history"])
-        # 判定类（veto）技术故障终态：无分值、未见确定性否决依据 → 偏向通过。
-        assert row.final_score is None and row.machine_status == "pass"
-        meta = row.ai_raw_json["auto_review"]
-        assert meta.get("auto_finalized") is True
-        assert meta["fallback"]["terminal"] is True and meta["fallback"]["technical_error"] is True
-        assert not meta.get("provisional") and not meta.get("resumable")
+        rows = list(s.execute(select(ScoreRecord).where(ScoreRecord.run_id == managed_run["id"])).scalars())
+        assert len(rows) == 2
+        for row in rows:
+            meta = row.ai_raw_json["auto_review"]
+            assert meta.get("auto_finalized") is True
+            assert meta["fallback"]["terminal"] is True and meta["fallback"]["technical_error"] is True
+            assert not meta.get("provisional") and not meta.get("resumable")
+            if row.score_type == "veto":
+                assert row.final_score is None and row.machine_status == "pass"
+            else:
+                assert row.final_score == Decimal("0.00") and row.machine_status == "fail"
+        q1 = next(r for r in rows if len(r.ai_raw_json.get("validation_history") or []) == 3)
+        assert all("error" not in item for item in q1.ai_raw_json["validation_history"])
 
 
 def test_continue_policy_records_first_error_and_runs_later_items(managed_run, monkeypatch):
@@ -296,6 +301,7 @@ def test_material_review_uses_positive_verified_subtotal_as_final(managed_run, m
         )
 
     monkeypatch.setenv("BID_EVAL_FULL_AUTO", "1")
+    monkeypatch.setenv("BID_EVAL_SCORING_OCR", "0")  # 本用例锚定确定性路径，OCR 恢复另测
     monkeypatch.setattr(scoring, "_assess_cell", assess)
     state = scoring.execute_automatic_run(run_id)["automation"]
     assert state["completed"] == 2
@@ -934,14 +940,37 @@ def test_person_scope_contract_reflecting_person_counts():
     assert score == 1
 
 
-def test_duplicate_person_cannot_inflate_attribute_score():
+def test_duplicate_person_merges_and_cannot_inflate_attribute_score():
+    """2026-11-30：同名人员合并成一条再计分（反虚高）——不再整格报错。"""
     decision = AutoReviewDecision(verdict="pass", reasoning="同一人员在简历及汇总表重复出现", coverage_complete=True,
                                   facts={"person_attributes": [{"name": "张三", "years": "10"},
                                                                {"name": "张 三", "years": "10"}]})
-    with pytest.raises(LLMError, match="人员清单存在重复"):
-        scoring._verified_count({"score_type": "count", "max_score": "2", "params": {
-            "engine": "attribute_tier", "attr": "years", "tiers": [{"min": "5", "score": "1"}],
-        }}, decision, [])
+    score, detail, values = scoring._verified_count({"score_type": "count", "max_score": "2", "params": {
+        "engine": "attribute_tier", "attr": "years", "tiers": [{"min": "5", "score": "1"}],
+    }}, decision, [])
+    assert score == Decimal("1")  # 合并为一人只计一次
+    assert len(values["person_attributes"]) == 1
+    assert values["person_merge_audit"]["merged"] == 1
+
+
+def test_duplicate_person_years_conflict_falls_to_lowest_tier():
+    """2026-11-30：合并时年限冲突 → 置未载明 → 按 R3 最低档，不取最大值。"""
+    from app.engine.facts import BidFacts
+    from app.engine.objective import score_attribute_tier
+    decision = AutoReviewDecision(verdict="pass", reasoning="年限记录冲突", coverage_complete=True,
+                                  facts={"person_attributes": [{"name": "李四", "years": "6"},
+                                                               {"name": "李四", "years": "20"}]})
+    _score, _detail, values = scoring._verified_count({"score_type": "count", "max_score": "3", "params": {
+        "engine": "attribute_tier", "attr": "years",
+        "tiers": [{"min": "5", "score": "1"}, {"min": "15", "score": "2"}],
+    }}, decision, [])
+    assert values["person_attributes"][0].get("years") is None
+    result = score_attribute_tier({"name": "人员经验", "max_score": "3"},
+                                   {"engine": "attribute_tier", "attr": "years",
+                                    "tiers": [{"min": "5", "score": "1"},
+                                              {"min": "15", "score": "2"}]},
+                                   BidFacts(text="", person_attributes=values["person_attributes"]))
+    assert result.score == Decimal("1")  # 最低档
 
 
 def test_unfinished_review_restarts_with_fresh_semantic_cache_context(monkeypatch):

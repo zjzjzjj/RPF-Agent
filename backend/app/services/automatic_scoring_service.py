@@ -71,10 +71,66 @@ class _MaterialReviewPending(LLMError):
         self.missing = missing or []
 
 
+def _page_refs_text(refs: list[dict], limit: int = 8) -> str:
+    """页号清单的人读形式：文档X第Y页、…（最多 limit 个）。"""
+    parts = []
+    for ref in refs or []:
+        if not isinstance(ref, dict):
+            continue
+        try:
+            parts.append(f"文档{int(ref.get('document_id'))}第{int(ref.get('page_no'))}页")
+        except (TypeError, ValueError):
+            continue
+    if not parts:
+        return "未定位到具体页"
+    text = "、".join(parts[:limit])
+    return text + (f" 等 {len(parts)} 页" if len(parts) > limit else "")
+
+
+def _merge_person_attributes(records: list) -> tuple[list[dict], dict]:
+    """人员清单同名合并（2026-11-30）：同一人只留一条再计分（反虚高）。
+
+    合并规则：空字段互补；列表字段取并集（去重）；years/title 双方非空且不一致
+    → 置 None（按 R3 「未载明按最低档」，**不取最大值**防虚高）；空姓名丢弃。
+    """
+    merged: dict[str, dict] = {}
+    audit = {"input": len(records), "merged": 0, "dropped": 0, "conflicts": []}
+    for raw in records:
+        if not isinstance(raw, dict):
+            continue
+        name = re.sub(r"\s+", "", str(raw.get("name") or ""))
+        if not name:
+            audit["dropped"] += 1
+            continue
+        current = merged.get(name)
+        if current is None:
+            merged[name] = {k: v for k, v in raw.items() if k != "name"}
+            merged[name]["name"] = raw.get("name")
+            continue
+        audit["merged"] += 1
+        for key, value in raw.items():
+            if key == "name" or value in (None, "", [], {}):
+                continue
+            existing = current.get(key)
+            if existing in (None, "", [], {}):
+                current[key] = value
+                continue
+            if key in ("years", "title") and value != existing:
+                current[key] = None
+                audit["conflicts"].append({"name": name, "field": key,
+                                           "values": [str(existing)[:40], str(value)[:40]]})
+            elif isinstance(existing, list) and isinstance(value, list):
+                for item in value:
+                    if item not in existing:
+                        existing.append(item)
+    return list(merged.values()), audit
+
+
 def _material_review_pending(criterion: dict, pages: list[dict], detail: str, *,
                              subtotal: Decimal | None = None, facts: dict | None = None,
                              missing: list[str] | None = None, evidence: list[dict] | None = None,
-                             attempts: list[dict] | None = None) -> CellOutcome:
+                             attempts: list[dict] | None = None,
+                             recovery_pending: bool = False) -> CellOutcome:
     """R4（2026-12-01 用户拍板）：终态出分构造器（原「材料核验挂起」收口）。
 
     自动核验受限时不再挂「暂定 0 待人工」：按已核实小计/描述计入（含 0 分
@@ -105,14 +161,15 @@ def _material_review_pending(criterion: dict, pages: list[dict], detail: str, *,
     note = str(detail or "自动核验受限")
     if required_materials:
         note += "；所需材料/线索：" + "、".join(str(m) for m in required_materials[:6])
-    if scoring_cell:
+    if recovery_pending:
+        note += "；已转原页视觉核验/OCR 恢复（恢复未完成前不作为评审结论）"
+        calculation = f"恢复中（{detail}）"
+    elif scoring_cell:
         note += f"；按已见材料与描述计 {value} 分"
+        calculation = f"自动核验受限（{detail}），按已见材料与描述计 {value} 分"
     else:
         note += "；未见确定性否决依据，按通过计入"
-    calculation = (
-        f"自动核验受限（{detail}），按已见材料与描述计 {value} 分"
-        if scoring_cell else f"自动核验受限（{detail}），未见确定性否决依据，按通过计入"
-    )
+        calculation = f"自动核验受限（{detail}），未见确定性否决依据，按通过计入"
     fallback = {
         "kind": "material_review_pending", "basis": "machine_fallback",
         "value": str(value) if value is not None else None,
@@ -120,7 +177,7 @@ def _material_review_pending(criterion: dict, pages: list[dict], detail: str, *,
         "required_materials": required_materials,
         "candidate_pages": [{"document_id": doc, "page_no": page} for doc, page in keys],
         "unverified_records": records,
-        "terminal": True,
+        "terminal": not recovery_pending,
     }
     if scoring_cell:
         verdict = "pass" if value is not None and value > 0 else "fail"
@@ -588,16 +645,19 @@ def _supplement_pages(criterion: dict, pages: list[dict], *, visual: bool, exhau
         candidates = candidates + [p for p in copied if (p.get("unreadable") or p.get("requires_vision")) and not p.get("known_blank")]
     # 预算上限（2026-11-19 run137 实证：大扫描标书补检被放大到数万次 OCR）。
     # 截断时材料/签章关键词页与带页级标签的页优先，其余按页序。
-    if max_pages is None and visual:
-        max_pages = config.visual_max_pages()
+    if max_pages is None:
+        # 2026-11-30：OCR 分支也必须有硬界（旧实现 round-1 读取故障路径把
+        # 全部 unreadable 页无上限送 OCR，run137 放大风险）。
+        max_pages = config.visual_max_pages() if visual else config.supplement_ocr_max_pages()
     if max_pages is not None and len(candidates) > max_pages:
         hints = _VISUAL_HINTS if visual else _SUPPLEMENT_HINTS
 
-        def _rank(pg: dict) -> tuple[int, int]:
+        def _rank(pg: dict) -> tuple[int, int, int]:
             tags = pg.get("material_tags") or []
             text = str(pg.get("text") or "")[:300]
             hinted = any(k in text for k in hints)
-            return (0 if tags else 1 if hinted else 2, int(pg["page_no"]))
+            unread = 0 if visual else (0 if (pg.get("unreadable") or pg.get("requires_vision")) else 1)
+            return (unread, 0 if tags else 1 if hinted else 2, int(pg["page_no"]))
 
         candidates = sorted(candidates, key=_rank)[:max_pages]
     targets = {(int(p["document_id"]), int(p["page_no"])) for p in candidates}
@@ -630,6 +690,9 @@ def _supplement_pages(criterion: dict, pages: list[dict], *, visual: bool, exhau
             continue
         if page.get("supplemented") and not page.get("unreadable") and not page.get("requires_vision"):
             continue
+        # 同一 run 内一页只尝试一次 OCR（恢复链去重，2026-11-30）。
+        if page.get("ocr_attempted") and not page.get("supplemented") and not page.get("ocr_textless_issues"):
+            continue
         # 2026-11-19：只对"几乎没有文字"的页补 OCR。旧判据（source!=text /
         # 无文字层 / 字符数<800）把已识别页和内容页全部重复送 OCR——run137
         # 2.8 万次请求、10 小时未出分的主因。
@@ -648,7 +711,10 @@ def _supplement_pages(criterion: dict, pages: list[dict], *, visual: bool, exhau
 
         extracted = ocr_pages_text(doc_pages[0]["stored_path"], page_numbers,
                                    min_image_ratio=0.10, on_textless=require_visual)
+        attempted_numbers = set(page_numbers)
         for page in doc_pages:
+            if page["page_no"] in attempted_numbers:
+                page["ocr_attempted"] = True
             extra = extracted.get(page["page_no"])
             if extra and extra.strip():
                 page["text"] = (page["text"] + "\n" + extra).strip()
@@ -664,6 +730,24 @@ def _supplement_pages(criterion: dict, pages: list[dict], *, visual: bool, exhau
                 page["requires_vision"] = True
                 page["readability_reason"] = "原页部分图像未识别出文字，须以原页图像实际核验"
     return copied
+
+
+def _cell_level_failure(exc: BaseException) -> bool:
+    """格级故障判定（2026-11-30，stop 策略隔离用）。
+
+    格级 = 普通 LLMError（含证据绑定/上下文超限/读取/契约修复耗尽）——
+    只影响本格；系统级 = AppError（模型未配置/预算/校验）与取消——应停整场。
+    """
+    from app.services.scoring_service import _is_fatal_llm_error
+
+    if isinstance(exc, AppError):
+        return False
+    try:
+        if _is_fatal_llm_error(exc):
+            return False
+    except Exception:  # noqa: BLE001
+        pass
+    return isinstance(exc, LLMError)
 
 
 def _is_duplicate_summary(criterion: dict, criteria: list[dict]) -> bool:
@@ -825,14 +909,32 @@ def _verified_count(criterion: dict, decision, pages: list[dict]) -> tuple[Decim
         raise LLMError("已核验证书清单格式无效")
     cert_keys = [normalize_cert(cert) for cert in certificates]
     if len(cert_keys) != len(set(cert_keys)):
-        raise LLMError("证书清单存在重复，须合并同一证书的跨页证明后重算")
+        # 2026-11-30：同证书跨页证明 → 按归一证书去重后重算（计数只认一份）。
+        seen_cert: set[str] = set()
+        deduped: list[str] = []
+        for cert, cert_key in zip(certificates, cert_keys):
+            if cert_key in seen_cert:
+                continue
+            seen_cert.add(cert_key)
+            deduped.append(cert)
+        certificates = deduped
+        values["certificates"] = deduped
     facts.certificates = list(certificates)
     facts.performance_amounts = [_decimal(v, "业绩金额") for v in values.get("performance_amounts", [])]
-    facts.person_attributes = list(values.get("person_attributes") or [])
-    people = [re.sub(r"\s", "", str(p.get("name") or ""))
-              for p in facts.person_attributes if isinstance(p, dict)]
-    if len(people) != len(set(people)):
-        raise LLMError("人员清单存在重复，须合并同一人员的证明材料后重算")
+    person_records = list(values.get("person_attributes") or [])
+    if person_records and config.person_merge_enabled():
+        # 2026-11-30：同名人员合并成一条再计分（反虚高），不再打死整格。
+        merged_people, merge_audit = _merge_person_attributes(person_records)
+        values["person_attributes"] = merged_people
+        values["person_merge_audit"] = merge_audit
+        facts.person_attributes = merged_people
+    else:
+        facts.person_attributes = person_records
+        people = [re.sub(r"\s", "", str(p.get("name") or ""))
+                  for p in facts.person_attributes
+                  if isinstance(p, dict) and str(p.get("name") or "").strip()]
+        if len(people) != len(set(people)):
+            raise LLMError("人员清单存在重复，须合并同一人员的证明材料后重算")
     # 确定性 overlay 移植入自动路（ADR 0015，2026-11-18）：SC 深评路既有语义
     # （scoring_service._overlay_* 同源：只升不降/严口径）——补齐"AS 不经 overlay"
     # 缺口，与确定性事实供给互为表里。run48/49 社保来回摆、run64 经验证明误杀
@@ -884,10 +986,11 @@ def _verified_count(criterion: dict, decision, pages: list[dict]) -> tuple[Decim
         prepared["cert_backing"] = backing
     if params.get("engine") == "attribute_tier" and (params.get("attr") or "years") in ("years", "title"):
         attr = params.get("attr") or "years"
+        # 2026-11-30：缺 years/title 不 raise——交 score_attribute_tier 的
+        # R3「未载明按最低档计入」分支（objective.py）；仅保留负数校验。
         for person in facts.person_attributes:
-            if not isinstance(person, dict) or not person.get("name") or person.get(attr) is None:
-                raise LLMError("人员属性尚未逐人核验，不能按未命中档位计零分")
-            if attr == "years" and _decimal(person[attr], "从业年限") < 0:
+            if (isinstance(person, dict) and person.get(attr) is not None
+                    and attr == "years" and _decimal(person[attr], "从业年限") < 0):
                 raise LLMError("从业年限不能为负数")
     requirements = str(criterion.get("required_evidence") or "")
     if not requirements:
@@ -1160,6 +1263,24 @@ def _assess_cell(criterion: dict, pages: list[dict], data_class: str, gateway_fa
                 raise LLMError("签章或图像事实需要补读原页后由视觉模型核验")
             if (round_no == 0 and not direct_subjective
                     and any(p.get("unreadable") or p.get("requires_vision") for p in current_pages)):
+                scans = [{"document_id": p.get("document_id"), "page_no": p.get("page_no")}
+                         for p in current_pages
+                         if p.get("unreadable") or p.get("requires_vision")]
+                if (material_review and config.recovery_visual_first_enabled()
+                        and not c.get("_reading_recovery_exhausted")):
+                    # 视觉优先（2026-11-30）：不先 OCR——把未识别原页交视觉模型
+                    # 报事实（worker 层 _maybe_vl_rescue），无果再由 OCR 兜底。
+                    outcome = _material_review_pending(
+                        c, current_pages,
+                        f"技术原因：关联材料存在未完成识别的整页扫描件（{_page_refs_text(scans)}），"
+                        "已转原页视觉核验",
+                        recovery_pending=True)
+                    fb = outcome.raw["fallback"]
+                    fb["reason_code"] = "reading_incomplete"
+                    fb["unreadable_pages"] = scans
+                    fb["unverified_scan_pages"] = scans
+                    fb["candidate_pages"] = scans
+                    return outcome
                 preparation_step = True
                 raise LLMError("关联材料存在不可读页的读取故障，先补做 OCR 或视觉核验再评审")
             decision = review_fn(
@@ -1257,7 +1378,21 @@ def _assess_cell(criterion: dict, pages: list[dict], data_class: str, gateway_fa
                 missing=exc.missing, evidence=decision.evidence if decision is not None else [],
                 attempts=attempts,
             )
-            if round_no >= min(1, rounds) or not config.scoring_ocr_enabled():
+            if (round_no >= min(1, rounds) or not config.scoring_ocr_enabled()
+                    or c.get("_reading_recovery_exhausted")):
+                if c.get("_reading_recovery_exhausted"):
+                    scans = [{"document_id": p.get("document_id"), "page_no": p.get("page_no")}
+                             for p in current_pages
+                             if p.get("unreadable") or p.get("requires_vision")]
+                    if scans:
+                        fb = dict(pending.raw.get("fallback") or {})
+                        fb["reason_code"] = "presence_unverified"
+                        fb["unverified_scan_pages"] = scans
+                        fb["unreadable_pages"] = scans
+                        pending.raw = {**pending.raw, "fallback": fb}
+                        pending.reasoning = ((pending.reasoning or "")
+                                             + f"（技术原因：{_page_refs_text(scans)} "
+                                               "扫描件经视觉与 OCR 恢复仍未识别，不能确认未提供）")
                 return pending
             targets = _material_recovery_pages(c, current_pages, pending.raw["fallback"], None)
             previous = {"execution_attempt": execution_attempt, "error": str(exc), "round": round_no,
@@ -1280,15 +1415,24 @@ def _assess_cell(criterion: dict, pages: list[dict], data_class: str, gateway_fa
             if getattr(exc, "presence_unverified", False):
                 if material_review and getattr(exc, "unverified_scan_pages", None):
                     attempts.append({"round": round_no, "state": "failed", "error": str(exc)})
+                    scans = [{"document_id": r.get("document_id"), "page_no": r.get("page_no")}
+                             for r in exc.unverified_scan_pages if isinstance(r, dict)]
+                    exhausted = bool(c.get("_reading_recovery_exhausted"))
+                    detail = (f"技术原因：材料缺失结论涉及未完成识别的扫描页"
+                              f"（{_page_refs_text(scans)}），"
+                              + ("经视觉与 OCR 恢复仍未识别，不能确认未提供"
+                                 if exhausted else "无法确认未提供，已转原页视觉核验/OCR 恢复"))
                     outcome = _material_review_pending(
-                        c, current_pages,
-                        "材料缺失结论涉及未 OCR 扫描页，无法确认未提供，按已见材料与描述计入",
+                        c, current_pages, detail,
                         facts=decision.facts if decision is not None else None,
                         evidence=decision.evidence if decision is not None else [],
-                        attempts=attempts)
-                    # These refs came from a coverage guard over the whole file.
-                    # Leave ranking to the criterion's case/section evidence.
-                    outcome.raw["unverified_scan_pages"] = exc.unverified_scan_pages
+                        attempts=attempts, recovery_pending=not exhausted)
+                    fb = outcome.raw["fallback"]
+                    fb["reason_code"] = "presence_unverified"
+                    fb["unverified_scan_pages"] = scans
+                    fb["unreadable_pages"] = scans
+                    fb["candidate_pages"] = scans or fb.get("candidate_pages") or []
+                    outcome.raw["unverified_scan_pages"] = scans
                     return outcome
                 # absence 防线：确认“未提供”的窗口里有未 OCR 整页扫描件 →
                 # 不能按材料缺失结项；转存在性复核按 R3 偏向给分（终态出分）。
@@ -1348,11 +1492,11 @@ def _write_closure_fallback(s, row: ScoreRecord, criterion: dict, error: BaseExc
 
     unreadable_pages = list(getattr(error, "unreadable_pages", []) or [])
     candidate_pages = list(getattr(error, "candidate_pages", []) or unreadable_pages)
-    required_materials = {
-        "reading_incomplete": "原页读取未完成（可补读原页后复算）",
-        "evidence_binding": "证据绑定未闭合（可复核证据页归属）",
-        "model_output_incomplete": "模型输出不完整（可重新核验）",
-        "execution_incomplete": "自动核验未走完（可重试执行）",
+    technical_note = {
+        "reading_incomplete": "原页读取未完成（已按恢复链尝试视觉/OCR 补读）",
+        "evidence_binding": "证据绑定未闭合（引用校验未通过）",
+        "model_output_incomplete": "模型输出不完整（重新核验未通过）",
+        "execution_incomplete": "自动核验未走完（技术故障）",
     }[reason_code]
     rejected = sanitize_rejected_evidence(getattr(error, "rejected_evidence", None))
     # 取值次序（R4 终态，2026-12-01）：①确定性重算小计（_maybe_vl_rescue 挂载
@@ -1390,7 +1534,8 @@ def _write_closure_fallback(s, row: ScoreRecord, criterion: dict, error: BaseExc
         "score_type": criterion.get("score_type"),
         "technical_error": True,
         "error_code": str(getattr(error, "code", type(error).__name__)),
-        "required_materials": [required_materials],
+        "required_materials": [],
+        "technical_note": technical_note,
         "candidate_pages": candidate_pages,
         "terminal": True,
     }
@@ -1543,9 +1688,12 @@ def _material_recovery_pages(criterion: dict, pages: list[dict], fallback: dict,
         if len(keys) == 1:
             add(keys[0])
 
-    for ref in fallback.get("unreadable_pages") or []:
-        if isinstance(ref, dict):
-            add((ref.get("document_id"), ref.get("page_no")))
+    # 2026-11-30 恢复链：absence 防线点名的扫描页是第一因果页，排最前
+    # （此前该字段无任何消费者，c58/c59 恢复页从未真正读到它们）。
+    for field in ("unverified_scan_pages", "unreadable_pages"):
+        for ref in fallback.get(field) or []:
+            if isinstance(ref, dict):
+                add((ref.get("document_id"), ref.get("page_no")))
 
     rule = "\n".join(str(criterion.get(key) or "") for key in
                      ("name", "description", "quote", "source_quote", "required_evidence"))
@@ -1772,6 +1920,11 @@ def _maybe_vl_rescue(run_id: int, bid_id: int, criterion: dict,
     from app.engine.vl_rescore import rescore_from_merged_facts
 
     image_limit = config.vl_fallback_max_images()
+    try:
+        from app.llm.request_sizing import image_capacity
+        image_limit = max(1, min(image_limit, image_capacity(max_images=image_limit)))
+    except Exception:  # noqa: BLE001 —— 预算工具异常不阻断兜底
+        pass
     cell_key = f"{run_id}:{bid_id}:{criterion.get('id')}"
     facts: list[dict] = []
     visual_evidence: list[dict] = []
@@ -3180,14 +3333,93 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
             return outcome
 
     errors: list[BaseException] = []
-    # VL 兜底预算（每格<=2、每家<=10，线程安全；跨 worker 共享）
+    # VL 兜底预算（每格<=3、每家<=60，线程安全；跨 worker 共享）
     from app.engine.vl_fallback import Budget as _VlBudget
 
     vl_budget = _VlBudget()
+    import threading as _threading
+
+    # 恢复链 OCR 预算（每家累计页数，跨格共享去重）
+    ocr_pages_used: dict[int, int] = {}
+    ocr_budget_lock = _threading.Lock()
+
+    def _ocr_recover_cell(bid_id, criterion, fallback, vl_note):  # noqa: ANN001, ANN202
+        """恢复链 OCR 兜底（2026-11-30）：视觉无果后，按恢复页优先级只读未识别页。
+
+        上限：≤40 页/格、≤80 页/家；同一页同一 run 只 OCR 一次（ocr_attempted）；
+        VL 已审页不重复送 OCR。返回是否实际执行（执行后调用方需重跑该格）。
+        """
+        if not config.scoring_ocr_enabled():
+            return False
+        loaded = pages_by_bidder.get(bid_id)
+        if loaded is None:
+            return False
+        all_pages = loaded[0]
+        reviewed = {(ref.get("document_id"), ref.get("page_no"))
+                    for ref in (vl_note or {}).get("reviewed_pages") or []}
+        targets = _material_recovery_pages(criterion, all_pages, fallback or {}, None)
+        with ocr_budget_lock:
+            remaining = (config.recovery_ocr_max_pages_per_bidder()
+                         - int(ocr_pages_used.get(bid_id) or 0))
+            limit = min(config.supplement_ocr_max_pages(), max(0, remaining))
+        if limit <= 0:
+            return False
+        min_chars = config.ocr_supplement_min_chars()
+        wanted: list[tuple[int, int]] = []
+        for page in targets:
+            try:
+                key = (int(page["document_id"]), int(page["page_no"]))
+            except (TypeError, ValueError, KeyError):
+                continue
+            if key in reviewed or page.get("known_blank") or _is_noise_page(page):
+                continue
+            if page.get("ocr_attempted") and not page.get("supplemented"):
+                continue
+            if not (page.get("unreadable") or page.get("requires_vision")
+                    or len(str(page.get("text") or "").strip()) < min_chars):
+                continue
+            wanted.append(key)
+            if len(wanted) >= limit:
+                break
+        if not wanted:
+            return False
+        try:
+            updated = _supplement_pages({**criterion, "_material_page_keys": wanted},
+                                        all_pages, visual=False, max_pages=len(wanted))
+        except JobCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 —— OCR 故障不得打死恢复链
+            log.warning("恢复链 OCR 补读失败 bid=%s criterion=%s: %s",
+                        bid_id, criterion.get("name"), exc)
+            return False
+        with ocr_budget_lock:
+            ocr_pages_used[bid_id] = int(ocr_pages_used.get(bid_id) or 0) + len(wanted)
+        merge_prepared_pages(bid_id, updated)
+        inventory_by_bidder.pop(bid_id, None)
+        return True
 
     def worker_guarded(bid_id, criterion):  # noqa: ANN001, ANN202
-        """VL 兜底在 worker 线程内并行执行（run 151 实证：收口线程串行拖死尾盘）。"""
+        """VL 兜底在 worker 线程内并行执行（run 151 实证：收口线程串行拖死尾盘）。
+
+        恢复链（2026-11-30）：视觉优先 → OCR 兜底 → 诚实终态。"""
+        from app.llm.request_sizing import ReviewContextExceeded as _CtxExceeded
+
         checkpoint = recovery_checkpoints.get(f"{bid_id}:{criterion['id']}")
+
+        def rerun_after_ocr():
+            try:
+                rerun = worker(bid_id, {**criterion, "_reading_recovery_exhausted": True})
+            except JobCancelled:
+                raise
+            except Exception:  # noqa: BLE001 —— 重跑故障保留原 fallback 语义
+                return None
+            if rerun is None:
+                return None
+            rerun, _ = _maybe_vl_rescue(
+                run_id, bid_id, criterion, rerun, None, pages_by_bidder, vl_budget,
+                inventory_factory=get_inventory, checkpoint=checkpoint)
+            return rerun
+
         try:
             outcome = worker(bid_id, criterion)
         except JobCancelled:
@@ -3198,11 +3430,32 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
                 inventory_factory=get_inventory, checkpoint=checkpoint)
             if rescued is not None:
                 return rescued
+            if (isinstance(err, LLMError) and not isinstance(err, _CtxExceeded)
+                    and (getattr(err, "reading_incomplete", False)
+                         or getattr(err, "unverified_scan_pages", None)
+                         or getattr(err, "unreadable_pages", None))):
+                fb = {"kind": "material_review_pending",
+                      "unreadable_pages": list(getattr(err, "unreadable_pages", []) or []),
+                      "unverified_scan_pages": list(getattr(err, "unverified_scan_pages", []) or [])}
+                note = getattr(err, "vl_fallback_note", None) or {}
+                if _ocr_recover_cell(bid_id, criterion, fb, note):
+                    rerun = rerun_after_ocr()
+                    if rerun is not None:
+                        return rerun
             raise err
         if outcome is not None:
             outcome, _ = _maybe_vl_rescue(
                 run_id, bid_id, criterion, outcome, None, pages_by_bidder, vl_budget,
                 inventory_factory=get_inventory, checkpoint=checkpoint)
+            if outcome is not None and outcome.basis == "fallback":
+                fb = (outcome.raw or {}).get("fallback") or {}
+                note = (outcome.raw or {}).get("visual_fallback_note") or {}
+                if (fb.get("kind") in ("material_review_pending", "reading_incomplete",
+                                       "presence_unverified", "material_unverified")
+                        and _ocr_recover_cell(bid_id, criterion, fb, note)):
+                    rerun = rerun_after_ocr()
+                    if rerun is not None:
+                        return rerun
         return outcome
     workers = min(config.llm_concurrency_ceiling(), len(cells) or 1, max(1, config.llm_max_concurrency()))
     cancelled = False
@@ -3256,7 +3509,11 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
                     errors.append(exc)
                     if continue_errors:
                         skipped.add((bid_id, criterion["id"]))
-                    else:
+                    elif not (config.stop_cell_isolation_enabled()
+                              and _cell_level_failure(exc)):
+                        # 2026-11-30：格级故障（LLMError/绑定/超限/读取）在 stop
+                        # 策略下只收口该格，继续调度后续格——不再把未调度格
+                        # 经 closure 封成 0；系统级故障（模型未配置/预算/取消）仍停。
                         stop.set()
                 if ctx and not cancelled:
                     try:

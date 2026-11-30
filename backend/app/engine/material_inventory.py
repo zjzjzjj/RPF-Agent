@@ -77,6 +77,9 @@ class PersonRecord:
     pages: list[int] = field(default_factory=list)
     social_months: int | None = None
     social_months_from_register: bool = False
+    # 2026-11-30：人员表「项目经历」行级案例（宽口径描述证据）与溯源文档。
+    document_id: int | None = None
+    project_rows: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -920,7 +923,9 @@ def _table_header_map(row: list) -> dict[str, int] | None:
             if any(word in cell for word in words):
                 header[key] = index
                 break
-    if "title" not in header and "certs" not in header:
+    # 2026-11-30：放宽为「姓名 + 任一（职称/证书/职责/项目经历）」——只带
+    # 项目经历的团队人员表此前整表被丢弃，人员经历行因此从未成为案例。
+    if not any(header.get(key) is not None for key in ("title", "certs", "role", "experience")):
         return None
     return header
 
@@ -956,6 +961,38 @@ def _table_certs(raw: str) -> list[str]:
         if len(piece) >= 3 and piece not in out and "工程师" in piece:
             out.append(piece)
     return out
+
+
+def _split_experience_rows(raw: str, page_no: int, document_id: int | None) -> list[dict]:
+    """人员表「项目经历」单元格 → 行级案例（宽口径描述证据，2026-11-30）。
+
+    按换行/分号/「1.」序号切分；去掉表头词与「无」；项目名 ≥4 字；
+    保留原始行文本作 quote（quote_source=table_row）；按归一项目名去重。
+    """
+    text = str(raw or "")
+    if not text.strip():
+        return []
+    pieces = re.split(r"[\n；;]+|(?<=。)\s*(?=\d{1,2}[.、])", text)
+    rows: list[dict] = []
+    seen: set[str] = set()
+    header_words = ("项目经历", "项目名称", "合同金额", "备注", "页码", "实施/服务经验", "学历", "职称")
+    for piece in pieces:
+        name = re.sub(r"^\s*\d{1,2}[.、]\s*", "", str(piece or "")).strip(" \t、，,。")
+        name = re.sub(r"\s+", " ", name)
+        if not name or name in ("无", "/", "-", "—"):
+            continue
+        if any(word in name for word in header_words) and len(name) <= 12:
+            continue
+        if len(re.sub(r"\s", "", name)) < 4:
+            continue
+        norm = re.sub(r"[\s（）()：:\-—、，,。.\u201c\u201d]+", "", name)
+        norm = re.sub(r"^20\d{2}(?:-20\d{2})?年?", "", norm)
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        rows.append({"name": name[:120], "quote": name[:300], "page_no": page_no,
+                     "document_id": document_id})
+    return rows
 
 
 def _persons_from_tables(pages: list[dict], pdf_path: str | None) -> list[PersonRecord]:
@@ -1013,10 +1050,14 @@ def _persons_from_tables(pages: list[dict], pdf_path: str | None) -> list[Person
                         if 0 < value <= 40:
                             years = Decimal(value)
                             break
+                    doc_id = page.get("document_id")
+                    doc_id = int(doc_id) if doc_id else None
                     person = records.get(name)
                     if person is None:
-                        person = PersonRecord(name=name, pages=[number])
+                        person = PersonRecord(name=name, pages=[number], document_id=doc_id)
                         records[name] = person
+                    elif person.document_id is None and doc_id is not None:
+                        person.document_id = doc_id
                     if title and not person.title:
                         person.title = title
                     for cert in certs:
@@ -1026,6 +1067,13 @@ def _persons_from_tables(pages: list[dict], pdf_path: str | None) -> list[Person
                         person.role = role
                     if experience and not person.experience:
                         person.experience = experience.strip()
+                    from app import config as _config
+                    if experience and _config.person_table_rows_enabled():
+                        # 2026-11-30：经历列拆成行级案例（宽口径描述证据）。
+                        for row in _split_experience_rows(experience, number, person.document_id):
+                            if not any(existing.get("name") == row["name"]
+                                       for existing in person.project_rows):
+                                person.project_rows.append(row)
                     if years is not None and person.years is None:
                         person.years = years
                     refs = sorted({int(m.group(1)) for m in _RE_PAGE_REF.finditer(str(row))})

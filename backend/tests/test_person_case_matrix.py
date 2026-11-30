@@ -48,7 +48,8 @@ def test_owner_proof_only_cannot_score_leader_case():
     inventory = _inventory([record], [person], pages)
     _attach_person_case_proofs(inventory.contracts, inventory.persons, pages)
     result = rescore_from_merged_facts(C48, inventory)
-    assert result is not None and result.score == 0
+    # 2026-11-30：cases 空不再确定性锁 confirmed_absent 0——交回恢复链（None）。
+    assert result is None
 
 
 def test_person_case_matrix_binds_real_case_pages_without_leader_duplication():
