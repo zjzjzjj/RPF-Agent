@@ -1980,6 +1980,43 @@ def _maybe_vl_rescue(run_id: int, bid_id: int, criterion: dict,
             log.exception("视觉补评事实未能重算 criterion=%s", criterion.get("name"))
             return None
 
+    def _result_subtotal(result):
+        """结果的可落库小计（2026-11-30 run215）。
+
+        `_wrap` 对「部分材料/描述」案例总带 `score_verified_only` 键但值为
+        None（unverified_counted>0）；旧代码 `.get(key, res.score)` 因键存在而
+        返回 None，正向小计（致成 c58=2.00、龙即/诚道 c59=6.00）永远不进
+        fallback.value，最终被终态成 0。正向分数必须兜底为 res.score。
+        """
+        if result is None:
+            return None
+        value = (result.facts or {}).get("score_verified_only")
+        if value is None and result.score is not None and result.score > 0:
+            value = result.score
+        return value
+
+    best_subtotal = None
+
+    def _track_subtotal(result):
+        """只升不降记录本轮已算出的最高正向小计。
+
+        VL 事实可能让后续 rescore 返回 None/0（人员被 VL 事实替换、证据被
+        sidecar 重置等），最终以「最后一次」小计为准会丢掉基线算出的分
+        （run215 致成 c58 基线 2.00 + VL 4 facts 后归 None 的形态）。
+        """
+        nonlocal best_subtotal
+        value = _result_subtotal(result)
+        if value is None:
+            return
+        try:
+            number = Decimal(str(value))
+        except (InvalidOperation, TypeError, ValueError):
+            return
+        if not number.is_finite() or number < 0:
+            return
+        if best_subtotal is None or number > best_subtotal:
+            best_subtotal = number
+
     def at_verified_maximum(result):
         return (result is not None and maximum is not None and result.score >= maximum
                 and not (result.facts or {}).get("unverified_score_included"))
@@ -2020,12 +2057,14 @@ def _maybe_vl_rescue(run_id: int, bid_id: int, criterion: dict,
                             for ref in refs):
                 facts.append(fact)
         res = rescore()
+        _track_subtotal(res)
         if at_verified_maximum(res) or at_confirmed_zero(res):
             halt_reason = "checkpoint_rescored"
 
     if pending and res is None:
         # inventory 基线重算（视觉事实未产出时也能按描述/材料计分）。
         res = rescore()
+        _track_subtotal(res)
     prior_pages = {(ref["document_id"], ref["page_no"]) for ref in reviewed_pages}
     ranked_pages = _material_recovery_pages(criterion, list(page_map.values()), fallback, inventory)
     retry_pages = set()
@@ -2090,6 +2129,7 @@ def _maybe_vl_rescue(run_id: int, bid_id: int, criterion: dict,
             continue
         facts.extend(result.facts)
         res = rescore()
+        _track_subtotal(res)
 
     reasoning = "；".join(result.reasoning for result in results if result.reasoning)[:500]
     clues = list(dict.fromkeys(clue for result in results for clue in result.clues))
@@ -2106,10 +2146,8 @@ def _maybe_vl_rescue(run_id: int, bid_id: int, criterion: dict,
         outcome.attempts += len(results)
         fallback["candidate_pages"] = [{"document_id": ref["document_id"], "page_no": ref["page_no"]}
                                        for ref in reviewed_pages] or fallback["candidate_pages"]
-        if res is not None:
-            verified_subtotal = (res.facts or {}).get("score_verified_only", res.score)
-            if verified_subtotal is not None and (base is None or Decimal(str(verified_subtotal)) > base):
-                fallback["value"] = str(verified_subtotal)
+        if best_subtotal is not None and (base is None or best_subtotal > base):
+            fallback["value"] = str(best_subtotal)
         # A bounded visual sample can prove observed points. It cannot
         # establish absence on unsent source pages.
         unverified_included = bool((res.facts or {}).get("unverified_score_included")) if res else False
@@ -2139,7 +2177,7 @@ def _maybe_vl_rescue(run_id: int, bid_id: int, criterion: dict,
             else:
                 note["visual_fallback"] = "facts_no_improvement" if facts else "failed"
             if res is not None:
-                subtotal = (res.facts or {}).get("score_verified_only", res.score)
+                subtotal = _result_subtotal(res)
                 if subtotal is not None:
                     # 只升不降：后续批次/重跑的较低小计不得覆盖已核实的正向
                     # 小计（否则终态落库会丢掉前序批次算出的分）。
@@ -2168,7 +2206,7 @@ def _maybe_vl_rescue(run_id: int, bid_id: int, criterion: dict,
                     # 小计不在此列，收尾只入审计）。
                     try:
                         provisional = Decimal(
-                            str((res.facts or {}).get("score_verified_only", res.score)))
+                            str(_result_subtotal(res)))
                         if provisional.is_finite() and provisional >= 0:
                             error.provisional_value = provisional
                             error.provisional_source = "deterministic"
@@ -2177,7 +2215,7 @@ def _maybe_vl_rescue(run_id: int, bid_id: int, criterion: dict,
             return _vl_note(outcome, note, error), error
 
     if bounded_material_complete:
-        verified_value = ((res.facts or {}).get("score_verified_only") if res is not None else None)
+        verified_value = _result_subtotal(res)
         if verified_value is None:
             verified_value = fallback.get("value")
         if verified_value is None:
@@ -2185,7 +2223,7 @@ def _maybe_vl_rescue(run_id: int, bid_id: int, criterion: dict,
     elif not pending or positive_complete or confirmed_zero:
         verified_value = res.score
     else:
-        verified_value = ((res.facts or {}).get("score_verified_only") if res is not None else None)
+        verified_value = _result_subtotal(res)
         if verified_value is None:
             verified_value = fallback.get("value")
         if verified_value is None and res is not None:

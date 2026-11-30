@@ -1939,6 +1939,14 @@ def build_inventory(bidder_id: int, pages: list[dict]) -> MaterialInventory:
                 existing.title = leader.title
             if not existing.role:
                 existing.role = leader.role
+            # 2026-11-30 run215：表解析失败时 _persons_from_pages 会先建同名
+            # 人员（只有姓名、没有项目经历行），旧实现只补 title/role，负责人
+            # 表单里的业绩行被丢掉 → c58 无案例落 0（致成 run215 实证）。
+            if leader.project_rows:
+                known = {row.get("name") for row in existing.project_rows or []}
+                for row in leader.project_rows:
+                    if row.get("name") not in known:
+                        existing.project_rows.append(row)
         else:
             persons.append(leader)
             by_name[leader.name] = leader

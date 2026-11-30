@@ -836,3 +836,35 @@ def test_vl_budget_default_60_per_bidder() -> None:
 
     assert config.vl_fallback_max_per_bidder() == 60
     assert config.vl_fallback_max_per_cell() == 3
+
+
+def test_positive_partial_material_subtotal_reaches_fallback(monkeypatch) -> None:  # noqa: ANN001
+    """2026-11-30 run215 回归：rescore 返回正向但 score_verified_only=None
+    （部分材料案例）时，fallback.value 必须升到 res.score，否则终态又落 0
+    （致成 c58=2、龙即/诚道 c59=6 在 run215 被吞成 0 的根因）。"""
+    from app.engine.facts import BidFacts
+    from app.engine.material_inventory import MaterialInventory
+    from app.engine.objective_fastpath import FastPathResult
+    from app.services import automatic_scoring_service as scoring
+    import app.engine.vl_rescore as vr
+    import app.engine.objective_fastpath as fp
+
+    criterion = {"name": "项目负责人", "description": "每提供一个案例得2分，最高4分",
+                 "max_score": "4", "score_type": "count"}
+    pages = [{"document_id": 1, "page_no": 1, "text": "项目负责人情况表"}]
+    pending = scoring._material_review_pending(criterion, pages, "模拟读取缺口")
+    inv = MaterialInventory(bidder_id=1, pages=pages, full_text="",
+                            facts=BidFacts(text=""))
+    fake = FastPathResult(
+        score=Decimal("2.00"), detail="部分材料案例计入", verdict="pass",
+        facts={"score_verified_only": None, "unverified_score_included": True},
+        pages=[], zero_reason=None, confidence="medium", complete=False)
+    monkeypatch.setattr(vr, "rescore_from_merged_facts", lambda c, i: fake)
+    monkeypatch.setattr(fp, "score_objective", lambda c, i: None)
+    monkeypatch.setattr(vl_fallback, "rescue",
+                        lambda *a, **k: vl_fallback.VlResult("failed", reason="mock"))
+    out, _err = scoring._maybe_vl_rescue(
+        1, 1, criterion, pending, None, {1: (pages, "synthetic")},
+        vl_fallback.Budget(), inventory_factory=lambda _b: inv, checkpoint=None)
+    assert out is not None
+    assert (out.raw.get("fallback") or {}).get("value") == "2.00"
