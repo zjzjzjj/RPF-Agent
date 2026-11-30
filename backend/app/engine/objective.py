@@ -1892,6 +1892,16 @@ def score_count(criterion: dict, params: dict, facts: BidFacts) -> CountResult:
                 criterion_name=str(criterion.get("name") or ""),
                 rule_text=str(criterion.get("name") or "") + "\n" + str(criterion.get("description") or ""),
             )
+            # 2026-11-30 run214（对齐人工评分）：细则明文「不提供或提供证明材料
+            # 不全的不得分」且点名材料类型的公司级计数项按严格口径——缺任一
+            # 材料的案例不计分（先进数通 c50=0、诚道 c50=4 人工实证）。人员级
+            # 由 vl_rescore 的人员证明闸处理。置 BID_EVAL_STRICT_MATERIAL_PROOF=0
+            # 回退宽口径（任一材料/描述即计）。
+            _strict_rule = (str(criterion.get("description") or "")
+                            + "\n" + str(criterion.get("source_quote") or ""))
+            strict_proof = (bool(required_flags) and not person_scope
+                            and config.strict_material_proof_enabled()
+                            and re.search(r"不得分|不全|不提供", _strict_rule))
             # 宽口径证据分级（2026-12-01 用户拍板 R1/R2）：三件套/人员材料布尔
             # 只作材料完整度标注，不再剔除案例——任一材料 True，或投标文件有该
             # 案例的文字描述（描述证据），即全额计入；只有「无材料且无描述」
@@ -1902,6 +1912,7 @@ def score_count(criterion: dict, params: dict, facts: BidFacts) -> CountResult:
             # evidence_level：full_material / partial_material / description_only / none
             complete: list[dict] = []
             dropped_no_evidence = 0
+            dropped_incomplete_proof = 0
             _ZH_KEY = {
                 "contract": "合同", "invoice": "发票", "acceptance": "验收/业主证明",
                 "work_proof": "人员证明", "experience_proof": "经验证明",
@@ -1917,6 +1928,13 @@ def score_count(criterion: dict, params: dict, facts: BidFacts) -> CountResult:
                 true_keys = [k for k, v in vals.items() if v is True]
                 gap_keys = [k for k in required_flags if k not in true_keys]
                 has_desc = _case_description_evidence(c)
+                if strict_proof and gap_keys:
+                    # 证明材料不全 → 细则明文不得分（终态规则 0，不是技术挂起）
+                    c["evidence_level"] = "partial_material" if true_keys else "none"
+                    c["material_note"] = (
+                        f"证明材料不全（仅见{_zh_keys(true_keys)}；未见{_zh_keys(gap_keys)}），按细则不计入")
+                    dropped_incomplete_proof += 1
+                    continue
                 if not true_keys and not has_desc:
                     # 无材料且无描述 → 未见相关材料与描述（终态 0 理由，R4）
                     c["evidence_level"] = "none"
@@ -1983,6 +2001,8 @@ def score_count(criterion: dict, params: dict, facts: BidFacts) -> CountResult:
                 f"逐案例核验：提供案例 {len(cases)} 个，计入 {len(kept)} 个"
                 + (f"（{dropped_no_evidence} 个未见相关材料与描述，不计入）"
                    if dropped_no_evidence else "")
+                + (f"（{dropped_incomplete_proof} 个证明材料不全，按细则不计入）"
+                   if dropped_incomplete_proof else "")
                 + (f"（材料完整度：{_lvl['full_material']} 个材料齐全、"
                    f"{_lvl['partial_material']} 个部分材料、"
                    f"{_lvl['description_only']} 个仅见描述未见原件）" if kept else "")

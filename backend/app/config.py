@@ -1007,6 +1007,42 @@ def person_table_rows_enabled() -> bool:
     )
 
 
+def person_five_year_gate_enabled() -> bool:
+    """项目负责人五年工作经验证明闸（2026-11-30，对齐人工评分口径）。
+
+    细则条件「五年及以上工作经验」按证明材料认定：劳动合同（初次工作时间）
+    /盖章的从事专业工作年限声明/60 个月社保。只有表格声明而无证明的，
+    项目负责人计 0 分并注明（诚道/先进数通人工评分实证）。置 0 回退宽口径。
+    """
+    return os.environ.get("BID_EVAL_PERSON_FIVE_YEAR_GATE", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+def member_case_proof_gate_enabled() -> bool:
+    """团队人员案例须有反映姓名的业绩证明（2026-11-30，对齐人工评分口径）。
+
+    细则：业绩证明文件须能够反映项目团队成员姓名（或另附业主证明）。
+    仅人员表「项目经历」描述、无合同/业主证明/人员清单印证的案例不计分
+    （先进数通人工评分 c59=0 实证）。置 0 回退宽口径（描述即计）。
+    """
+    return os.environ.get("BID_EVAL_MEMBER_CASE_PROOF_GATE", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+def strict_material_proof_enabled() -> bool:
+    """业绩案例证明材料齐全闸（2026-11-30，对齐人工评分口径）。
+
+    细则明文「不提供或提供证明材料不全的不得分」且点名材料类型的计数项：
+    缺任一材料（合同/发票/验收或业主证明）的案例不计分（先进数通 c50=0、
+    诚道 c50=4 人工评分实证）。置 0 回退宽口径（任一材料或描述即计）。
+    """
+    return os.environ.get("BID_EVAL_STRICT_MATERIAL_PROOF", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
 def vl_fallback_max_pages_per_segment() -> int:
     """长图分段页数上限（默认 30）。"""
     try:

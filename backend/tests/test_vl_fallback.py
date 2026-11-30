@@ -393,6 +393,9 @@ def test_material_resume_reuses_authenticated_evidence_or_rereviews_changed_sour
     _png_env(tmp_path, monkeypatch)
     monkeypatch.setenv("BID_EVAL_VL_FALLBACK_MAX_IMAGES", "1")
     monkeypatch.setenv("BID_EVAL_VL_FALLBACK_MAX_PER_CELL", "1")
+    # 本用例验证 checkpoint 复用/重审机制；宽口径回退避免严格材料闸改变
+    # 该场景的计分语义（默认严格：缺发票按细则不计分）。
+    monkeypatch.setenv("BID_EVAL_STRICT_MATERIAL_PROOF", "0")
     criterion = {**_perf_criterion(), "max_score": "1"}
     pages = [{"document_id": 9, "page_no": page, "stored_path": "x.pdf", "sha256": "s"}
              for page in (1, 2)]

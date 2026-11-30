@@ -252,12 +252,9 @@ def _perf_rule(description, **param_changes):
             "max_score": "2", "description": description, "params": params}
 
 
-def test_hard_sanction_confirmed_missing_counts_with_annotation():
-    """细则三件套制裁句 + **可读确认缺**验收/发票（R1 宽口径 2026-12-01）：
-
-    合同记录（名称/金额/页码，来自业绩表行/合同块）即「描述」→ 全额计入；
-    细则「未提供的不得分」按描述算「已提供」，缺件只落材料完整度标注
-    （缺验收证明/发票，计入并标注），不再判 0。
+def test_hard_sanction_confirmed_missing_zeroed_by_strict_proof():
+    """细则三件套制裁句 + **可读确认缺**验收/发票 → 严格口径不计分
+    （2026-11-30 对齐人工评分；先进数通人工 c50=0 实证），0 分理由注明材料不全。
     """
     record = ContractRecord(name="某研究所维保", amount_yuan=_D("1200000"),
                             pages=[1], materials={"contract": [1]}, source="table",
@@ -265,43 +262,41 @@ def test_hard_sanction_confirmed_missing_counts_with_annotation():
                                              "acceptance": False})
     result = score_objective(_perf_rule(RULE10), _contract_inv([record]))
     assert result is not None
-    assert result.score == Decimal("1.00"), "确认缺件也按描述全额计入（R1）"
-    assert result.verdict == "pass"
-    assert result.zero_reason is None
-    assert "缺验收证明/发票" in result.detail
+    assert result.score == Decimal("0")
+    assert result.zero_reason == "rule_zero"
+    assert "证明材料不全" in result.detail
+    assert "验收证明/发票" in result.detail
+
+
+def test_strict_proof_switch_off_restores_gap_annotation(monkeypatch):
+    """BID_EVAL_STRICT_MATERIAL_PROOF=0 回退宽口径：缺件只标注、照计。"""
+    monkeypatch.setenv("BID_EVAL_STRICT_MATERIAL_PROOF", "0")
+    record = ContractRecord(name="某研究所维保", amount_yuan=_D("1200000"),
+                            pages=[1], materials={"contract": [1]}, source="table",
+                            materials_state={"contract": True, "invoice": False,
+                                             "acceptance": False})
+    result = score_objective(_perf_rule(RULE10), _contract_inv([record]))
+    assert result is not None
+    assert result.score == Decimal("1.00")
     assert "计入并标注" in result.detail
     assert any(w.get("code") == "material_gap" for w in result.warnings)
-    gaps = (result.facts or {}).get("unverified_records") or []
-    assert [g["name"] for g in gaps] == ["某研究所维保"]
-    assert gaps[0]["reason"] == "缺验收证明/发票"
 
 
-def test_hard_sanction_unverified_materials_count_with_annotation():
-    """材料状态未知（分类未跑/未绑上）→ 描述文本兜底计入（R2 不挂起）。
-
-    严口径剔除（zero_reason=material_unverified / verified-only）已退役：
-    含 None 的案例照计 + 「不可读/未绑上」标注 + material_gap warning，
-    unverified_records 保留供材料完整度清单（纯审计，不进否决）。
+def test_hard_sanction_unverified_materials_zeroed_by_strict_proof():
+    """材料状态未知（分类未跑/未绑上）→ 严格口径同样不计分（细则：材料
+    不全不得分），理由注明未核实；不再「描述兜底计入」。
     """
     record = ContractRecord(name="某研究所维保", amount_yuan=_D("1200000"),
                             pages=[1], materials={"contract": [1]}, source="table")
     result = score_objective(_perf_rule(RULE10), _contract_inv([record]))
     assert result is not None
-    assert result.score == Decimal("1.00"), "未核实按描述兜底计入（R2 不挂起）"
-    assert result.verdict == "pass"
-    assert result.zero_reason is None
-    assert "验收证明/发票不可读/未绑上" in result.detail
-    assert "计入并标注" in result.detail
-    assert any(w.get("code") == "material_gap" for w in result.warnings)
-    assert (result.facts or {}).get("unverified_records"), "留材料完整度清单页源"
+    assert result.score == Decimal("0")
+    assert result.zero_reason == "rule_zero"
+    assert "未核实" in result.detail
 
 
-def test_hard_sanction_gap_cases_count_alongside_verified():
-    """R1 宽口径：全 True 案例与缺件/未核实案例一律全额计入（1+1，cap 2）。
-
-    缺口只落 unverified_records / material_gap 标注（审计），不再剔除
-    未核实案例；三件套齐全的案例无缺口标注。
-    """
+def test_hard_sanction_gap_cases_dropped_alongside_verified():
+    """严格口径：三件套齐全的案例照计，缺件案例按细则不计入（只计 1 个）。"""
     ok = ContractRecord(name="某研究所维保", amount_yuan=_D("1200000"), pages=[1, 2, 3],
                         materials={"contract": [1], "acceptance": [2], "invoice": [3]},
                         source="table")
@@ -309,16 +304,10 @@ def test_hard_sanction_gap_cases_count_alongside_verified():
                          materials={"contract": [4]}, source="table")
     result = score_objective(_perf_rule(RULE10), _contract_inv([ok, bad]))
     assert result is not None
-    assert result.score == Decimal("2.00"), "两个案例均计入（1+1，cap 2）"
+    assert result.score == Decimal("1.00"), "只计三件套齐全的案例"
     assert result.verdict == "pass"
-    assert result.zero_reason is None
-    assert "某研究所维保" in result.detail and "某局运维" in result.detail
-    gap_part = result.detail.split("材料完整度标注：")[-1]
-    assert "某局运维" in gap_part, "缺口案例必须有材料完整度标注"
-    assert "某研究所维保" not in gap_part, "三件套齐全案例无缺口标注"
-    assert any(w.get("code") == "material_gap" for w in result.warnings)
-    assert [r["name"] for r in ((result.facts or {}).get("unverified_records") or [])] \
-        == ["某局运维"]
+    assert "某研究所维保" in result.detail
+    assert "1 个案例证明材料不全" in result.detail
 
 
 def test_hard_sanction_counts_case_with_full_three_piece_chain():
@@ -392,11 +381,9 @@ def test_p04_person_experience_not_routed_to_company_contracts():
         "人员主体项不得走公司合同金额桶（c51 系统性 0 分根因）"
 
 
-def test_p05_hard_sanction_clause_marks_gap_not_gate():
-    """P0-5：c39 制裁句'否则不予认可'仍驱动逐案例材料核验，但 R1 宽口径下
-    只落材料完整度标注（缺验收证明/发票；业主证明未绑上），表行照常全额计入
-    ——细则「未提供的不得分」按描述算已提供，不再判 0。
-    """
+def test_p05_hard_sanction_clause_zeroes_gap_case():
+    """P0-5：c39 制裁句'否则不予认可'驱动逐案例材料核验；严格口径下缺
+    合同/发票/验收的案例不计分（2026-11-30 对齐人工评分）。"""
     rule_text = (
         "投标人业绩实力：承担类似会议、大屏系统维护合同金额50万及以上的业绩的，每个得2分，"
         "最高不超过6分。【证明材料】：投标人提供2022年1月1日至今项目业绩，以提供合同的复印件"
@@ -410,15 +397,9 @@ def test_p05_hard_sanction_clause_marks_gap_not_gate():
         _perf_rule(rule_text, min_amount_yuan="500000", per_item="2", max_score="6"),
         _contract_inv([record]))
     assert result is not None
-    assert result.score == Decimal("2.00"), "制裁句只标注不剔除（R1 描述算已提供）"
-    assert result.verdict == "pass"
-    assert result.zero_reason is None
-    assert "缺验收证明/发票" in result.detail
-    assert "业主证明不可读/未绑上" in result.detail
-    assert "计入并标注" in result.detail
-    assert any(w.get("code") == "material_gap" for w in result.warnings)
-    gaps = (result.facts or {}).get("unverified_records") or []
-    assert gaps and gaps[0]["name"] == "某会议维保"
+    assert result.score == Decimal("0")
+    assert result.zero_reason == "rule_zero"
+    assert "证明材料不全" in result.detail
 
 
 def test_p05_table_row_counts_with_gap_annotation():

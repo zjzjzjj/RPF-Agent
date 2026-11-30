@@ -2121,11 +2121,18 @@ def _maybe_vl_rescue(run_id: int, bid_id: int, criterion: dict,
                           and res.complete and not unverified_included and bool(visual_evidence)
                           and (res.zero_reason or None) == "confirmed_absent"
                           and _confirmed_zero_allowed(criterion))
+        # 2026-11-30：规则结论 0（细则证明材料条件未满足：rule_zero/type_gate/
+        # date_gate）同样是终态——保留规则措辞定分，不能被"技术原因未识别"
+        # 覆盖（c58/c59 人工 0 分理由必须写明缺什么证明）。
+        rule_zero_complete = (res is not None and res.score == 0 and res.complete
+                              and not unverified_included
+                              and (res.zero_reason or None) in
+                              ("rule_zero", "type_gate", "date_gate"))
         # A bounded sample records verified subtotals and recovery coverage. It
         # cannot establish absence on unsent pages, so it never publishes zero.
         bounded_material_complete = (criterion.get("score_type") == "count"
                                      and bool(checkpoint) and len(reviewed_pages) >= 12)
-        complete = positive_complete or confirmed_zero
+        complete = positive_complete or confirmed_zero or rule_zero_complete
         if not complete:
             if bounded_material_complete:
                 note["visual_fallback"] = "bounded_sample_not_final"
@@ -2134,7 +2141,14 @@ def _maybe_vl_rescue(run_id: int, bid_id: int, criterion: dict,
             if res is not None:
                 subtotal = (res.facts or {}).get("score_verified_only", res.score)
                 if subtotal is not None:
-                    fallback["value"] = str(subtotal)
+                    # 只升不降：后续批次/重跑的较低小计不得覆盖已核实的正向
+                    # 小计（否则终态落库会丢掉前序批次算出的分）。
+                    try:
+                        current = Decimal(str(fallback.get("value") or 0))
+                        if Decimal(str(subtotal)) >= current:
+                            fallback["value"] = str(subtotal)
+                    except (InvalidOperation, TypeError, ValueError):
+                        fallback["value"] = str(subtotal)
                     fallback["value_role"] = "verified_subtotal"
             if outcome is not None:
                 raw = dict(outcome.raw or {})
@@ -2182,7 +2196,7 @@ def _maybe_vl_rescue(run_id: int, bid_id: int, criterion: dict,
     calculation = str((res.detail if res is not None else fallback.get("reason")) or "")[:800]
     closure_note = ("；已完成原页核验，按已核验材料定分"
                     if bounded_material_complete and not positive_complete and not confirmed_zero else "")
-    reason = f"{calculation}（视觉AI报事实、代码算分）{closure_note}"
+    reason = f"{calculation}{'（视觉AI报事实、代码算分）' if visual_evidence else ''}{closure_note}"
     zero_reason = (res.zero_reason if res is not None else "material_review_exhausted")
     raw = {
         "calculation": calculation,
@@ -2379,7 +2393,11 @@ def _persist_cell(run_id: int, bidder_id: int, criterion: dict, outcome: CellOut
                         except (InvalidOperation, TypeError, ValueError):
                             finalized_value = None
                     scoring_cell = criterion.get("score_type") not in ("veto", "match")
-                    if outcome.score is None:
+                    # 2026-11-30 run214：恢复链重算出的正向小计（fallback.value）
+                    # 必须优先于构造器的占位 0（outcome.score）——只升不降，
+                    # 否则 4.00/3.00 会被终态落库改写成 0 分。
+                    if outcome.score is None or (
+                            finalized_value is not None and finalized_value > outcome.score):
                         outcome.score = finalized_value
                     if scoring_cell and outcome.score is None:
                         outcome.score = Decimal("0")
@@ -3426,16 +3444,24 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
         return rerun if new_val > old_val else primary
 
     def _finalize_unrecovered(outcome):  # noqa: ANN001, ANN202
-        """恢复链未推进的 fallback 格收敛为诚实终态（技术原因+页号）。"""
+        """恢复链未推进的 fallback 格收敛为诚实终态（技术原因+页号）。
+
+        2026-11-30 run214：已有正向小计的格若保持 terminal=False，终态落库时
+        outcome.score（构造值 0）优先于 fallback.value，算出的 4.00/3.00 全被
+        丢弃成 0 分。正向小计同样必须终态定格（R4：一切格有最终分）。
+        """
         fb = (outcome.raw or {}).get("fallback") or {}
         if fb.get("kind") != "material_review_pending":
             return outcome
-        if (_fallback_value(outcome) or Decimal(0)) > 0:
-            return outcome  # 已有正向小计 → 保持可计分形态
-        scans = fb.get("unverified_scan_pages") or []
+        scans = fb.get("unverified_scan_pages") or fb.get("unreadable_pages") or []
         refs = _page_refs_text(scans) if scans else "未定位到具体页"
-        note = (f"技术原因：{refs} 经视觉与 OCR 恢复仍未识别，不能确认未提供；"
-                "按已见材料与描述计 0 分")
+        value = _fallback_value(outcome) or Decimal(0)
+        if value > 0:
+            note = (f"技术原因：{refs} 经视觉与 OCR 恢复仍未识别；"
+                    f"按已核对的正向材料与描述计 {value} 分")
+        else:
+            note = (f"技术原因：{refs} 经视觉与 OCR 恢复仍未识别，不能确认未提供；"
+                    "按已见材料与描述计 0 分")
         outcome.reasoning = note
         outcome.raw = {**(outcome.raw or {}),
                        "fallback": {**fb, "terminal": True, "reason": note}}

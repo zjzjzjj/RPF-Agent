@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from app import config
+
 from app.engine.material_inventory import (
     CertRecord, ContractRecord, MaterialInventory, PersonRecord,
     platform_query_details, requires_platform_certificate_query,
@@ -376,10 +378,16 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
         has_block_text = any(page_text_by_no.get(int(no or 0), "").strip() for no in (record.pages or []))
         state = dict(record.materials_state or {})
         materials = {k: list(v or []) for k, v in (record.materials or {}).items()}
+        # 2026-11-30 run214：材料标题必须锚定行首（可带 1、/2. 编号）。
+        # 全文搜索「发票」会把合同付款条款当发票页；「验收报告」会把合同
+        # 验收条款当验收材料（先进数通 p132 实证 → c50 多计）。
+        num = r"\d+(?:\.\d+)*\s*[、.]?\s*"
         patterns = {
-            "contract": r"(?:^|\n)\s*(?:\d+(?:\.\d+)*\s*)?(?:合同(?:原件)?复印件|合同扫描件|合同\s*\(\d\)|（\d+）合同|\d+、合同)",
-            "invoice": r"(?:^|\n)\s*(?:\d+(?:\.\d+)*\s*)?(?:发票(?:原件)?复印件|发票扫描件|电子发票|发票)",
-            "acceptance": r"(?:^|\n)\s*(?:\d+(?:\.\d+)*\s*)?(?:验收报告|验收证明|验收单|终验证书|业主证明|用户证明)",
+            "contract": r"(?m)^\s*(?:" + num + r")?(?:合同(?:书|扫描件|复印件)?|"
+                        r"第[一二]部分\s*合同书|(?:信息系统|技术服务|运维服务)[^\n]{0,20}合同)\s*$",
+            "invoice": r"(?m)^\s*(?:(?:" + num + r")?(?:电子)?发票(?:代码|号码|扫描件|复印件)?\s*$|发票代码)",
+            "acceptance": r"(?m)^\s*(?:" + num + r")?(?:(?:项目)?验收(?:材料|报告|证明|单)|"
+                          r"终验证书|(?:业主|用户|使用)证明)",
         }
         for kind, pattern in patterns.items():
             hits = sorted({int(no or 0) for no in (record.pages or [])
@@ -405,7 +413,7 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
     rejected: list[str] = []
     unverified_notes: list[str] = []
     unverified_records: list[dict] = []
-    date_dropped = type_dropped = 0
+    date_dropped = type_dropped = incomplete_dropped = 0
     date_unsure = type_unsure = seal_unverified = 0
     # 宽口径（2026-12-01 用户拍板 R1/R2）：合同记录本身（名称/金额/页码，来自
     # 业绩表行/合同块）即「描述」——缺件/未核实只作材料完整度标注，不再剔除；
@@ -461,9 +469,17 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
         if required_materials:
             missing, unverified = _missing_required_materials(
                 record, required_materials, or_group)
-            # 2026-12-01 宽口径 R1：缺件/未核实只作材料完整度标注，不剔除——
-            # 合同记录本身（名称/金额/页码，来自业绩表行/合同块）即「描述」，
-            # 细则「未提供的不得分」按描述算已提供（PR4 护栏与严口径剔除退役）。
+            # 2026-11-30 run214（对齐人工评分）：细则明文「不提供或提供证明
+            # 材料不全的不得分」——缺任一必备材料（合同/发票/验收或业主证明）
+            # 的案例不计分（先进数通 c50=0、诚道 c50=4 人工实证）。
+            # BID_EVAL_STRICT_MATERIAL_PROOF=0 回退宽口径（缺件仅标注）。
+            if config.strict_material_proof_enabled() and (missing or unverified):
+                gaps = "/".join(missing + [f"{u}未核实" for u in unverified])
+                rejected.append(f"{record.name}（证明材料不全：{gaps}，按细则不计入）")
+                incomplete_dropped += 1
+                continue
+            # 宽口径 R1：缺件/未核实只作材料完整度标注，不剔除——
+            # 合同记录本身即「描述」，细则「未提供的不得分」按描述算已提供。
             if missing:
                 record_unverified.append(f"缺{'/'.join(missing)}")
             if unverified:
@@ -507,6 +523,8 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
         detail += f"（按'类似运维项目'类型门槛剔除 {type_dropped} 个明确非运维类案例）"
     if date_dropped:
         detail += f"（按细则时间窗剔除 {date_dropped} 个签订时间窗外案例）"
+    if incomplete_dropped:
+        detail += f"（{incomplete_dropped} 个案例证明材料不全，按细则不计入）"
     if type_unsure:
         detail += f"（{type_unsure} 个案例类型无法机器确认，按类似运维项目计入）"
     if date_unsure:
@@ -530,6 +548,8 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
             zero_reason = "type_gate"
         elif date_dropped:
             zero_reason = "date_gate"
+        elif incomplete_dropped:
+            zero_reason = "rule_zero"
         elif company_contracts:
             zero_reason = "rule_zero"  # 有案例但金额/档位不达给分条件
         else:

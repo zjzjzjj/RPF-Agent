@@ -427,6 +427,8 @@ def test_guard_gap_case_counts_with_material_gap_annotation(monkeypatch) -> None
     inv.contracts = [record]
     monkeypatch.setenv("BID_EVAL_MATERIAL_LOCATOR", "on")
     monkeypatch.setenv("BID_EVAL_MATERIAL_GUARD", "1")
+    # 本用例验证宽口径回退开关（2026-11-30 起默认严格：缺件不计分）
+    monkeypatch.setenv("BID_EVAL_STRICT_MATERIAL_PROOF", "0")
     result = _score_contracts(_perf_rule(RULE10), inv)
     assert result.score == Decimal("1.00"), "绑定缺口按描述全额计入（R2 不挂起）"
     assert result.verdict == "pass"
@@ -457,6 +459,8 @@ def test_zero_reason_rule_zero_when_no_tier_with_gap(monkeypatch) -> None:  # no
         materials_state={"contract": True, "invoice": False})]
     monkeypatch.setenv("BID_EVAL_MATERIAL_LOCATOR", "on")
     monkeypatch.setenv("BID_EVAL_MATERIAL_GUARD", "1")
+    # 宽口径回退（默认严格：缺件按细则不计入）
+    monkeypatch.setenv("BID_EVAL_STRICT_MATERIAL_PROOF", "0")
     no_tier_rule = ("投标产品业绩：每个得1分，最高得2分。【证明材料】须提供"
                     "业绩合同、验收证明及发票复印件，以上资料未提供的不得分。")
     result = _score_contracts(_perf_rule(no_tier_rule, per_item="0"), inv)
@@ -485,6 +489,8 @@ def test_guard_off_still_counts_gap_case_with_annotation(monkeypatch) -> None:  
         materials_state={"contract": True, "invoice": False, "acceptance": False})]
     monkeypatch.setenv("BID_EVAL_MATERIAL_LOCATOR", "on")
     monkeypatch.setenv("BID_EVAL_MATERIAL_GUARD", "0")
+    # 宽口径回退（默认严格：缺件按细则不计入）
+    monkeypatch.setenv("BID_EVAL_STRICT_MATERIAL_PROOF", "0")
     result = _score_contracts(_perf_rule(RULE10), inv)
     assert result.score == Decimal("1.00"), "护栏开关不影响计分（R1 描述算已提供）"
     assert result.verdict == "pass"
@@ -492,3 +498,39 @@ def test_guard_off_still_counts_gap_case_with_annotation(monkeypatch) -> None:  
     assert "缺验收证明/发票" in result.detail
     assert "计入并标注" in result.detail
     assert any(w.get("code") == "material_gap" for w in result.warnings)
+
+
+def test_strict_material_proof_default_zeroes_gap_case(monkeypatch) -> None:  # noqa: ANN001
+    """默认严格口径（2026-11-30 对齐人工评分）：细则「材料不全不得分」，
+    缺发票/验收的案例不计分并注明（先进数通 c50=0 人工实证）。"""
+    from app.engine.facts import BidFacts
+    from app.engine.material_inventory import ContractRecord, MaterialInventory
+    from app.engine.objective_fastpath import _score_contracts
+
+    monkeypatch.delenv("BID_EVAL_STRICT_MATERIAL_PROOF", raising=False)
+    inv = MaterialInventory(
+        bidder_id=1, pages=[], full_text="", facts=BidFacts(text=""),
+        contracts=[], performance_section_found=True,
+    )
+    inv.contracts = [ContractRecord(
+        name="某研究所维保", amount_yuan=_D("1200000"), pages=[1],
+        materials={"contract": [1]}, source="table",
+        materials_state={"contract": True, "invoice": False, "acceptance": False})]
+    result = _score_contracts(_perf_rule(RULE10), inv)
+    assert result.score == Decimal("0")
+    assert result.zero_reason == "rule_zero", result.zero_reason
+    assert "证明材料不全" in result.detail
+
+
+def test_index_requirement_mention_is_not_a_cmmi_certificate() -> None:
+    """评审索引表把 CMMI 列为评分要求 ≠ CMMI 证书（诚道无 CMMI 证书却因
+    索引页被登记为 CMMI，人工 c51=3 而 AI 4 的根因之一）。"""
+    from app.engine.material_inventory import build_inventory
+
+    pages = [{"document_id": 1, "page_no": 18, "source": "text", "known_blank": False,
+              "material_tags": [],
+              "text": "详细评审索引表 投标人认证及资质情况 （2）具有有效期内 CMMI "
+                      "认证二级及以上证书的得1分。【证明材料】以上资质均提供有效证书"
+                      "复印件并加盖公章，见投标文件（44-54）页"}]
+    inv = build_inventory(9, pages)
+    assert not any((c.normalized or "") == "CMMI" for c in inv.certs), inv.certs

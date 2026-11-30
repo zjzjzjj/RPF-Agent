@@ -135,7 +135,10 @@ def test_c58_case_wording_dispatches_to_person_rescore() -> None:
                             ])]
     inventory = MaterialInventory(bidder_id=1,
                                   pages=[{"document_id": 63, "page_no": 211,
-                                          "text": "项目负责人情况表"}],
+                                          "text": "项目负责人情况表"},
+                                         {"document_id": 63, "page_no": 180,
+                                          "text": "5 年以上工作经验证明-劳动合同 姓名 王耘 "
+                                                  "初次工作时间 2008.5"}],
                                   full_text="", facts=BidFacts(text=""), contracts=[],
                                   persons=persons, personnel_table_found=True,
                                   personnel_detail_found=True)

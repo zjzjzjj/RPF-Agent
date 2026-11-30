@@ -398,3 +398,46 @@ def test_rescore_mixed_tiers_degrades_without_managed() -> None:
                                  {"min_amount_yuan": "500000", "per_item": "1"}])
     res = rescore_from_merged_facts(crit, _person_case_inv())
     assert res is not None, "降级重试仍应给出结论"
+
+
+CRIT_CERT_PLATFORM = {
+    "score_type": "count", "name": "投标人认证及资质情况",
+    "max_score": "4",
+    "params": {"field": "certificates", "per_item": "1", "max_items": "4"},
+    "description": (
+        "（1）投标人具有有效期内的ISO9001质量管理体系认证、ISO27001信息安全管理"
+        "体系认证、ISO20000信息技术服务管理体系认证证书的，每项得1分。最高得3分。"
+        "（2）具有有效期内CMMI认证二级及以上证书的得1分。【证明材料】以上资质均提供"
+        "有效证书复印件并加盖公章，其中第（1）项中的管理体系认证还需提供全国认证认可"
+        "信息公共服务平台http://cx.cnca.cn/查询结果截图并加盖公章，未按要求提供不得分。"
+    ),
+    "required_artifacts": "证书复印件及查询结果截图",
+}
+
+
+def test_cert_cmmi_counts_without_platform_screenshot() -> None:
+    """CMMI 只需证书复印件（细则未要求 CNCA 截图）；ISO 三体系需截图。"""
+    inv = MaterialInventory(
+        bidder_id=1,
+        pages=[{"document_id": 1, "page_no": 10,
+                "text": "认证项目：质量管理体系认证 全国认证认可信息公共服务平台 查询结果截图"}],
+        full_text="", facts=BidFacts(text=""),
+        certs=[_cert("ISO9001"), _cert("ISO27001"), _cert("ISO20000"), _cert("CMMI")],
+        cert_section_present=True, audit={"cert_section_state": True},
+    )
+    res = rescore_from_merged_facts(CRIT_CERT_PLATFORM, inv)
+    assert res is not None
+    assert res.score == Decimal("4.00"), res.detail
+
+
+def test_cert_iso_without_platform_screenshot_but_cmmi_counts() -> None:
+    """无查询截图的 ISO 不计（未按要求提供不得分）；CMMI 照计 1 分。"""
+    inv = MaterialInventory(
+        bidder_id=1, pages=[], full_text="", facts=BidFacts(text=""),
+        certs=[_cert("ISO9001"), _cert("ISO27001"), _cert("ISO20000"), _cert("CMMI")],
+        cert_section_present=True, audit={"cert_section_state": True},
+    )
+    res = rescore_from_merged_facts(CRIT_CERT_PLATFORM, inv)
+    assert res is not None
+    assert res.score == Decimal("1.00"), res.detail
+    assert "CMMI" in res.detail

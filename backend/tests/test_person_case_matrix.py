@@ -55,6 +55,7 @@ def test_owner_proof_only_cannot_score_leader_case():
 def test_person_case_matrix_binds_real_case_pages_without_leader_duplication():
     pages = [
         {"document_id": 1, "page_no": 82, "text": "项目负责人情况表 姓名 郑得龙 业绩及承担 2025年宁波卷烟厂智慧动力管控一体化集成系统维保服务"},
+        {"document_id": 1, "page_no": 83, "text": "5 年以上工作经验证明-劳动合同 姓名 郑得龙 初次工作时间 2008.5"},
         {"document_id": 1, "page_no": 84, "text": "2-10-1 郑得龙"},
         {"document_id": 1, "page_no": 86, "text": "2-10-1-1 项目经理业绩 中标通知书 2025年宁波卷烟厂智慧动力管控一体化集成系统维保服务 郑得龙 投标人：某公司（盖单位公章）"},
         {"document_id": 1, "page_no": 91, "text": "2-10-3 张涛波"},
@@ -90,10 +91,10 @@ def test_expected_person_targets_match_manual_fixture():
 
 
 
-def test_person_proof_name_mismatch_is_binding_gap_not_absence():
-    """P1-②（2026-11-28）：人员证明存在但姓名对不上=绑定缺口，不得锁
-    confirmed_absent 0（结论 0 绕过 VL 翻案救不回；run195 c49 咏数
-    "未检出个人经验证明" 人工 3→AI 0）。交回 fallback→暂定+续跑/VL 翻案。"""
+def test_person_proof_name_mismatch_is_rule_zero():
+    """2026-11-30 对齐人工评分：业绩证明存在但**反映不了团队成员姓名**，且
+    无业主证明 → 细则证明材料条件未满足，规则 0 分（终态，注明原因）；
+    不再交回「暂定+续跑」等人工/VL 翻案。"""
     pages = [
         {"document_id": 1, "page_no": 1,
          "text": "项目团队人员情况表 姓名 王五 驻场运维工程师"},
@@ -109,4 +110,8 @@ def test_person_proof_name_mismatch_is_binding_gap_not_absence():
     ]
     persons = [PersonRecord(name="王五", role="驻场运维工程师", social_security=True)]
     inventory = _inventory(records, persons, pages)
-    assert rescore_from_merged_facts(C49, inventory) is None
+    result = rescore_from_merged_facts(C49, inventory)
+    assert result is not None
+    assert result.score == Decimal("0")
+    assert result.zero_reason == "rule_zero"
+    assert "反映人员姓名" in result.detail

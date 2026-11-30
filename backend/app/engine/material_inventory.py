@@ -304,12 +304,21 @@ def _contract_name_overlap(left: str, right: str) -> bool:
 def _apply_heading_material_states(blocks: list, pages: list[PageRec]) -> None:
     """Bind explicit case subheadings even when page image statistics are unavailable."""
     by_no = {page.page_no: page for page in pages}
+    # 2026-11-30 run214：证明材料标题必须锚定在行首（可带 1、/2. 编号）。
+    # 旧实现全文搜索「验收报告」把先进数通合同条款里的“甲方提供验收报告”
+    # 误标为该案例的验收材料 → c50 多计 2 分；旧实现也不识别「发票代码」页。
+    num = r"\d+(?:\.\d+)*\s*[、.]?\s*"
     patterns = {
-        "contract": re.compile(r"合同(?:原件)?复印件|合同扫描件"),
-        "invoice": re.compile(r"发票(?:原件)?复印件|发票扫描件|"
-                              r"(?:^|\n)\s*(?:\d+(?:\.\d+)+\s*)?(?:合同执行中)?发票(?:复印件|扫描件)?\s*$", re.M),
+        "contract": re.compile(
+            r"(?m)^\s*(?:" + num + r")?(?:合同(?:书|扫描件|复印件)?|"
+            r"第[一二]部分\s*合同书|(?:信息系统|技术服务|运维服务)[^\n]{0,20}合同)\s*$"
+        ),
+        "invoice": re.compile(
+            r"(?m)^\s*(?:(?:" + num + r")?(?:电子)?发票(?:代码|号码|扫描件|复印件)?\s*$|发票代码)"
+        ),
         "acceptance": re.compile(
-            r"验收报告|验收证明|验收单|终验证书|业主证明|用户证明"
+            r"(?m)^\s*(?:" + num + r")?(?:(?:项目)?验收(?:材料|报告|证明|单)|"
+            r"终验证书|(?:业主|用户|使用)证明)"
         ),
     }
     for block in blocks:
@@ -808,6 +817,12 @@ def _certs_from_pages(pages: list[dict]) -> list[CertRecord]:
         text = str(page.get("text") or "")
         if not text:
             continue
+        # 2026-11-30 run214：详细评审索引表/目录会把「ISO9001、ISO27001、
+        # ISO20000、CMMI」列为评分要求（不是证书复印件），旧实现据此登记
+        # 证书并判 backing=True（诚道无 CMMI 证书却被凭空计入）。索引页不产证书。
+        if re.search(r"详细评审索引表|评审索引|索引目录|投标文件目录|"
+                     r"证明文件（如有）|见投标文件（\d+", text[:800]):
+            continue
         # A narrative mention ("公司 2002 年导入 ISO9000 系列") is not a
         # certificate copy.  Require certificate-page signals before counting.
         cert_context = bool(re.search(
@@ -896,8 +911,14 @@ _BAD_PERSON_NAMES = {
     "姓名", "性别", "年龄", "职称", "学历", "专业", "序号", "项目", "负责",
     "团队", "人员", "投标", "中标", "公司", "单位", "法定", "代表", "经理",
     "本科", "大专", "专科", "研究", "工程", "技术", "服务", "维护",
+    # 表格列头/页码占位（2026-11-30 run214：先进数通负责人表单姓名前置输出，
+    # 旧正则把列头「页码」当成负责人姓名，凭空造出 c58 案例）。
+    "页码", "业绩", "经历", "证书", "备注", "金额", "期限", "盖章",
 }
 _RE_LEADER_NAME = re.compile(r"姓名[：:\s]*([一-龥]{2,4})")
+# 负责人表单常把姓名打印在「业绩及承担的主要工作情况」之前（先进数通 p183
+# 实证：郑峪嘉 业绩及承担的主要工作情况，曾担任项目经理的 姓名 页码 ...）。
+_RE_LEADER_NAME_BEFORE = re.compile(r"([一-龥]{2,4})\s*(?=业绩及承担的主要工作情况)")
 _RE_NAME_GENDER = re.compile(r"([一-龥]{2,4})\s*(男|女)")
 
 
@@ -969,21 +990,31 @@ def _split_experience_rows(raw: str, page_no: int, document_id: int | None) -> l
     按换行/分号/「1.」序号切分；去掉表头词与「无」；项目名 ≥4 字；
     保留原始行文本作 quote（quote_source=table_row）；按归一项目名去重。
     """
-    text = str(raw or "")
+    text = str(raw or "").replace("\r", "")
     if not text.strip():
         return []
-    pieces = re.split(r"[\n；;]+|(?<=。)\s*(?=\d{1,2}[.、])", text)
+    # 2026-11-30 run214：PyMuPDF 单元格按版面列宽软换行（同一项目名被拆成
+    # 「2022年公安交通集 / 成指挥平台使用项 / 目」），旧实现按换行切分把
+    # 一个项目拆成 3 个碎片案例。只在显式序号或分号处切分，纯换行拼接。
+    if re.search(r"(?:^|\n)\s*\d{1,2}\s*[、.]", text):
+        pieces = re.split(r"(?:^|\n)\s*(?=\d{1,2}\s*[、.])", text)
+    elif re.search(r"[；;]", text):
+        pieces = re.split(r"[；;]+", text)
+    else:
+        pieces = [text]
     rows: list[dict] = []
     seen: set[str] = set()
     header_words = ("项目经历", "项目名称", "合同金额", "备注", "页码", "实施/服务经验", "学历", "职称")
     for piece in pieces:
-        name = re.sub(r"^\s*\d{1,2}[.、]\s*", "", str(piece or "")).strip(" \t、，,。")
-        name = re.sub(r"\s+", " ", name)
+        name = re.sub(r"^\s*\d{1,2}\s*[、.]\s*", "", str(piece or "")).strip(" \t、，,。")
+        # 软换行拼接：中文项目名内部不保留空白；页脚页码噪声压掉。
+        name = re.sub(r"\s+", "", name)
+        name = re.sub(r"(?:P\d{1,4}|\d{1,4}页)$", "", name)
         if not name or name in ("无", "/", "-", "—"):
             continue
         if any(word in name for word in header_words) and len(name) <= 12:
             continue
-        if len(re.sub(r"\s", "", name)) < 4:
+        if len(name) < 4:
             continue
         norm = re.sub(r"[\s（）()：:\-—、，,。.\u201c\u201d]+", "", name)
         norm = re.sub(r"^20\d{2}(?:-20\d{2})?年?", "", norm)
@@ -993,6 +1024,18 @@ def _split_experience_rows(raw: str, page_no: int, document_id: int | None) -> l
         rows.append({"name": name[:120], "quote": name[:300], "page_no": page_no,
                      "document_id": document_id})
     return rows
+
+
+_RE_TABLE_SECTION_BREAK = re.compile(
+    r"^(?:\d+\.\d+(?:\.\d+)*\s|\d+\.\d+(?:\.\d+)*[、.]|注[：:]|投标人[：:]|日\s*期[：:])"
+)
+# 人员表脚注（表格结束标志）。续页扫描必须在脚注页停止，否则会把紧跟其后的
+# 功能清单/需求表当成人员表继续解析（致成 p92 后续页造出「公文管理」等
+# 假人员 24 条的根源）。
+_RE_TABLE_FOOTNOTE = re.compile(
+    r"注[：:][^。\n]{0,50}(?:项目负责人|项目团队|人员情况|人员到位)|"
+    r"投标人[：:][^。\n]{0,80}(?:盖|章)"
+)
 
 
 def _persons_from_tables(pages: list[dict], pdf_path: str | None) -> list[PersonRecord]:
@@ -1009,41 +1052,55 @@ def _persons_from_tables(pages: list[dict], pdf_path: str | None) -> list[Person
         return []
     try:
         scanned = 0
+        header: dict[str, int] | None = None
+        carry_until = 0
         for page in pages:
             text = str(page.get("text") or "")
-            # Only scan explicit team-table pages.  A generic "姓名+职称"
-            # prefilter matched dozens of credit reports/resumes and made
-            # find_tables dominate the run's wall clock.
-            if "项目团队人员情况表" not in text and "人员情况表" not in text:
+            number = int(page.get("page_no") or 0)
+            # Only scan explicit team-table pages plus their continuation pages.
+            # A generic "姓名+职称" prefilter matched dozens of credit reports/
+            # resumes and made find_tables dominate the run's wall clock.
+            starts_table = "项目团队人员情况表" in text or "人员情况表" in text
+            if starts_table:
+                header = None
+            continuation = (
+                header is not None and number <= carry_until
+                and not _RE_TABLE_SECTION_BREAK.match(text.lstrip())
+                and not _RE_TABLE_FOOTNOTE.search(text)
+            )
+            if not (starts_table or continuation):
                 continue
             scanned += 1
-            if scanned > 12:
+            if scanned > 16:
                 break
-            number = int(page.get("page_no") or 0)
             try:
                 tables = document[number - 1].find_tables()
             except Exception:  # noqa: BLE001
                 continue
+            page_header = header
             for table in tables.tables:
                 rows = table.extract()
-                header: dict[str, int] | None = None
                 for row in rows:
-                    if header is None:
-                        header = _table_header_map(row)
+                    candidate = _table_header_map(row)
+                    if candidate is not None:
+                        page_header = candidate
                         continue
-                    if header is None:
+                    if page_header is None:
                         continue
-                    name = _clean_cell(row[header["name"]] if header["name"] < len(row) else "")
+                    header = page_header
+                    name = _clean_cell(row[page_header["name"]] if page_header["name"] < len(row) else "")
                     if not name or name in _BAD_PERSON_NAMES or not re.fullmatch(r"[一-龥]{2,6}", name):
                         continue
-                    title = _table_title(row[header["title"]] if header.get("title") is not None
-                                         and header["title"] < len(row) else "")
-                    certs = _table_certs(row[header["certs"]] if header.get("certs") is not None
-                                         and header["certs"] < len(row) else "")
-                    role = _clean_cell(row[header["role"]] if header.get("role") is not None
-                                       and header["role"] < len(row) else "")
-                    experience = str(row[header["experience"]] if header.get("experience") is not None
-                                     and header["experience"] < len(row) else "" or "")
+                    title = _table_title(row[page_header["title"]] if page_header.get("title") is not None
+                                         and page_header["title"] < len(row) else "")
+                    certs = _table_certs(row[page_header["certs"]] if page_header.get("certs") is not None
+                                         and page_header["certs"] < len(row) else "")
+                    role = _clean_cell(row[page_header["role"]] if page_header.get("role") is not None
+                                       and page_header["role"] < len(row) else "")
+                    experience = str(row[page_header["experience"]] if page_header.get("experience") is not None
+                                     and page_header["experience"] < len(row) else "" or "")
+                    if continuation and not (title or certs or role or experience):
+                        continue
                     years = None
                     for match in _RE_YEARS.finditer(_clean_cell(experience)):
                         value = int(match.group(1))
@@ -1080,6 +1137,11 @@ def _persons_from_tables(pages: list[dict], pdf_path: str | None) -> list[Person
                     for ref in refs:
                         if ref not in person.experience_pages:
                             person.experience_pages.append(ref)
+            header = page_header
+            if header is not None:
+                # The team table routinely spans 2-3 pages; keep reading its
+                # continuation rows (龙即 p212 杨兰兰/王晓飞 were lost before).
+                carry_until = number + 3
     finally:
         document.close()
     return list(records.values())
@@ -1109,10 +1171,12 @@ def _persons_from_leader_forms(pages: list[dict]) -> list[PersonRecord]:
             continue
         number = int(page.get("page_no") or 0)
         name_match = _RE_LEADER_NAME.search(text)
-        if not name_match:
-            continue
-        name = name_match.group(1)
-        if name in _BAD_PERSON_NAMES:
+        name = name_match.group(1) if name_match else None
+        if name in _BAD_PERSON_NAMES or not name:
+            # 姓名前置形态（先进数通 p183）；只认紧邻表头的那一个 2-4 字姓名。
+            before = _RE_LEADER_NAME_BEFORE.search(text)
+            name = before.group(1) if before else None
+        if not name or name in _BAD_PERSON_NAMES:
             continue
         title = ""
         title_match = re.search(r"职称\s*[：:]?\s*([^\n]{1,16})", text)
@@ -1172,6 +1236,19 @@ def _leader_form_project_rows(text: str, page_no: int, document_id: int | None) 
             push(match.group(1))
             if len(rows) >= 4:
                 return rows
+    # 负责人表单的业绩列常是「1、项目名（2019...）/ 2、项目名（2020...）」
+    # 列表（龙即 p178 实证）；姓名列与右侧列在文本流里逐行交错，按序号切段
+    # 后清洗右侧列噪声，再在第一个括号/注记处截断。
+    item_starts = [m.end() for m in re.finditer(r"(?m)^\s*\d{1,2}\s*[、.]\s*", text)]
+    for index, start in enumerate(item_starts):
+        end = item_starts[index + 1] if index + 1 < len(item_starts) else min(len(text), start + 320)
+        chunk = text[start:end]
+        chunk = re.split(r"[（(]|注[：:]", chunk)[0]
+        cleaned = _RE_RIGHT_COL_NOISE.sub(" ", chunk)
+        cleaned = re.sub(r"\s+", "", cleaned).strip("“”\"、，,。：:-— ")
+        push(cleaned)
+        if len(rows) >= 4:
+            return rows
     for match in _RE_LEADER_ROW_DANREN.finditer(text):
         cleaned = _RE_RIGHT_COL_NOISE.sub(" ", match.group(1))
         cleaned = re.sub(r"\s+", "", cleaned).strip("“”\"、，,。：:-— ")
@@ -1793,9 +1870,39 @@ def build_inventory(bidder_id: int, pages: list[dict]) -> MaterialInventory:
             (c.normalized or "") == "CMMI" for c in certs):
         # 扫描 CMMI 页无 cert_context 词被文本路跳过（run155 c45 全 0 残余
         # 场景）→ 目录列示的 CMMI 窗口登记为存在性记录：backing=None
-        # → 计入+疑问（不静默 0），内容核验留给点读/VL
-        certs.append(CertRecord(name="CMMI", normalized="CMMI",
-                                pages=[min(locator_index["cmmi"])]))
+        # → 计入+疑问（不静默 0），内容核验留给点读/VL。
+        # 2026-11-30 run214：窗口必须真的是 CMMI 页或整页扫描件——索引/目录
+        # 与普通证书页（诚道 p45 ISO9001）不得凭空登记 CMMI（人工 c51=3）。
+        # 只有两类页可登记：①页文本真的出现 CMMI/能力成熟度；②目录页
+        # 显式给出 CMMI 证书页码指针（"CMMI 能力成熟度证书………30"），指向页
+        # 可以是纯扫描页。评审索引表里「CMMI 认证二级及以上证书」是**评分要求**
+        # 不是证书目录指针——诚道因此被凭空登记 CMMI（人工 c51=3）。扫描 OCR
+        # 开启后真实 CMMI 证书页都会有文字，①是主路径。
+        toc_targets: set[int] = set()
+        for page in pages:
+            page_text = str(page.get("text") or "")
+            if not re.search(r"目录|索引", page_text[:120]):
+                continue
+            for match in re.finditer(
+                    r"CMMI[^\n]{0,60}?(?:\.{3,}|…{2,})\s*(\d{1,3})"
+                    r"|CMMI[^\n]{0,60}?第?\s*(\d{1,3})\s*页",
+                    page_text, re.I):
+                target = match.group(1) or match.group(2)
+                if target and int(target) > 0:
+                    toc_targets.add(int(target))
+        fallback_pages = []
+        for page in pages:
+            number = int(page.get("page_no") or 0)
+            if number not in locator_index["cmmi"]:
+                continue
+            page_text = str(page.get("text") or "")
+            if re.search(r"CMMI|CSMM|能力成熟度", page_text, re.I):
+                fallback_pages.append(number)
+            elif number in toc_targets:
+                fallback_pages.append(number)
+        if fallback_pages:
+            certs.append(CertRecord(name="CMMI", normalized="CMMI",
+                                    pages=[min(fallback_pages)]))
     # Ensure the generic facts list reflects the structured certificate scan.
     cert_names = [c.normalized or c.name for c in certs]
     facts.certificates = list(dict.fromkeys(cert_names))
