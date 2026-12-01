@@ -54,11 +54,18 @@ PDF 会检查实际嵌入图像，文字层较长也不能跳过扫描图核验�
 - 模型/OCR/证据路径失败的格写**显式暂定分**（`basis=fallback`），进报告"兜底分清单"并带警示，**不隐藏缺失格、不阻塞定稿**；公式价格格不参与闭合（否则价格阶段被整体跳过）。`BID_EVAL_SCORE_CLOSURE=0` 恢复历史 `execution_failed` 语义。**2026-11-28 起（R47）**：技术失败格的暂定分**计入总分与排名**（非评审结论，结果页标注可续核翻案）——`is_final`（可发布出排名）与 `resumable`（可翻案）并存；暂定值取确定性已核实小计、否则暂定 0，**崩溃模型小计只入审计绝不进分**；收口后自动重试（≤2 次防环），点「继续核验材料」可人工续核翻案；`BID_EVAL_TECHNICAL_PROVISIONAL=0` 回退旧"收口定 0 且不可续跑"语义。
 - **客观分确定性快路径**：材料清单（material_inventory，页码绑定）+ 确定性计分计划（objective_fastpath）在 OCR/LLM **之前**给计数类格出分；未检出事实 = 0 分 + 明确理由，不整格失败。
 - **材料存在性评分（2026-11-19）**：「提供 X 得 N 分」类存在性计分项（财务制度/银行资信/检测人员/二维码管控等）从**详细评审索引表 → 目录条目 → 标题页**定位材料页码范围，按页级图像信号判定"有没有材料"（整页扫描 / 拼接扫描 / 实质正文），**零 LLM、零 OCR 直接出分**，结论标注「**材料存在，内容未核验**」并附页码区间供抽核；三态保护——只有窗口已定位且整段可读、确无材料才判 0，窗口含未 OCR 扫描页一律落显式暂定（`presence_unverified`）转人工，绝不把"没读到"判成"未提供"。多年度材料按目录年度条目分年判定。样品评审按材料图像页数量档位给建议分（标注"数量代理，质量未核验"），定位不到样品材料章节回落常规评审。`BID_EVAL_PRESENCE_ROUTE=0` 可回退。
-- **主观分直评**（`BID_EVAL_SUBJECTIVE_DIRECT=1` 默认开）：按关键词选页（≤6 页）单轮 LLM 直接出分，缺引文/缺子项不挡出分；置 0 回退分层证据簇传统路径。
+- **主观分直评**（`BID_EVAL_SUBJECTIVE_DIRECT=1` 默认开）：选页 = 投标人索引指针窗口页（`见投标文件（X-Y）页`，含反向页码修复与字间空格容忍）+ 团队配置类的团队表后证书/简历页（只取可读页，≤12 页）+ 子项关键词页，单轮 LLM 直接出分；缺引文/缺子项/材料缺口不挡出分（读取缺口记录在案）；超上下文改走无损拆批。置 0 回退分层证据簇传统路径。
 - **暂定价格**：严格门槛无法形成基准价时按门槛前口径暂定计算，价格分标 `price_provisional`，不再整体跳过。
 - **价格基准价集合（2026-11-30，R47）**：参与"最佳报价值"计算的投标人家数**只认人工确认无效标**（确认否决 → `status=rejected`）与机械无效价（报价缺失/≤0）；**资格审核信号（存疑/建议否决/确定性 AI fail）一律不剔除**——照常评分、照常进基准价（用户拍板：即使资格审核不通过也正常进入评分，除非人工确定为无效标才能人工手动确认剔除）。规则自带的超 2 倍/半价离群重算与文本门槛（benchmark_gate）照旧执行。`BID_EVAL_BENCHMARK_EXCLUDE_SUSPECT` 开关已删除。验收：测试6 run209 五家价格分与人工逐分一致（MAE 0）。
 
 **故障语义（R22）**：新运行默认 `failure_policy=continue`——故障保留已完成项、运行可落 partial 终态，`POST /api/runs/{run_id}/resume` 只补未完成项；进度/心跳锁失败不再杀任务。上一节"运行明确失败"描述的是故障即停的早期语义（旧运行 `failure_policy=stop` 仍逐字保持），两者以本节为准。
+
+**宽口径定分与证据覆盖（2026-12-01，run221~run228 修复链）**：
+
+- **准入估算**：按模型校准的 token 估算判定请求是否放行（`1.3·CJK + 0.7·ASCII + 6000`，离线对 216 个真实批次校验无低估），不再用 UTF-8 字节数当上界（中文约 3 倍高估）；直接主观超限改走无损拆批，不删证据、不压输出预算。
+- **签章类视觉覆盖**：候选盖章页分层（盖章词+须盖章文件名 → 任意盖章页 → 全部非空白页），渲染与覆盖同一层；单次复核 ≤48 页（`BID_EVAL_VISUAL_COVERAGE_MAX_PAGES`）、已渲染页不重复、每请求 ≤4 图；未覆盖页以结构化页号交补评轮。
+- **终态语义**：视觉/证据核验得出的"存疑"（否决项）是终态，不会被收尾覆盖；主观直评不因整本不可读页或模型继续索取材料证据而失败——材料缺口只做标注（宽口径 R1-R4）。
+- **提示词版本** `2026-12-01.2`：提示词示例中的真实人名与证件号已替换为占位符（缓存键含版本号，按设计失效重算）。
 
 ## 评分全流程
 
@@ -227,12 +234,15 @@ export BID_EVAL_OCR=1                    # 0=扫描页不做内容 OCR、只打�
                                           #（纯扫描件不再整本拒绝；扫描页仍参与存在性判读）
 export BID_EVAL_SCORING_OCR=1            # 0=评分期不补 OCR/视觉，按现有文本 + 存在性判读评审
 export BID_EVAL_PRESENCE_ROUTE=1         # 0=关闭材料存在性快路径（回退旧计分路径）
+export BID_EVAL_VISUAL_COVERAGE_MAX_PAGES=48  # 签章类单次视觉复核的候选页上限（4 轮×12 页）
 export BID_EVAL_LLM_CONCURRENCY=24       # 评分 LLM 并发（配合 BID_EVAL_LLM_CONCURRENCY_CEILING=32）
 export BID_EVAL_LLM_CONCURRENCY_CEILING=32
 ```
 
-生产服务器当前配置：`BID_EVAL_OCR=0`、`BID_EVAL_SCORING_OCR=0`（扫描件标签模式）、
-`BID_EVAL_LLM_CONCURRENCY=24`、`BID_EVAL_AUTO_REVIEW_ROUNDS=1`。
+生产服务器当前配置：`BID_EVAL_OCR=0`（解析期不 OCR，扫描页只打标签）、`BID_EVAL_SCORING_OCR=1`
+（评分期按需补读：只对 <80 字符/不可读的候选材料页 OCR，≤40 页/家；失败格恢复链先视觉后 OCR，
+每格 ≤40 页、每家 ≤80 页）、`BID_EVAL_RECOVERY_VISUAL_FIRST=1`、`BID_EVAL_LLM_CONCURRENCY=24`、
+`BID_EVAL_AUTO_REVIEW_ROUNDS=1`。**主观直评项不 OCR**（只用解析期文字层，读取缺口记录后定分）。
 
 ## 使用流程
 
@@ -308,7 +318,7 @@ python scripts/build_law_pack.py --check    # 只比对，漂移 exit 2（测试
 | 部分文档不可读 | 逐文档降级：可读文档照常评审、缺证存疑不硬判；全部不可读 = 读取故障未定分待补读（不计 0） | `test_load_pages_degradation` |
 | 人工回退语义 | 三态 + 复核队列 + 绝不自动否决 | ✅ pytest（conftest auto=0 守护） |
 | 真实模型验收 | 配置文本与所需视觉能力后验证 | 补评轮数、材料规模和模型吞吐决定耗时；脚本会实际调用模型 |
-| 测试 | 离线可重复 | **1918 passed / 0 failed**（2026-11-30 实测 4 分 08 秒；`python -m pytest -q`，固定测试 provider，不依赖真实模型） |
+| 测试 | 离线可重复 | **1997 passed / 2 known environment failures**（2026-12-01 实测 6 分 39 秒；`python -m pytest -q`，固定测试 provider，不依赖真实模型）。两项失败在干净 HEAD 上同样复现：`test_bidder_delete`（Windows 文件占用）、`test_rotated_and_clipped_pdf_images`（浮点比较） |
 | 价格基准价集合 | 资格信号不剔除、只认人工确认无效标（招标文件公式可复算） | ✅ 政策锁 `test_price_stage_gate`；测试6 run209 价格 **5/5 与人工逐分一致（MAE 0）** |
 | 材料存在性 | existence 项零 LLM/OCR 出分；无法判定不误判"未提供"（三态 + 折 0 防线） | ✅ `test_presence_scoring` + `_verified_count` 防线用例；服务器 run149 验收 44/44 格 deterministic、565 秒 |
 
