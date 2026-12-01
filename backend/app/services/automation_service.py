@@ -406,6 +406,9 @@ def _valid_cell(score: ScoreRecord, criterion: dict, citations: list[EvidenceCit
         "pass", "fail", "unverifiable",
         *({"concern", "not_deeply_reviewed"}
           if lightweight or basis == "fallback" or meta.get("auto_finalized") else ()),
+        # 2026-12-01（run222 北京云锦「签章与盖单位公章要求」）：视觉/证据核验得出的存疑是终态结论
+        # （存疑不自动否决），须计为已完成；否则收尾会把正常结论覆盖成技术兜底（审计可见）。
+        *({"concern"} if basis in ("visual", "evidence") else ()),
     ):
         return False
     if any((score.ai_raw_json or {}).get(k) for k in ("fallback_score", "unresolved", "missing_evidence")):
