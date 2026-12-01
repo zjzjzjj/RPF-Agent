@@ -1,4 +1,4 @@
-# 开发日志
+#  Development log （开发日志）
 
 > 项目：RPF-Agent（招投标 AI 智能评标系统）
 > 本文档面向开发者，记录**现状快照、踩坑档案、技术债与路线图**，与 [README.md](README.md)（使用说明）互补；架构细节见 [docs/architecture.md](docs/architecture.md)，重大决策见 [docs/decisions/](docs/decisions/)。
