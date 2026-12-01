@@ -101,3 +101,44 @@ def test_project_technical_lead_certificate_tiers_are_not_routed():
     criterion = {"name": "项目技术负责人", "score_type": "subjective", "max_score": "3",
                  "description": text, "params": {}}
     assert build_objective_plan(criterion) is None
+
+
+# ---- 团队配置类的证书证据页（团队表起向后窗口，只取可读页）----
+
+TEAM_CRIT = {"name": "维护服务机构的运维团队及人员配置情况", "score_type": "subjective", "max_score": "6",
+             "description": DRIVER_TEXT}
+
+
+def _doc_page(page_no: int, text: str, **extra) -> dict:
+    return {"document_id": 9, "page_no": page_no, "text": text, "source": "text", **extra}
+
+
+TEAM_TABLE_TEXT = "项目团队人员情况表 序号 姓名 学历 上岗证书 职称 本项目中的角色 从事专业工作年限。" * 3
+
+
+def test_team_certificate_pages_take_readable_pages_after_team_table():
+    pages = [
+        _doc_page(10, "目录：2.10 项目团队情况........143"),
+        _doc_page(99, TEAM_TABLE_TEXT),
+        _doc_page(100, "张甲 本科 信息系统项目管理师证书 高级工程师，从事信息系统项目实施十年以上，"
+                       "主持多个生产系统运维项目，具备云平台运维认证，附证书编号与发证日期，简历如下。"
+                       "联系方式与工作经历详见后附页。"),
+        _doc_page(101, "社保缴纳证明 2024年1月 2024年6月"),  # 太短，不可读
+        _doc_page(102, "扫描页无文字", unreadable=True),
+        _doc_page(200, "行业认证证书"),  # 窗口外
+    ]
+    picked = [p["page_no"] for p in auto_review._team_certificate_pages(TEAM_CRIT, pages)]
+    assert picked == [99, 100]  # 团队表页 + 其后的证书页；短页/扫描页/目录页/窗口外均排除
+
+
+def test_team_certificate_pages_capped_at_twelve():
+    pages = [_doc_page(99, TEAM_TABLE_TEXT)]
+    body = "人员证书页 软考证书 社会保险缴纳证明 高级工程师职称证书 项目经历与业绩说明。"
+    pages += [_doc_page(n, f"人员{n}。" + body * 4) for n in range(100, 140)]
+    assert len(auto_review._team_certificate_pages(TEAM_CRIT, pages)) == 12
+
+
+def test_team_certificate_pages_gating():
+    pages = [_doc_page(99, "项目团队人员情况表 姓名 上岗证书")]
+    assert auto_review._team_certificate_pages({**TEAM_CRIT, "name": "项目负责人"}, pages) == []
+    assert auto_review._team_certificate_pages({**TEAM_CRIT, "description": "团队配置齐全得4分"}, pages) == []

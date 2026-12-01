@@ -296,6 +296,56 @@ def select_candidate_pages(criterion: dict, pages: list[dict], max_pages: int = 
 
 
 _CRITERION_SUBJECT_RE = re.compile(r"([一-龥]{2,8}负责人)具有")
+# 团队人员配置类（名称含团队/人员配置，且分档条款为「负责人具有…证书」）：证据是投标文件的
+# 团队人员表与其后的简历/证书/社保页，关键词选页只拿到目录与规则页（run223 实证）。
+_TEAM_CONFIG_CRITERION_RE = re.compile(r"团队|人员配置")
+_SINGLE_PERSON_CERT_CLAUSE_RE = re.compile(r"负责人具有[^。；]{0,90}?证书")
+_TEAM_TABLE_RE = re.compile(r"姓名.*(上岗证书|职称)|(上岗证书|职称).*姓名|项目团队人员情况|人员情况表")
+_TOC_DOTTED_RE = re.compile(r"\.{8,}")
+_CERT_EVIDENCE_RE = re.compile(r"证书|职称|软考|社保|社会保险|养老保险|经历|业绩|认证")
+
+
+def _readable_text_page(page: dict) -> bool:
+    """直评可选页：非空白、非扫描/待视觉页，且文字层足够长。
+
+    直接主观路径不做补读（rounds=0），选入不可读页会让整格成为读取类技术失败（run224 实证）。
+    """
+    if page.get("known_blank") or page.get("unreadable") or page.get("requires_vision"):
+        return False
+    return len(str(page.get("text") or "").strip()) >= 80
+
+
+def _team_certificate_pages(criterion: dict, pages: list[dict], *,
+                            max_pages: int = 12, window: int = 60) -> list[dict]:
+    """团队配置类的证书证据页：团队人员表页起向后 window 页内，含证书类关键词的可读页。
+
+    仅对「名称含团队/人员配置且分档条款为负责人具有证书」的条目生效，按文档分别计算，
+    最多 max_pages 页。
+    """
+    if not _TEAM_CONFIG_CRITERION_RE.search(str(criterion.get("name") or "")):
+        return []
+    if not _SINGLE_PERSON_CERT_CLAUSE_RE.search(str(criterion.get("description") or "")):
+        return []
+    by_doc: dict[int, list[dict]] = {}
+    for page in pages:
+        by_doc.setdefault(int(page.get("document_id") or 0), []).append(page)
+    picked: list[dict] = []
+    for doc_pages in by_doc.values():
+        ordered = sorted(doc_pages, key=lambda p: int(p["page_no"]))
+        team = [p for p in ordered
+                if _readable_text_page(p)
+                and _TEAM_TABLE_RE.search(str(p.get("text") or ""))
+                and not _TOC_DOTTED_RE.search(str(p.get("text") or ""))]
+        if not team:
+            continue
+        start = min(int(p["page_no"]) for p in team)
+        candidates = [p for p in ordered
+                      if start <= int(p["page_no"]) <= start + window
+                      and _readable_text_page(p)
+                      and _CERT_EVIDENCE_RE.search(str(p.get("text") or ""))]
+        picked.extend(candidates[:max_pages])
+    picked.sort(key=lambda p: (_page_key(p)[0], _page_key(p)[1]))
+    return picked[:max_pages]
 
 
 def _index_window_pages(criterion: dict, pages: list[dict], *, max_pages: int = 16) -> list[dict]:
@@ -352,6 +402,11 @@ def direct_subjective_pages(criterion: dict, pages: list[dict], *,
     selected = []
     window = _index_window_pages(criterion, pages)
     for page in window:
+        key = _page_key(page)
+        if key not in selected_keys:
+            selected_keys.add(key)
+            selected.append(page)
+    for page in _team_certificate_pages(criterion, pages):
         key = _page_key(page)
         if key not in selected_keys:
             selected_keys.add(key)
