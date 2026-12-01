@@ -92,6 +92,30 @@ def test_single_person_certificate_tiers_are_not_routed_to_deterministic_plan():
     assert build_objective_plan(criterion) is None
 
 
+# ---- 团队人员表页（团队配置类的「负责人具有证书」分档）----
+
+TEAM_CRIT = {"name": "维护服务机构的运维团队及人员配置情况", "score_type": "subjective", "max_score": "6",
+             "description": DRIVER_TEXT}
+
+
+def test_team_table_pages_are_selected_for_team_certificate_tiers():
+    pages = [
+        {"document_id": 9, "page_no": 99, "text": "项目团队人员情况表 序号 姓名 学历 上岗证书 职称", "source": "text"},
+        {"document_id": 9, "page_no": 18, "text": "2.7.7.1 驻厂负责人张甲-经验证明............50", "source": "text"},
+        {"document_id": 9, "page_no": 50, "text": "正文无关页", "source": "text"},
+    ]
+    picked = [p["page_no"] for p in auto_review._personnel_table_pages(TEAM_CRIT, pages)]
+    assert picked == [99]
+
+
+def test_personnel_table_gating_requires_team_name_and_single_person_certificate_clause():
+    pages = [{"document_id": 9, "page_no": 99, "text": "项目团队人员情况表", "source": "text"}]
+    not_team = {**TEAM_CRIT, "name": "项目负责人"}
+    not_single_person = {**TEAM_CRIT, "description": "运维团队人员配置齐全，得4分。"}
+    assert auto_review._personnel_table_pages(not_team, pages) == []
+    assert auto_review._personnel_table_pages(not_single_person, pages) == []
+
+
 def test_project_technical_lead_certificate_tiers_are_not_routed():
     text = ("项目技术负责人具有软考高级证书（系统分析师或系统架构设计师或信息系统项目管理师）或高级工程师职称证书，"
             "且具备1 年及以上信息系统项目实施经验，得1 分；项目技术负责人具有软考高级证书（系统分析师或系统架构设计师"

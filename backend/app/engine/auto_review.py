@@ -296,6 +296,28 @@ def select_candidate_pages(criterion: dict, pages: list[dict], max_pages: int = 
 
 
 _CRITERION_SUBJECT_RE = re.compile(r"([一-龥]{2,8}负责人)具有")
+# 团队人员配置类（名称含「团队/人员配置」）且写有「负责人具有…证书…得N分」分档：证据是投标文件的
+# 人员情况表/团队表，索引未指向时关键词选页会只拿到目录与规则页（run223 实证）。
+_TEAM_TABLE_CRITERION_RE = re.compile(r"团队|人员配置")
+_SINGLE_PERSON_CERT_CLAUSE_RE = re.compile(r"负责人具有[^。；]{0,90}?证书")
+_PERSONNEL_TABLE_RE = re.compile(r"项目团队人员情况|人员情况表|团队人员|驻场团队|驻厂团队|上岗证书|项目团队成员")
+_TOC_DOTTED_RE = re.compile(r"\.{8,}")
+
+
+def _personnel_table_pages(criterion: dict, pages: list[dict], *, max_pages: int = 8) -> list[dict]:
+    """团队人员表页（名称含团队/人员配置，且分档条款为「负责人具有…证书」）。目录页（点线引导）排除。"""
+    if not _TEAM_TABLE_CRITERION_RE.search(str(criterion.get("name") or "")):
+        return []
+    if not _SINGLE_PERSON_CERT_CLAUSE_RE.search(str(criterion.get("description") or "")):
+        return []
+    picked = [
+        page for page in pages
+        if not page.get("known_blank")
+        and _PERSONNEL_TABLE_RE.search(str(page.get("text") or ""))
+        and not _TOC_DOTTED_RE.search(str(page.get("text") or ""))
+    ]
+    picked.sort(key=lambda page: (_page_key(page)[0], _page_key(page)[1]))
+    return picked[:max_pages]
 
 
 def _index_window_pages(criterion: dict, pages: list[dict], *, max_pages: int = 16) -> list[dict]:
@@ -352,6 +374,11 @@ def direct_subjective_pages(criterion: dict, pages: list[dict], *,
     selected = []
     window = _index_window_pages(criterion, pages)
     for page in window:
+        key = _page_key(page)
+        if key not in selected_keys:
+            selected_keys.add(key)
+            selected.append(page)
+    for page in _personnel_table_pages(criterion, pages):
         key = _page_key(page)
         if key not in selected_keys:
             selected_keys.add(key)
