@@ -46,13 +46,31 @@ def image_capacity(*, text_bytes: int = 0, max_images: int = 8) -> int:
     return max(0, min(max_images, usable // _image_reserve()))
 
 
+# 校准估算（run221 离线拟合，2026-12-01）：DeepSeek-V4.1-Flash 的 tokens_in 在 216 个纯文本
+# 批次上约为 0.745·CJK + 0.641·ASCII + 3946。取 1.3·CJK + 0.7·ASCII + 6000，对全部纯文本批次
+# 都不低估（最小余量 393 token）。系统提示词按字符计入，属于有意偏保守。
+# 旧口径 UTF-8 字节数对中文约 3 token/字，会把可接受的请求高估约 4 倍，导致整段被拒。
+CALIBRATED_CJK_TOKENS = 1.3
+CALIBRATED_ASCII_TOKENS = 0.7
+CALIBRATED_BASE_TOKENS = 6000
+
+
+def estimate_text_tokens(text: str) -> int:
+    cjk = sum(1 for ch in text if ord(ch) >= 128)
+    return int(CALIBRATED_CJK_TOKENS * cjk + CALIBRATED_ASCII_TOKENS * (len(text) - cjk)
+               + CALIBRATED_BASE_TOKENS)
+
+
 def request_usage(system: str, user: str, images: list[str] | None = None) -> dict:
     configured = int(execution_config_value("llm_context_tokens") or 0)
     output = int(execution_config_value("llm_default_max_tokens") or 8192)
     text = json.dumps([{"role": "system", "content": system},
                        {"role": "user", "content": user}], ensure_ascii=False)
     image_reserve = _image_reserve()
-    return {"text_chars": len(text), "text_token_upper_bound": len(text.encode("utf-8")),
+    return {"text_chars": len(text),
+            # 准入依据：校准估算。字节上界仅作审计对照，不参与准入。
+            "text_token_estimate": estimate_text_tokens(text),
+            "text_token_upper_bound": len(text.encode("utf-8")),
             "image_count": len(images or []), "image_token_reserve": image_reserve * len(images or []),
             "output_tokens": output, "context_tokens": configured,
             "context_verified": configured > 0}
@@ -64,7 +82,7 @@ def assert_request_fits(system: str, user: str, images: list[str] | None = None)
     if usage["text_chars"] > chars or usage["image_count"] > 4:
         raise ReviewContextExceeded("完整评审请求超过安全批次预算，必须继续拆分材料或事实组")
     if usage["context_tokens"] and (
-        usage["text_token_upper_bound"] + usage["image_token_reserve"] + usage["output_tokens"] + 1024
+        usage["text_token_estimate"] + usage["image_token_reserve"] + usage["output_tokens"] + 1024
         > usage["context_tokens"]
     ):
         raise ReviewContextExceeded("完整评审请求超过已配置模型上下文，禁止删除证据或压低合法输出预算")

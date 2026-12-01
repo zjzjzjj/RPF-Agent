@@ -189,7 +189,7 @@ def test_real_65536_budget_keeps_every_case_value_and_source(monkeypatch, execut
             payload = json.loads(user.removeprefix("<review>\n").removesuffix("\n</review>"))
             usage = request_usage(system, user)
             assert usage["output_tokens"] == 8192
-            assert usage["text_token_upper_bound"] + 8192 + 1024 <= 65536
+            assert usage["text_token_estimate"] + 8192 + 1024 <= 65536
             usages.append(usage)
             if payload["collection_only"]:
                 collection_calls.append(payload)
@@ -229,7 +229,7 @@ def test_real_65536_budget_keeps_every_case_value_and_source(monkeypatch, execut
     assert all(group["verification"]["facts"]["new_verification_marker"] == "additional-value-987654321"
                for group in final["batch_results"])
     assert len(json.dumps(original, ensure_ascii=False).encode()) > 65536
-    assert usages[-1]["text_token_upper_bound"] < 65536 - 8192 - 1024
+    assert usages[-1]["text_token_estimate"] < 65536 - 8192 - 1024
 
 
 def test_fact_factoring_is_reversible_and_preserves_conflicts_and_zero():
@@ -435,12 +435,12 @@ def test_final_synthesis_reserves_combined_semantic_and_json_repair_before_dispa
     with bind_run_execution(frozen_manifest(llm_context_tokens=65536), 1), monkeypatch.context() as scoped:
         scoped.setattr("app.llm.request_sizing.assert_request_fits", capture)
         review._call(None, {"name": "承诺", "score_type": "match"}, [page], preflight_only=True, **parameters)
-    assert len(usages) == 2 and usages[1]["text_token_upper_bound"] > usages[0]["text_token_upper_bound"] + 2000
+    assert len(usages) == 2 and usages[1]["text_token_estimate"] > usages[0]["text_token_estimate"] + 2000
 
     class NeverCalled:
         def chat_json(self, *args, **kwargs):raise AssertionError("must preflight the reserved repairs before dispatch")
 
-    limit = usages[0]["text_token_upper_bound"] + 8192 + 1024 + 1
+    limit = usages[0]["text_token_estimate"] + 8192 + 1024 + 1
     with bind_run_execution(frozen_manifest(llm_context_tokens=limit), 1):
         with pytest.raises(ReviewContextExceeded):
             review._call(NeverCalled(), {"name": "承诺", "score_type": "match"}, [page], **parameters)
@@ -545,7 +545,7 @@ def test_gateway_checks_actual_json_repair_budget_before_dispatch(monkeypatch):
     manifest = frozen_manifest()
     with bind_run_execution(manifest):
         initial = request_usage(system, user)
-    manifest["scoring_config"]["llm_context_tokens"] = initial["text_token_upper_bound"] + 8192 + 1024 + 1
+    manifest["scoring_config"]["llm_context_tokens"] = initial["text_token_estimate"] + 8192 + 1024 + 1
     with bind_run_execution(manifest):
         with pytest.raises(ReviewContextExceeded):
             gateway.chat_json(system, user, Answer, max_tokens=8192)

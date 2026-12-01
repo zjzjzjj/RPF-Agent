@@ -676,6 +676,15 @@ def visual_max_pages() -> int:
     return min(60, max(1, int(os.environ.get("BID_EVAL_VISUAL_MAX_PAGES", "12"))))
 
 
+def visual_coverage_max_pages() -> int:
+    """签章类否决项单次视觉复核可携带的候选原页上限（默认 48 = 4 轮 × 12 页）。
+
+    只渲染候选盖章页（auto_review.is_visual_candidate_page）；超出上限的候选页由后续补评轮
+    继续渲染（已渲染页不重复）。绝对缺失结论必须覆盖全部候选页。
+    """
+    return min(96, max(12, int(os.environ.get("BID_EVAL_VISUAL_COVERAGE_MAX_PAGES", "48"))))
+
+
 # ---------------------------------------------------------------------------
 # 页面渲染（证据高亮）
 # ---------------------------------------------------------------------------
@@ -805,7 +814,7 @@ def llm_prompt_version() -> str:
     2026-12-01：宽口径计分（R1-R4）——材料/描述任一即计分、四链只标注、
     类型歧义偏向给分、简历/人员表项目经历算描述，升版作废旧缓存。
     """
-    return os.environ.get("BID_EVAL_PROMPT_VERSION", "2026-12-01.1")
+    return os.environ.get("BID_EVAL_PROMPT_VERSION", "2026-12-01.2")
 
 
 def value_extract_llm_enabled() -> bool:

@@ -1911,7 +1911,11 @@ def _call(gateway: Gateway, criterion: dict, pages: list[dict], *, data_class: s
                 # context (textless pages), but their conclusions are text/OCR
                 # based and must not be rejected for lacking visual entries
                 # (run 87: every count cell skipped on this contract).
-                if (criterion.get("score_type") in ("veto", "match")
+                # 2026-12-01：仍有重试机会时要求视觉观察（触发同批补评）；最后一次仍缺失时
+                # 不在本批整格失败（续跑下 max_attempts=1，旧逻辑即在此直接终结整格）——
+                # 缺失由汇总后的最终结论统一判定（automatic_scoring_service 核验 kind=visual）。
+                if (attempt < max_attempts - 1
+                        and criterion.get("score_type") in ("veto", "match")
                         and _is_visual_requirement(criterion)
                         and not any(item.get("kind") == "visual" for item in decision.evidence)):
                     raise LLMError("本批已提供原页图像，签章或公章核验必须返回实际图像观察证据："
@@ -2622,6 +2626,24 @@ def synthesis_decision(gateway, criterion, pages, *, data_class, previous,
     return final
 
 
+# 签章类否决项的视觉候选页：盖章/签字类词与常见须盖章文件名同时出现（通用文书词，不含任何
+# 项目专名）。绝对缺失结论只能以候选页的视觉覆盖为准；正向结论只需相应文件的视觉证据页。
+_VISUAL_SEAL_TERMS = ("公章", "盖章", "签章", "印章", "签字", "签名")
+_VISUAL_FORM_TERMS = ("投标函", "授权书", "授权委托", "承诺", "声明", "一览表", "报价表",
+                      "保证金", "资格证明", "法定代表人")
+
+
+def _has_seal_term(page: dict) -> bool:
+    text = str(page.get("text") or "")
+    return any(term in text for term in _VISUAL_SEAL_TERMS)
+
+
+def is_visual_candidate_page(page: dict) -> bool:
+    """严格候选：盖章词与须盖章文件名词同时出现（分层候选的第一层）。"""
+    text = str(page.get("text") or "")
+    return _has_seal_term(page) and any(term in text for term in _VISUAL_FORM_TERMS)
+
+
 def review_criterion(gateway: Gateway, criterion: dict, pages: list[dict], *,
                      data_class: str = "synthetic", previous: dict | None = None,
                      round_no: int = 0, use_vision: bool = False) -> AutoReviewDecision:
@@ -2654,18 +2676,26 @@ def review_criterion(gateway: Gateway, criterion: dict, pages: list[dict], *,
         raise LLMError("需要视觉核验但未提供可读取原页图像")
     if use_vision:
         gateway = get_vision_gateway()
+    direct_overflow = False
     if criterion.get("_subjective_direct") and not use_vision:
         direct_pages = direct_subjective_pages(criterion, pages)
         from app.services.review_activity import report as direct_report
+        from app.llm.request_sizing import ReviewContextExceeded
 
         direct_report("主观直评单批")
-        decision = _call(gateway, criterion, direct_pages, data_class=data_class,
-                         previous=previous, round_no=round_no, use_vision=False,
-                         collection_only=False)
-        return _finish_decision(decision, criterion, pages, selected=direct_pages,
-                                batches=[direct_pages], full=False, use_vision=False)
+        try:
+            decision = _call(gateway, criterion, direct_pages, data_class=data_class,
+                             previous=previous, round_no=round_no, use_vision=False,
+                             collection_only=False)
+        except ReviewContextExceeded:
+            # 单批直评超过上下文（准入检查在发出请求前完成，未计费）：不删证据、不压输出
+            # 预算，改用完整页集走无损拆分的分批路径。
+            direct_overflow = True
+        else:
+            return _finish_decision(decision, criterion, pages, selected=direct_pages,
+                                    batches=[direct_pages], full=False, use_vision=False)
     is_count = criterion.get("score_type") == "count" or bool(criterion.get("_objective_route"))
-    full = (is_count or round_no >= 1 or is_external_requirement(criterion)
+    full = (is_count or round_no >= 1 or is_external_requirement(criterion) or direct_overflow
             or sum(len(str(p.get("text") or "")) + 120 for p in pages) <= TEXT_BUDGET)
     selected = pages if full else select_candidate_pages(criterion, pages, max_pages=8)
     if use_vision:
@@ -2800,12 +2830,19 @@ def _finish_decision(decision: AutoReviewDecision, criterion: dict, pages: list[
     visual_rule = any(term in str(criterion.get(key) or "") for key in
                       ("name", "description", "required_evidence")
                       for term in ("签字", "签章", "盖章", "公章", "印章", "签名", "照片"))
-    if (visual_absence and visual_rule and criterion.get("score_type") in ("veto", "match")
-            and not all(p.get("known_blank") or (use_vision and p.get("image_url")) for p in selected)):
+    # 覆盖范围：候选盖章页（visual_candidate）；无候选标记时退回全部送审页（旧口径）。
+    coverage = [p for p in selected if p.get("visual_candidate")] or selected
+    unrendered = [p for p in coverage
+                  if not (p.get("known_blank") or (use_vision and p.get("image_url")))]
+    if visual_absence and visual_rule and criterion.get("score_type") in ("veto", "match") and unrendered:
         # Stamp/seal absence is a visual judgment only for eligibility clauses.
         # Count/subjective material absence is covered by readable-page checks.
+        # 未渲染的候选页作为“读取未完成”交补评轮继续渲染（续跑模式不得直接重抛）。
         decision.coverage_complete = False
-        raise LLMError("签章或图像材料缺失结论未覆盖全部非空白原页图像，须继续视觉补评")
+        error = LLMError("签章或图像材料缺失结论未覆盖全部非空白原页图像，须继续视觉补评")
+        error.reading_incomplete = True
+        error.visual_page_keys = [(int(p["document_id"]), int(p["page_no"])) for p in unrendered]
+        raise error
     if direct_subjective and decision.verdict == "unverifiable":
         # Direct subjective mode always settles on the model's numeric score;
         # "unverifiable" is a conclusion label, not a reason to drop the score.

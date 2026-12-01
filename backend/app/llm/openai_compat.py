@@ -45,6 +45,17 @@ def _clamp_max_tokens_for_context(message: str, current: int | None) -> int | No
     return available
 
 
+_PROVIDER_LONG_DIGITS_RE = re.compile(r"\d{11,}")
+_PROVIDER_LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9+/=_-]{40,}")
+
+
+def _sanitized_provider_detail(exc: Exception, limit: int = 300) -> str:
+    """服务商拒绝响应的脱敏摘要（仅内部审计）：长数字串（证件号、电话）与长编码串打码，截断。"""
+    text = _PROVIDER_LONG_DIGITS_RE.sub("[数字已省略]", str(exc) or "")
+    text = _PROVIDER_LONG_TOKEN_RE.sub("[编码已省略]", text)
+    return " ".join(text.split())[:limit]
+
+
 class OpenAICompatProvider:
     controls_http_attempts = True
     def __init__(
@@ -209,7 +220,13 @@ class OpenAICompatProvider:
                         message = "模型服务商拒绝该批材料请求（HTTP 451）；须由服务商核查，原件和已完成结果已保留"
                     else:
                         message = f"模型服务商拒绝请求（HTTP {status}），请核查账号、权限或请求配置"
-                    error = LLMError(message)
+                    # 2026-12-01：服务商拒绝原因只进内部审计（technical_detail/日志），对外文案不变。
+                    # 记录请求形态（图片张数、编码长度、文本字符数）与脱敏摘要，用于定位 451 的触发因素。
+                    shape = (f"请求形态：图片 {len(images or [])} 张、图片编码 "
+                             f"{sum(len(item) for item in (images or []))} 字符、文本 {len(system) + len(user)} 字符")
+                    detail = _sanitized_provider_detail(exc)
+                    logging.getLogger("bid_eval.llm").warning("服务商拒绝请求 HTTP %s：%s；%s", status, detail, shape)
+                    error = LLMError(f"{message}｜{shape}｜服务商摘要：{detail}")
                     error.review_attempts_exhausted = True
                     raise error from exc
 

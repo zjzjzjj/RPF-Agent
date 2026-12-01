@@ -597,7 +597,7 @@ class Gateway:
                 # A repair suffix and an explicit larger output allowance must
                 # fit as sent; never repair context errors by shrinking output.
                 requested_output = max(usage["output_tokens"], max_tokens or 0)
-                if usage["context_tokens"] and (usage["text_token_upper_bound"] +
+                if usage["context_tokens"] and (usage["text_token_estimate"] +
                         usage["image_token_reserve"] + requested_output + 1024 > usage["context_tokens"]):
                     raise ReviewContextExceeded("实际评审请求超过冻结模型上下文，须拆分完整输入，禁止降低输出预算")
             attempt_key = self._key_for(

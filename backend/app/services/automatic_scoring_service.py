@@ -602,6 +602,12 @@ def _is_visual_requirement(criterion: dict) -> bool:
 
 def _requested_visual_pages(previous: dict | None, pages: list[dict]) -> tuple[bool, set[tuple[int, int]]]:
     """Use unresolved page-image requests to fetch sources, never as verdict facts."""
+    structured = (previous or {}).get("visual_page_keys")
+    if structured:
+        # 结构化页号优先（2026-12-01）：补评轮按未覆盖的候选页渲染，不再从错误文案里猜页码。
+        wanted = {(int(doc), int(page)) for doc, page in structured}
+        return True, {(int(p["document_id"]), int(p["page_no"])) for p in pages
+                      if (int(p["document_id"]), int(p["page_no"])) in wanted}
     message = str((previous or {}).get("error") or "")
     if not any(term in message for term in ("页图", "图像", "图片", "签章", "公章", "印章", "盖章", "签字")):
         return False, set()
@@ -632,9 +638,22 @@ def _supplement_pages(criterion: dict, pages: list[dict], *, visual: bool, exhau
     from app.engine.auto_review import select_candidate_pages
 
     copied = [dict(p) for p in pages]
+    if visual:
+        from app.engine.auto_review import _has_seal_term, is_visual_candidate_page
+
+        # 分层候选（2026-12-01）：严格候选（盖章词 + 文件名词）→ 任意盖章词页 → 全部非空白页。
+        # 渲染与覆盖判定共用同一层，避免两处口径不一致。
+        strict = [p for p in copied if not p.get("known_blank") and is_visual_candidate_page(p)]
+        seal = [p for p in copied if not p.get("known_blank") and _has_seal_term(p)]
+        tier = strict or seal or [p for p in copied if not p.get("known_blank")]
+        marked = {(int(p["document_id"]), int(p["page_no"])) for p in tier}
+        for page in copied:
+            page["visual_candidate"] = (int(page["document_id"]), int(page["page_no"])) in marked
     requested = set(criterion.get("_visual_page_keys" if visual else "_material_page_keys") or [])
     if visual and exhaustive:
-        candidates = [p for p in copied if not p.get("known_blank")]
+        # 签章候选页优先（2026-12-01）；无候选页时退回全部非空白页（旧口径）。
+        candidates = [p for p in copied if p.get("visual_candidate")] or [
+            p for p in copied if not p.get("known_blank")]
     elif requested:
         candidates = [p for p in copied if (int(p["document_id"]), int(p["page_no"])) in requested]
     else:
@@ -643,12 +662,15 @@ def _supplement_pages(criterion: dict, pages: list[dict], *, visual: bool, exhau
     # whose headings cannot yet be retrieved by a text query.
     if visual or not requested:
         candidates = candidates + [p for p in copied if (p.get("unreadable") or p.get("requires_vision")) and not p.get("known_blank")]
+    if visual:
+        # 已渲染页不重复渲染：补评轮每轮只追加尚未覆盖的候选页（2026-12-01）。
+        candidates = [p for p in candidates if not p.get("image_url")]
     # 预算上限（2026-11-19 run137 实证：大扫描标书补检被放大到数万次 OCR）。
     # 截断时材料/签章关键词页与带页级标签的页优先，其余按页序。
     if max_pages is None:
         # 2026-11-30：OCR 分支也必须有硬界（旧实现 round-1 读取故障路径把
         # 全部 unreadable 页无上限送 OCR，run137 放大风险）。
-        max_pages = config.visual_max_pages() if visual else config.supplement_ocr_max_pages()
+        max_pages = config.visual_coverage_max_pages() if visual else config.supplement_ocr_max_pages()
     if max_pages is not None and len(candidates) > max_pages:
         hints = _VISUAL_HINTS if visual else _SUPPLEMENT_HINTS
 
@@ -661,6 +683,9 @@ def _supplement_pages(criterion: dict, pages: list[dict], *, visual: bool, exhau
 
         candidates = sorted(candidates, key=_rank)[:max_pages]
     targets = {(int(p["document_id"]), int(p["page_no"])) for p in candidates}
+    if not targets and visual and any(p.get("image_url") for p in copied):
+        # 候选页已全部渲染（补评轮无新增页）：原样返回，由复核结论决定是否继续。
+        return copied
     if not targets:
         raise LLMError("自动补检没有定位到可读取的候选页")
     if visual:
@@ -1251,7 +1276,9 @@ def _assess_cell(criterion: dict, pages: list[dict], data_class: str, gateway_fa
                     supplement_rule["_visual_page_keys"] = sorted(requested_pages | textless_pages)
                 if needs_visual or requested_visual or textless_pages:
                     visual = True
-                    current_pages = _supplement_pages(supplement_rule, current_pages, visual=True)
+                    # 签章类否决项第 1 轮即按候选盖章页分批渲染（2026-12-01）；其余视觉需求维持定向页。
+                    current_pages = _supplement_pages(supplement_rule, current_pages, visual=True,
+                                                      exhaustive=needs_visual)
             elif round_no >= 2:
                 visual = requested_visual or needs_visual or any(
                     p.get("unreadable") or p.get("requires_vision") for p in current_pages)
@@ -1306,7 +1333,10 @@ def _assess_cell(criterion: dict, pages: list[dict], data_class: str, gateway_fa
                     raise LLMError("评审证据尚未解决：" + "；".join(decision.missing_evidence))
             is_visual = any(e.get("kind") == "visual" for e in decision.evidence)
             if needs_visual and not is_visual:
-                raise LLMError("签章结论缺少原页视觉核验依据")
+                # 读取类缺口：续跑模式下交补评轮继续视觉核验，不直接终结整格。
+                gap = LLMError("签章结论缺少原页视觉核验依据")
+                gap.reading_incomplete = True
+                raise gap
             basis = "visual" if is_visual else "evidence"
             if direct_subjective and not decision.evidence:
                 basis = "model"
@@ -1453,6 +1483,8 @@ def _assess_cell(criterion: dict, pages: list[dict], data_class: str, gateway_fa
             # 否则"须补读原页图像并视觉核验"的错误在第 0 轮就被折成暂定 0 分。
             reading_gap = isinstance(exc, LLMError) and exc.reading_incomplete
             previous = {"execution_attempt": execution_attempt, "error": str(exc), "round": round_no}
+            if getattr(exc, "visual_page_keys", None):
+                previous["visual_page_keys"] = [list(key) for key in exc.visual_page_keys]
             attempts.append({**previous, "state": "failed"})
             if continue_after_errors() and not preparation_step and not reading_gap:
                 exc.attempt_history = attempts
