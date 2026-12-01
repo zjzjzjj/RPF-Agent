@@ -2024,6 +2024,9 @@ def _call(gateway: Gateway, criterion: dict, pages: list[dict], *, data_class: s
                                "可用示例：" + json.dumps(required_visual_ids[:8], ensure_ascii=False))
             if (summaries is not None and not collection_only and decision.missing_evidence
                     and not criterion.get("_allow_material_recovery")
+                    # 2026-12-01（run227）：主观直评按宽口径「依据已见材料与描述计分、材料缺口只
+                    # 标注」——综合阶段不得因模型继续索取材料证据而整格失败。
+                    and not criterion.get("_subjective_direct")
                     and not (external and decision.verdict == "unverifiable"
                              and not _has_reading_obligation(decision.missing_evidence))
                     and not (price_limit and decision.verdict == "fail" and decision.confirmed_absent

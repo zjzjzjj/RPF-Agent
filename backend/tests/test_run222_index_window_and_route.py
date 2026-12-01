@@ -157,3 +157,19 @@ def test_reading_obligation_spares_direct_subjective_criteria():
     assert auto_review._reading_obligation_blocks(state, {"score_type": "subjective", "_subjective_direct": True}) is False
     assert auto_review._reading_obligation_blocks(None, {"_subjective_direct": True}) is False
     assert auto_review._reading_obligation_blocks({"unresolved_read_pages": []}, {"_subjective_direct": True}) is False
+
+
+# ---- 综合阶段：主观直评不因模型继续索取材料证据而失败（run227 实证）----
+
+def test_subjective_direct_synthesis_settles_with_missing_material_evidence():
+    class Gateway:
+        def chat_json(self, system, user, response_model, **kwargs):
+            return response_model(verdict="fail", reasoning="证书与发票未见，按已见描述计 0 分",
+                                  score=0, missing_evidence=["驻厂负责人云平台认证证书"]), None
+
+    rule = {"score_type": "subjective", "name": "维护服务机构的运维团队及人员配置情况",
+            "max_score": "6", "_subjective_direct": True}
+    result = auto_review._call(Gateway(), rule, [], data_class="synthetic", previous=None,
+                               round_no=2, use_vision=False, summaries=[{"evidence": []}])
+    assert result.missing_evidence == ["驻厂负责人云平台认证证书"]
+    assert result.score == 0
