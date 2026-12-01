@@ -79,8 +79,8 @@ def test_duplicate_members_merge_into_single_scored_person() -> None:
     decision = AutoReviewDecision(
         verdict="pass", reasoning="同一人员在简历及项目经历中重复出现", coverage_complete=True,
         facts={"person_attributes": [
-            {"name": "郑峪嘉", "years": "10"},
-            {"name": "郑 峪 嘉", "years": "10"},
+            {"name": "赵丁戊", "years": "10"},
+            {"name": "赵 丁 戊", "years": "10"},
         ]})
     score, detail, values = scoring._verified_count(
         {"score_type": "count", "max_score": "2",

@@ -311,10 +311,10 @@ def test_score_count_leader_type_gate_drops_non_ops_cases() -> None:
     crit = _leader_crit([
         {"name": "建行北京分行华为设备维保项目", "role": "leader",
          "work_proof": True, "experience_proof": True, "social_security": True,
-         "quote": "郑峪嘉 曾担任项目经理", "sanitized": "ok"},
+         "quote": "赵丁戊 曾担任项目经理", "sanitized": "ok"},
         {"name": "再保险集团核心网络系统建设", "role": "leader",
          "work_proof": True, "experience_proof": True, "social_security": True,
-         "quote": "郑峪嘉 曾担任项目经理", "sanitized": "ok"},
+         "quote": "赵丁戊 曾担任项目经理", "sanitized": "ok"},
     ])
     res = score_count(crit, crit["params"], facts)
     assert res.score == Decimal("0")
@@ -326,7 +326,7 @@ def test_score_count_leader_type_gate_drops_non_ops_cases() -> None:
          "quote": "王耘 曾担任项目负责人", "sanitized": "ok"},
         {"name": "2021年浙江中烟企务系统运维服务项目", "role": "leader",
          "work_proof": True, "experience_proof": True, "social_security": True,
-         "quote": "蒋立华 担任项目经理", "sanitized": "ok"},
+         "quote": "张甲 担任项目经理", "sanitized": "ok"},
     ])
     res2 = score_count(crit2, crit2["params"], facts)
     assert res2.score == Decimal("4")
@@ -451,7 +451,7 @@ def test_overlay_social_security_annual_report_ignored() -> None:
     pages = [
         (1, "2022年度报告 社保信息 城镇职工基本养老保险 1 人\n单位缴费基数 企业选择不公示", "ocr_img"),
     ]
-    cases = [{"person_name": "郑峪嘉", "social_security": True}]
+    cases = [{"person_name": "赵丁戊", "social_security": True}]
     _overlay_social_security(cases, pages)
     assert cases[0]["social_security"] is None  # 年报不算缴纳证明 → 无材料 → None
 
@@ -462,10 +462,10 @@ def test_overlay_social_security_per_person_list() -> None:
 
     pages = [
         (1, "序号 姓名 社会保障号码 险种 缴费情况 本单位实际缴费月数\n"
-            "1 郑峪嘉 130302196605151414 养老保险 2024年10月 2025年04月 7", "ocr"),
+            "1 赵丁 130302********1414 养老保险 2024年10月 2025年04月 7", "ocr"),
     ]
     cases = [
-        {"person_name": "郑峪嘉", "social_security": False},
+        {"person_name": "赵丁", "social_security": False},
         {"person_name": "宋宏", "social_security": True},
     ]
     _overlay_social_security(cases, pages)

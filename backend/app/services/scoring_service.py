@@ -780,7 +780,7 @@ def execute_run(
 
     # 每家投标人归一化全文：count 引文核验（回标书定位）与主观分引文闸门共用一份，
     # 只归一化一次（旧行为各处重复 normalize_no_ws，浪费且口径易漂移）。
-    # OCR 标签必须先清再归一——否则引文"项目经理：蒋立华"回不到含标签的原文。
+    # OCR 标签必须先清再归一——否则引文"项目经理：张甲"回不到含标签的原文。
     bid_norm_by_bidder: dict[int, str] = {
         bid_id: _nnw(_clean_ocr(text_by_bidder.get(bid_id) or "")) for bid_id in bidder_ids
     }
@@ -2031,7 +2031,7 @@ def _sanitize_case(
     cheat = True
     reason = "quote_too_short"
     tier: str | None = None
-    # 人员级引文可以很短（"项目经理：蒋立华"只有 8 字），放宽到 6 字。
+    # 人员级引文可以很短（"项目经理：张甲"只有 7 字），放宽到 6 字。
     # 同时检测"角色：姓名"模式——这是人员证据的典型形态。
     _person_quote = bool(re.search(r"(?:项目经理|运维负责人|主要实施|项目总监|团队成员|人员名单|身份证)[：:]", quote))
     _min_len = 6 if _person_quote else config.MIN_QUOTE_CHARS

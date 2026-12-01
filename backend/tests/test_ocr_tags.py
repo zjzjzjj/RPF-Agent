@@ -6,13 +6,13 @@ from app.parsing.ocr_tags import clean_ocr_tags
 
 
 def test_clean_ocr_tags_strips_cell_markers():
-    raw = "1 2<fcel>许灿晖<fcel>46.42<lcel>项目经理：<ucel>蒋立华<nl>第二行"
+    raw = "1 2<fcel>钱戊<fcel>46.42<lcel>项目经理：<ucel>张甲<nl>第二行"
     out = clean_ocr_tags(raw)
     assert "<fcel>" not in out and "<lcel>" not in out
     assert "<nl>" not in out and "<ucel>" not in out
-    assert "许灿晖" in out and "蒋立华" in out
+    assert "钱戊" in out and "张甲" in out
     # 标签换为空格，不粘连
-    assert "1 2 许灿晖 46.42" in out
+    assert "1 2 钱戊 46.42" in out
 
 
 def test_clean_ocr_tags_noop_on_plain_text():
