@@ -43,7 +43,7 @@
   </tr>
   {% endfor %}
 </table>
-{% if summary_rows | selectattr("incomplete") | list %}<p class="note">注：带「不完整」标注的投标人尚有未完成项；按已见材料与描述计入或技术未完成（系统原因未走完核验）的格已按当前材料定分计入总分。</p>{% endif %}
+{% if summary_rows | selectattr("incomplete") | list %}<p class="note">注：带「不完整」标注的投标人尚有未完成项；按已见材料与描述计入的格已计入总分（材料完整度见描述兜底清单）。</p>{% endif %}
 {% if run.automation %}
 <p class="note">{{ method_note }} 各项实际分值、理由及证据列于附表；仅展示本次运行实际留存的评审明细。</p>
 {% else %}

@@ -43,17 +43,6 @@ function verdictTag(item: SummaryItem) {
 }
 
 function scoreCell(item: SummaryItem, managed: boolean) {
-  if (item.auto_review?.material_review_pending?.technical) {
-    // 技术未完成（系统原因）≠ 材料缺口：判定项显示结论，计分项显示已计分值
-    return item.state === "veto" || item.state === "match" ? (
-      <Tag color="orange">{item.verdict ?? "技术未完成"}</Tag>
-    ) : (
-      <span>
-        <b>{item.final ?? "—"}</b>{" "}
-        <Tag color="orange" style={{ marginInlineStart: 4 }}>技术未完成</Tag>
-      </span>
-    );
-  }
   if (item.auto_review?.material_review_pending)
     return (
       <span>

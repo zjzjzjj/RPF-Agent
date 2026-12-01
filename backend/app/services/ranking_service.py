@@ -95,7 +95,6 @@ def compute_ranking(project_id: str, run_id: int | None = None) -> dict:
                     "veto_flag": bidder.status in ("recommend_reject", "rejected"),
                     "missing_final": [],
                     "fallback": [],
-                    "technical": [],
                 },
             )
             if (
@@ -110,7 +109,7 @@ def compute_ranking(project_id: str, run_id: int | None = None) -> dict:
                 final = settled_fallback_score(score)
             _auto_meta = (score.ai_raw_json or {}).get("auto_review") or {}
             _fallback_kind = (_auto_meta.get("fallback") or {}).get("kind")
-            from app.services.automation_service import technical_fallback as _tf, technical_fallback_kind as _tfk
+            from app.services.automation_service import technical_fallback_kind as _tfk
             _is_fallback_cell = (
                 _auto_meta.get("basis") == "fallback" and _fallback_kind != "duplicate_summary"
                 and _tfk(score) is not None
@@ -119,8 +118,6 @@ def compute_ranking(project_id: str, run_id: int | None = None) -> dict:
                 from app.services.automation_service import technical_fallback_kind
                 if technical_fallback_kind(score):
                     entry["fallback"].append(criterion_name)
-                    if _tf(score):
-                        entry["technical"].append(criterion_name)
                     if not config.full_auto_finalization_enabled():
                         # 人工模式（既有契约）：技术兜底值仅审计，不进总分/排名。
                         final = None
@@ -209,7 +206,6 @@ def compute_ranking(project_id: str, run_id: int | None = None) -> dict:
                     "tie_explanations": r.tie_explanations,
                     "missing_final": e["missing_final"],
                     "fallback": e["fallback"],
-                    "technical": e["technical"],
                     "breakdown": e["breakdown"],
                 }
             )
@@ -228,7 +224,7 @@ def compute_ranking(project_id: str, run_id: int | None = None) -> dict:
             # R4（2026-12-01）：fallback 格是终态已定分（含描述兜底），照常计入
             # 总分直接排名；只发材料完整度提示（透明审计），不抑制名次。
             if config.full_auto_finalization_enabled():
-                warnings.append("已完成自动评分，其中含按已见材料与描述计入或技术未完成的项（明细见下方提示），已计入总分排名")
+                warnings.append("已完成自动评分，其中含按已见材料与描述计入的项（材料完整度见清单），已计入总分排名")
             else:
                 warnings.append("已完成自动评分，当前结果按已核验分汇总")
         if rank_suppressed and any(row.get("reference_rank") is not None for row in out_rows):
@@ -241,19 +237,10 @@ def compute_ranking(project_id: str, run_id: int | None = None) -> dict:
                 )
             if row.get("fallback"):
                 if config.full_auto_finalization_enabled():
-                    technical_names = list(row.get("technical") or [])
-                    material_names = [n for n in row["fallback"] if n not in technical_names]
-                    if material_names:
-                        warnings.append(
-                            f"{row['bidder_name']} 有 {len(material_names)} 项按已见材料与描述计入"
-                            f"（{('、'.join(material_names[:5]))}），材料完整度见理由与报告清单"
-                        )
-                    if technical_names:
-                        warnings.append(
-                            f"{row['bidder_name']} 有 {len(technical_names)} 项技术未完成"
-                            f"（{('、'.join(technical_names[:5]))}），系统原因未走完核验，已按当前材料定分计入，"
-                            "如需完整结论请重新发起评分运行"
-                        )
+                    warnings.append(
+                        f"{row['bidder_name']} 有 {len(row['fallback'])} 项按已见材料与描述计入"
+                        f"（{('、'.join(row['fallback'][:5]))}），材料完整度见理由与报告清单"
+                    )
                 else:
                     warnings.append(
                         f"{row['bidder_name']} 有 {len(row['fallback'])} 项技术兜底"

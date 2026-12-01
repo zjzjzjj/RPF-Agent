@@ -298,8 +298,6 @@ export interface MatrixCell {
   machine_status: string | null;
   auto_review_basis?: string | null;
   auto_review_fallback_kind?: string | null;
-  /** 系统原因未走完核验（技术未完成），与材料缺口的描述兜底分开展示 */
-  auto_review_technical?: boolean | null;
   /** 轻量 payload schema_version（3=二值化；1/2=旧三态口径） */
   lightweight_schema_version?: number | null;
 }
@@ -367,14 +365,9 @@ export interface AutoReviewMetadata {
   coverage_complete?: boolean;
   material_review_pending?: {
     reason?: string;
-    reason_code?: string;
     value?: string | null;
     required_materials?: string[];
     candidate_pages?: { document_id: number; page_no: number }[];
-    /** true = 系统原因未走完核验（技术未完成），非材料缺口；展示必须用「技术未完成」措辞 */
-    technical?: boolean;
-    /** technical=true 时的对外原因说明 */
-    technical_note?: string;
   };
   attempt_history?: { round: number; state: string; error?: string }[];
   visual_evidence?: {

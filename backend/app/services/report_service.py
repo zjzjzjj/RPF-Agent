@@ -29,11 +29,9 @@ from app.errors import NotFound, ValidationFailed
 from app.services.duplicate_summary import duplicate_summary_ids
 from app.services.public_output import sanitize_public_object, sanitize_public_text
 from app.services.automation_service import (
-    TECHNICAL_REASON_CODES,
     completed_keys as automatic_completed_keys,
     progress as automation_progress,
     public_auto_review,
-    technical_public_message,
 )
 from app.services.ranking_service import compute_ranking
 from app.services.public_output import sanitize_public_object, sanitize_public_text
@@ -384,23 +382,15 @@ def _fallback_row(score, crit, bidder) -> dict | None:
         and float(score.final_score) == 0.0
     ):
         return None
-    kind = (marker or {}).get("kind") or f"zero_{zero_reason}"
-    kind_label = None
-    machine_message = _machine_message(score)
-    if (marker or {}).get("reason_code") in TECHNICAL_REASON_CODES:
-        # 技术未完成（系统原因）≠ 材料缺口：单列类型，机器说明改用对外统一口径
-        kind, kind_label = "technical_incomplete", "技术未完成"
-        machine_message = technical_public_message(marker)
     return {
         "bidder": bidder.name,
         "bidder_id": bidder.id,
         "code": crit.code,
         "criterion": crit.name,
         "final_score": str(score.final_score) if score.final_score is not None else None,
-        "kind": kind,
-        "kind_label": kind_label,
+        "kind": (marker or {}).get("kind") or f"zero_{zero_reason}",
         "basis": (marker or {}).get("basis") or zero_reason,
-        "machine_message": machine_message,
+        "machine_message": _machine_message(score),
     }
 
 
@@ -529,27 +519,16 @@ def _build_automatic_questions(run, rows: list, automation: dict, completed: set
             if key in completed and not material_pending:
                 continue
             failed = meta.get("state") == "failed"
-            # 技术未完成（系统原因）与材料缺口/描述兜底是两类：标签、动作、说明分开
-            technical_pending = bool((material_pending or {}).get("technical"))
-            if technical_pending:
-                label = "技术未完成（已按当前材料定分）"
-            elif material_pending:
-                label = "按已见材料与描述计入（含描述兜底）"
-            else:
-                label = "技术故障" if failed else "自动评审已完成"
-            action = ("查看技术原因；如需完整结论请重新发起评分运行" if technical_pending
-                      else "查看计分依据与材料完整度" if material_pending
+            label = "按已见材料与描述计入（含描述兜底）" if material_pending else "技术故障" if failed else "自动评审已完成"
+            action = ("查看计分依据与材料完整度" if material_pending
                       else "查看自动评审结果")
             question = {
-                "kind": ("technical_incomplete" if technical_pending
-                         else "material_review_pending" if material_pending
+                "kind": ("material_review_pending" if material_pending
                          else "execution_failed" if failed else "automatic_incomplete"),
-                "severity": "high" if (failed or technical_pending) else "medium",
+                "severity": "high" if failed else "medium",
                 "label": label,
                 "action": action,
-                "machine_message": (str(meta.get("calculation") or "") if technical_pending
-                                    else "已按已见材料与描述形成终态结果（材料完整度见清单）" if material_pending
-                                    else str(meta.get("error") or (score.ai_reasoning if score else "尚未产生评审记录") or "自动评审已完成")),
+                "machine_message": ("已按已见材料与描述形成终态结果（材料完整度见清单）" if material_pending else str(meta.get("error") or (score.ai_reasoning if score else "尚未产生评审记录") or "自动评审已完成")),
                 "bidder": bidder.get("name") or str(bidder["id"]),
                 "bidder_id": key[0], "score_id": score.id if score else None,
                 "code": crit.get("code"), "criterion": crit.get("name"),
@@ -688,9 +667,7 @@ def _build_report_unsafe(project_id: str, run_id: int | None = None) -> dict:
                     if (score.ai_suggested_score is not None and score.ai_revealed_at is not None)
                     else None,
                     "ai_revealed": score.ai_revealed_at is not None,
-                    "review_status": ("自动评审完成（技术未完成）" if (material_pending or {}).get("technical")
-                                      else "自动评审完成（含描述兜底）" if material_pending
-                                      else "自动评审完成" if cell_completed else
+                    "review_status": ("自动评审完成（含描述兜底）" if material_pending else "自动评审完成" if cell_completed else
                                       "评审执行失败" if (auto_review or {}).get("state") == "failed" else
                                       "自动评审未完成") if automated else REVIEW_LABELS.get(score.review_status, score.review_status),
                     "evaluator_actor": score.evaluator_actor,
@@ -1434,13 +1411,10 @@ def render_docx(report: dict) -> bytes:
                  + (f"，得 {it['final']} 分" if it["final"] is not None else "")
                  + f"。依据：{it['reason']}")
     if report.get("fallback_scores"):
-        para("材料完整度/描述兜底与技术未完成清单：以下格终态已定分并计入总分；"
-             "「描述兜底」为按已见材料与描述计入，「技术未完成」为系统原因未走完核验（已按当前材料定分），供抽查复核：")
+        para("材料完整度/描述兜底清单：以下格按已见材料与描述计入（终态已定分并计入总分），"
+             "材料缺口与描述兜底情况列示，供抽查复核：")
         for f in report["fallback_scores"]:
-            if f["kind"] == "technical_incomplete":
-                # 技术未完成（系统原因）≠ 材料缺口：说明原因与定分口径，不渲染成「未出分」
-                para(f"　· {f['bidder']}：{f['criterion']}（技术未完成；{f.get('machine_message') or '自动核验未走完'}）")
-            elif f["kind"] == "reading_incomplete":
+            if f["kind"] == "reading_incomplete":
                 # P0-3：读取故障待补读——既不是评审结论也不是材料缺失；
                 # 零未定分（2026-11-24）：按兜底暂定分计入总分待补读翻案。
                 para(f"　· {f['bidder']}：{f['criterion']}（读取故障，"

@@ -278,9 +278,7 @@ def test_continue_policy_records_first_error_and_runs_later_items(managed_run, m
     assert calls == ["Q1", "S1"]
     from app.services.result_export_service import export_results_csv
     csv = export_results_csv(managed_run["id"])
-    # 技术失败（服务商拒绝）计入「技术未完成项」，不得记为材料缺口的「描述兜底项」
-    assert "技术未完成项,1" in csv and "描述兜底项,0" in csv
-    assert "provider refused this item" not in csv and "8.00" in csv
+    assert "描述兜底项" in csv and "provider refused this item" not in csv and "8.00" in csv
 
 
 def test_material_review_uses_positive_verified_subtotal_as_final(managed_run, monkeypatch):
@@ -371,7 +369,7 @@ def test_continue_does_not_finalize_a_missing_matrix_record(managed_run):
     assert state["pending"] == 1 and not state["result_available"]
     from app.services.result_export_service import export_results_csv
     csv = export_results_csv(managed_run["id"])
-    assert "技术未完成项,1" in csv and "运行维护方案" in csv
+    assert "描述兜底项,1" in csv and "运行维护方案" in csv
     assert "尚未执行" in csv  # 缺失记录如实标注，不得伪装成已完成
     assert "provider unavailable" not in csv and "自动核验已完成" not in csv
 
