@@ -2511,6 +2511,17 @@ def _restore_packed_synthesis_groups(packed, originals):
     return groups
 
 
+def _reading_obligation_blocks(material_state: dict | None, criterion: dict) -> bool:
+    """未完成读取的原页是否阻止综合结项。
+
+    主观直评条目按设计「依据已审材料定分、记录读取缺口」；因上下文超限改走分批时同样适用，
+    否则整本的不可读页会让整格成为读取类技术失败（run226 实证）。其余条目保持原口径。
+    """
+    if not material_state or not material_state.get("unresolved_read_pages"):
+        return False
+    return not criterion.get("_subjective_direct")
+
+
 def synthesis_decision(gateway, criterion, pages, *, data_class, previous,
                        round_no, use_vision, summaries, decisions, material_state=None):
     """Verify all groups before replacing repeated quotes with ledger references.
@@ -2525,7 +2536,7 @@ def synthesis_decision(gateway, criterion, pages, *, data_class, previous,
     from app.services.review_collections import CollectionCheckpoint
     from app.services.review_activity import report
 
-    if material_state and material_state.get("unresolved_read_pages"):
+    if _reading_obligation_blocks(material_state, criterion):
         # A known source-reading obligation belongs to the outer OCR/visual
         # recovery round. Spending semantic/JSON retries here marked the round
         # exhausted before the remaining visual recovery could ever run.

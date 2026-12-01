@@ -142,3 +142,18 @@ def test_team_certificate_pages_gating():
     pages = [_doc_page(99, "项目团队人员情况表 姓名 上岗证书")]
     assert auto_review._team_certificate_pages({**TEAM_CRIT, "name": "项目负责人"}, pages) == []
     assert auto_review._team_certificate_pages({**TEAM_CRIT, "description": "团队配置齐全得4分"}, pages) == []
+
+
+# ---- 综合阶段的读取义务检查：主观直评条目不因整本不可读页失败（run226 实证）----
+
+def test_reading_obligation_blocks_non_direct_criteria():
+    state = {"unresolved_read_pages": [{"document_id": 1, "page_no": 3}]}
+    assert auto_review._reading_obligation_blocks(state, {"score_type": "veto"}) is True
+    assert auto_review._reading_obligation_blocks(state, {"score_type": "subjective"}) is True
+
+
+def test_reading_obligation_spares_direct_subjective_criteria():
+    state = {"unresolved_read_pages": [{"document_id": 1, "page_no": 3}]}
+    assert auto_review._reading_obligation_blocks(state, {"score_type": "subjective", "_subjective_direct": True}) is False
+    assert auto_review._reading_obligation_blocks(None, {"_subjective_direct": True}) is False
+    assert auto_review._reading_obligation_blocks({"unresolved_read_pages": []}, {"_subjective_direct": True}) is False
