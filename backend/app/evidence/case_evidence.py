@@ -288,7 +288,9 @@ def _extend_until_boundary(pages: list[PageRec], start: int, max_pages: int) -> 
 # 索引页页型判据：含"索引/详细评审/评审索引"字样，或本身就是"见投标文件（X-Y）页"
 # 指针表（run77 实证：真实索引行页 p26 只有"见投标文件（342-344）页"，无"索引"字样——
 # 旧门只认前三词会整页跳过）。
-_RE_INDEX_GATE = re.compile(r"索引|详细评审|评审索引|见投标文件")
+# 2026-12-01（run222 北京云锦索引页）：PDF 文本层常在汉字间插入空格（"见 投 标 文 件"），
+# 门判据须容忍字间空白，否则整页索引被跳过、指针无从收集。
+_RE_INDEX_GATE = re.compile(r"索引|详细评审|评审索引|见\s*投\s*标\s*文\s*件")
 
 
 def _re_index_range_kw(kw: str) -> re.Pattern:
@@ -371,6 +373,62 @@ def _is_title_page(text: str) -> bool:
     return len((text or "").strip()) < 300
 
 
+_REVERSED_POINTER_MAX_SPAN = 40
+
+
+def _repair_reversed_pointer(start: int, end: int, max_span: int = _REVERSED_POINTER_MAX_SPAN) -> int | None:
+    """索引指针区间反向的笔误修复（2026-12-01 run222 实证：投标人索引写「（269-173）页」）。
+
+    结束页小于起始页时，取不小于起始页、且末两位（末位数字的区间取末一位）与笔误一致的最近页号；
+    修复后跨度超过 max_span 视为不可可靠修复，返回 None（不猜）。区间正常则原样返回结束页。
+    """
+    if end >= start:
+        return end
+    if end <= 0:
+        return None
+    mod = 100 if end >= 10 else 10
+    repaired = start + ((end - start) % mod)
+    if repaired - start > max_span:
+        return None
+    return repaired
+
+
+def collect_index_pointer_ranges(
+    pages: list[PageRec], keywords: list[str], *, line_window: int = 3,
+) -> list[tuple[int, int]]:
+    """收集索引页上与任一关键词关联的页码指针（物理页区间，去重保序）。
+
+    每个索引页、每个关键词只取最近的一条指针（与 resolve_index_pages 同一防抢配口径），
+    反向笔误经 _repair_reversed_pointer 修复。供直评材料补入指针窗口页；不替代 resolve。
+    """
+    ranges: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for p in pages:
+        t = p.text or ""
+        if not _RE_INDEX_GATE.search(t):
+            continue
+        printed_here = _printed_page(t)
+        offset = (p.page_no - printed_here) if printed_here else 0
+        for keyword in keywords:
+            kw = (keyword or "").strip()
+            if not kw or kw not in t:
+                continue
+            cands = _pointer_candidates(t, kw, line_window)
+            if not cands:
+                continue
+            _kind, _dist, _order, (printed_start, printed_end) = cands[0]
+            end_fixed = _repair_reversed_pointer(printed_start, printed_end)
+            if end_fixed is None:
+                continue
+            start, end = printed_start + offset, end_fixed + offset
+            if start <= 0 or end < start:
+                continue
+            if (start, end) not in seen:
+                seen.add((start, end))
+                ranges.append((start, end))
+    return ranges
+
+
 def resolve_index_pages(
     pages: list[PageRec], keyword: str, *, line_window: int = 0,
     extend: bool = False, extend_max_pages: int = 15,
@@ -395,6 +453,9 @@ def resolve_index_pages(
         if not cands:
             continue
         kind, dist, _order, (printed_start, printed_end) = cands[0]
+        printed_end = _repair_reversed_pointer(printed_start, printed_end)
+        if printed_end is None:
+            continue
         printed_here = _printed_page(t)
         offset = (p.page_no - printed_here) if printed_here else 0
         start, end = printed_start + offset, printed_end + offset

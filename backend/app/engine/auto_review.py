@@ -295,6 +295,40 @@ def select_candidate_pages(criterion: dict, pages: list[dict], max_pages: int = 
     return [p for i, p in indexed if i in chosen]
 
 
+_CRITERION_SUBJECT_RE = re.compile(r"([一-龥]{2,8}负责人)具有")
+
+
+def _index_window_pages(criterion: dict, pages: list[dict], *, max_pages: int = 16) -> list[dict]:
+    """直评材料的索引指针窗口页（2026-12-01 run222 实证）。
+
+    投标文件的详细评审索引页写「<评分项> …见投标文件（X-Y）页」，指针指向的正文页是该项的
+    真实依据；直评只按关键词选页时常漏掉这些页（北京云锦「系统维护服务方案」因此得 0 分）。
+    关键词 = 评分项名称、名称括号前的主名、描述中「X负责人具有」的主体名；按文档分别收集
+    指针区间并集，窗口页按页序封顶 max_pages。
+    """
+    from app.evidence.case_evidence import PageRec, collect_index_pointer_ranges
+
+    name = str(criterion.get("name") or "").strip()
+    keywords = [name, re.split(r"[（(]", name)[0].strip() if name else ""]
+    keywords += _CRITERION_SUBJECT_RE.findall(str(criterion.get("description") or ""))
+    keywords = list(dict.fromkeys(k for k in keywords if k and len(k) >= 2))
+    if not keywords:
+        return []
+    by_doc: dict[int, list[dict]] = {}
+    for page in pages:
+        by_doc.setdefault(int(page.get("document_id") or 0), []).append(page)
+    picked: list[dict] = []
+    for doc_pages in by_doc.values():
+        recs = [PageRec(int(p["page_no"]), str(p.get("text") or ""), str(p.get("source") or "text"))
+                for p in doc_pages]
+        wanted = {n for start, end in collect_index_pointer_ranges(recs, keywords)
+                  for n in range(start, end + 1)}
+        picked.extend(p for p in doc_pages
+                      if int(p["page_no"]) in wanted and not p.get("known_blank"))
+    picked.sort(key=lambda page: (_page_key(page)[0], _page_key(page)[1]))
+    return picked[:max_pages]
+
+
 def direct_subjective_pages(criterion: dict, pages: list[dict], *,
                             max_pages: int | None = None,
                             max_chars: int = 24_000) -> list[dict]:
@@ -304,6 +338,8 @@ def direct_subjective_pages(criterion: dict, pages: list[dict], *,
     synthesis.  It selects the pages that best match the frozen rule, trims each
     page to a bounded fragment and returns a single batch.  Page ids and hashes
     are preserved so citations that the model still supplies can be verified.
+    Index-pointer window pages (the bidder's own「见投标文件（X-Y）页」targets) are
+    included first and do not consume the keyword-selection quota.
     """
     parsed = parse_subitems(criterion.get("description"), criterion.get("max_score"))
     if max_pages is not None:
@@ -314,6 +350,13 @@ def direct_subjective_pages(criterion: dict, pages: list[dict], *,
         limit = 6
     selected_keys = set()
     selected = []
+    window = _index_window_pages(criterion, pages)
+    for page in window:
+        key = _page_key(page)
+        if key not in selected_keys:
+            selected_keys.add(key)
+            selected.append(page)
+    quota = limit + len(selected)
     if parsed:
         for name, _cap in parsed:
             for page in select_candidate_pages({"name": name}, pages, max_pages=2):
@@ -326,11 +369,11 @@ def direct_subjective_pages(criterion: dict, pages: list[dict], *,
         if key not in selected_keys:
             selected_keys.add(key)
             selected.append(page)
-        if len(selected) >= limit:
+        if len(selected) >= quota:
             break
     if not selected:
         selected = pages[:limit]
-    selected = sorted(selected, key=lambda page: (_page_key(page)[0], _page_key(page)[1]))[:limit]
+    selected = sorted(selected, key=lambda page: (_page_key(page)[0], _page_key(page)[1]))[:quota]
     budget = max(1_500, min(6_000, max_chars // max(1, len(selected))))
     return [{**page, "text": str(page.get("text") or "")[:budget]} for page in selected]
 

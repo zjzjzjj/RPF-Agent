@@ -89,6 +89,9 @@ _PERSON_SUBJECT_KW = re.compile(
     r"项目负责人|项目经理|负责人|拟派负责人|项目总监|技术负责人"
     r"|团队成员|驻场人员|人员名单|拟派人员|技术人员|维护保养服务团队"
 )
+# 2026-12-01（run222 驻厂负责人/项目技术负责人）：「X负责人具有…证书…」是**一人**的资格分档
+# （证书门槛 + 年限）。确定性统计按团队成员逐人相加且不核验证书门槛，不得路由。
+_SINGLE_PERSON_CERT_TIERS_RE = re.compile(r"负责人具有[^。；]{0,90}?证书")
 
 
 def _rule_text(criterion: dict) -> str:
@@ -136,6 +139,11 @@ def build_objective_plan(criterion: dict) -> ObjectivePlan | None:
     name = str(criterion.get("name") or "")
     params = dict(criterion.get("params") or {})
     expanded = f"{name}\n{text}"
+
+    # 单人证书门槛 + 年限分档的主观格：交 LLM 按原文逐档判定（不走逐人相加的确定性统计）。
+    if (score_type == "subjective" and _SINGLE_PERSON_CERT_TIERS_RE.search(expanded)
+            and len(_RE_YEARS_MIN.findall(text)) >= 2):
+        return None
 
     # 人员级证书（拟派负责人/工程师的 ITIL、PMP 等）：从人员情况表的上岗证书
     # 列确定性计数，按规则文本点名的证书族匹配；不再依赖模型逐案例产 facts
