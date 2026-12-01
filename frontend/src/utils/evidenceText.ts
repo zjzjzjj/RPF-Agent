@@ -77,6 +77,7 @@ export function evidenceCellLabel(
 }
 
 export function automaticEvidenceCellLabel(metadata?: AutoReviewMetadata | null): string {
+  if (metadata?.material_review_pending?.technical) return "技术未完成（依据见评审记录）";
   if (metadata?.material_review_pending) return "含描述兜底（依据见评审记录）";
   if (metadata?.visual_evidence?.length) return `原页视觉核验 ${metadata.visual_evidence.length} 页`;
   if (metadata?.basis === "external") return "外部事实证据边界";
@@ -87,6 +88,7 @@ export function automaticEvidenceCellLabel(metadata?: AutoReviewMetadata | null)
 }
 
 export function automaticEvidenceEmptyText(metadata?: AutoReviewMetadata | null): string {
+  if (metadata?.material_review_pending?.technical) return "本项自动核验因系统原因未走完，已按当前材料定分（原因见评审记录）。";
   if (metadata?.material_review_pending) return "自动核验记录及依据已生成。";
   if (metadata?.visual_evidence?.length) return "本项采用原页视觉证据，观察记录和页图见上方。";
   if (metadata?.basis === "external") return "本项已明确外部事实的证据边界，现有材料无法证实。";

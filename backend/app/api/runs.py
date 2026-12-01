@@ -13,6 +13,7 @@ from app.errors import NotFound
 from app.services import audit_service, scoring_service
 from app.services.ranking_service import compute_ranking
 from app.services.automation_service import progress as automation_progress
+from app.services.automation_service import technical_fallback as _technical_fallback
 
 router = APIRouter(tags=["runs"])
 
@@ -74,6 +75,8 @@ class MatrixCell(BaseModel):
     machine_status: str | None
     auto_review_basis: str | None = None
     auto_review_fallback_kind: str | None = None
+    # 技术未完成（系统原因未走完核验）：与材料缺口的描述兜底分开展示
+    auto_review_technical: bool = False
     # 轻量 payload 的 schema_version（3=二值化否决点筛查；1/2=旧三态显示口径）
     lightweight_schema_version: int | None = None
 
@@ -290,6 +293,7 @@ def run_matrix(run_id: int) -> dict:
             machine_status=score.machine_status,
             auto_review_basis=auto_review.get("basis"),
             auto_review_fallback_kind=(auto_review.get("fallback") or {}).get("kind"),
+            auto_review_technical=_technical_fallback(score),
             lightweight_schema_version=_light_schema_version(score),
         )
     return {

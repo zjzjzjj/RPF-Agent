@@ -32,12 +32,14 @@ def export_results_csv(run_id: int) -> str:
             select(ScoreRecord).where(ScoreRecord.run_id == run_id)
         ).scalars()}
         valid = completed_keys(run_id)
-        from app.services.automation_service import technical_fallback_kind as _tfk
-        fallback_n = sum(1 for r in records.values() if _tfk(r))
+        from app.services.automation_service import technical_fallback as _tf, technical_fallback_kind as _tfk
+        # 技术未完成（系统原因）与描述兜底（材料缺口）分开计数，不得混成「描述兜底项」
+        technical_n = sum(1 for r in records.values() if _tf(r))
+        fallback_n = sum(1 for r in records.values() if _tfk(r) and not _tf(r))
         output = io.StringIO(newline="")
         writer = csv.writer(output)
         writer.writerow(["评分运行", run_id, "运行状态", run.status, "已评分项", state["completed"],
-                         "描述兜底项", fallback_n, "故障项", state["failed"],
+                         "描述兜底项", fallback_n, "技术未完成项", technical_n, "故障项", state["failed"],
                          "未执行项", state["remaining"] - state["failed"]])
         writer.writerow(["说明", "合计为已评分小计。描述兜底与材料完整度详情见下表。"])
         writer.writerow([])

@@ -435,8 +435,14 @@ def _build_item(
             labels = LIGHTWEIGHT_VERDICT_LABELS
         else:
             labels = MACHINE_VERDICT_LABELS
-        verdict = ("已核验（含描述兜底）" if (auto_review_out or {}).get("material_review_pending")
-                   else labels.get(score.machine_status, score.machine_status))
+        fallback_review = (auto_review_out or {}).get("material_review_pending")
+        if fallback_review and fallback_review.get("technical"):
+            # 技术未完成：未见否决依据按通过计入，不得写成「已核验（含描述兜底）」
+            verdict = "技术未完成（未见否决依据，按通过计入）"
+        elif fallback_review:
+            verdict = "已核验（含描述兜底）"
+        else:
+            verdict = labels.get(score.machine_status, score.machine_status)
 
     cit_out = [
         {

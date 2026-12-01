@@ -22,13 +22,15 @@ export default function AutoReviewDetails({ metadata }: { metadata?: AutoReviewM
   const rejectQuotes = metadata.lightweight?.reject_quotes ?? [];
   const pending = metadata.material_review_pending;
   const pendingPages = pending?.candidate_pages ?? [];
+  // 技术未完成（系统原因未走完核验）与材料缺口的描述兜底是两类，文案与配色分开
+  const technical = Boolean(pending?.technical);
 
   return (
     <Card size="small" title="自动评审记录" style={{ marginBottom: 12 }}>
       <Space direction="vertical" size={8} style={{ width: "100%" }}>
         <Space wrap>
-          <Tag color={pending ? "orange" : metadata.state === "completed" ? "green" : "red"}>
-            {metadata.state === "completed" ? "自动核验已完成" : "自动评审已完成"}
+          <Tag color={technical ? "red" : pending ? "orange" : metadata.state === "completed" ? "green" : "red"}>
+            {technical ? "技术未完成" : metadata.state === "completed" ? "自动核验已完成" : "自动评审已完成"}
           </Tag>
           {metadata.basis && <Tag>{BASIS_LABEL[metadata.basis] ?? metadata.basis}</Tag>}
           {metadata.attempts != null && <Typography.Text type="secondary">共评审 {metadata.attempts} 轮</Typography.Text>}
@@ -38,15 +40,28 @@ export default function AutoReviewDetails({ metadata }: { metadata?: AutoReviewM
           <Alert
             type="warning"
             showIcon
-            message="材料完整度与描述兜底（终态已定分）"
+            message={technical ? "自动核验技术未完成（已按当前材料定分）" : "材料完整度与描述兜底（终态已定分）"}
             description={
-              <Space direction="vertical" size={4}>
-                {pending.required_materials?.length ? <span>所需材料/线索：{pending.required_materials.join("、")}</span> : null}
-                {pending.value != null && <span>按已见材料与描述计 {pending.value} 分</span>}
-                {pendingPages.length > 0 && (
-                  <span>相关原页 {pendingPages.map((page) => `文件 #${page.document_id} 第 ${page.page_no} 页`).join("、")}</span>
-                )}
-              </Space>
+              technical ? (
+                <Space direction="vertical" size={4}>
+                  <span>技术原因：{pending.technical_note ?? "自动核验未走完全部核验步骤"}</span>
+                  {pending.value != null
+                    ? <span>按当前材料计 {pending.value} 分</span>
+                    : <span>未见确定性否决依据，按通过计入</span>}
+                  <span>本项未经完整核验；如需完整结论，请重新发起评分运行。</span>
+                  {pendingPages.length > 0 && (
+                    <span>相关原页 {pendingPages.map((page) => `文件 #${page.document_id} 第 ${page.page_no} 页`).join("、")}</span>
+                  )}
+                </Space>
+              ) : (
+                <Space direction="vertical" size={4}>
+                  {pending.required_materials?.length ? <span>所需材料/线索：{pending.required_materials.join("、")}</span> : null}
+                  {pending.value != null && <span>按已见材料与描述计 {pending.value} 分</span>}
+                  {pendingPages.length > 0 && (
+                    <span>相关原页 {pendingPages.map((page) => `文件 #${page.document_id} 第 ${page.page_no} 页`).join("、")}</span>
+                  )}
+                </Space>
+              )
             }
           />
         )}

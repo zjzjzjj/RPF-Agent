@@ -159,9 +159,14 @@
           {% for v in item.auto_review.visual_evidence or [] %}<div class="quote">页图证据：文件 #{{ v.document_id }} 第 {{ v.page_no }} 页：{{ v.observation }}</div>{% endfor %}
           {% if item.auto_review.material_review_pending %}
             {% set review = item.auto_review.material_review_pending %}
-            <div class="warn tag">自动核验已完成</div>
-            {% if review.required_materials %}<div>自动核验范围 {{ review.required_materials | join("、") }}</div>{% endif %}
-            {% if review.value is defined and review.value is not none %}<div>已核实小计 {{ review.value }} 分</div>{% endif %}
+            {% if review.technical %}
+              <div class="bad tag">技术未完成（已按当前材料定分）</div>
+              <div>技术原因：{{ review.technical_note }}</div>
+            {% else %}
+              <div class="warn tag">自动核验已完成</div>
+              {% if review.required_materials %}<div>自动核验范围 {{ review.required_materials | join("、") }}</div>{% endif %}
+              {% if review.value is defined and review.value is not none %}<div>已核实小计 {{ review.value }} 分</div>{% endif %}
+            {% endif %}
             {% for page in review.candidate_pages or [] %}<div class="muted">候选原页 文件 #{{ page.document_id }} 第 {{ page.page_no }} 页</div>{% endfor %}
           {% elif item.auto_review.error %}<div class="bad tag">技术故障：{{ item.auto_review.error }}</div>{% endif %}
         {% endif %}
@@ -236,10 +241,10 @@
 {% endif %}
 
 {% if fallback_scores %}
-<h2>三（附）、材料完整度/描述兜底清单</h2>
+<h2>三（附）、材料完整度/描述兜底与技术未完成清单</h2>
 <div class="notice" style="background:#fff7e6;border-color:#ffd591">
   {% if run.automation %}
-  以下记录为按<b>已见材料与描述计入</b>的评分格（终态已定分并计入总分），材料缺口与描述兜底情况逐条列示，供抽查复核。
+  以下记录为终态已定分并计入总分的评分格：「描述兜底」指按<b>已见材料与描述计入</b>，「技术未完成」指系统原因未走完核验、已按当前材料定分（原因见上方各项），逐条列示，供抽查复核。
   {% else %}
   以下格的分数按<b>已见材料与描述计入</b>（描述兜底）或「未见相关材料与描述」的终态 0 分——
   已计入总分，材料缺口逐条列示，供抽查复核。
@@ -252,7 +257,7 @@
     <td>{{ f.bidder }}</td>
     <td>{{ f.code }} {{ f.criterion }}</td>
     <td>{{ f.final_score }}</td>
-    <td>{{ f.kind }}</td>
+    <td>{{ f.kind_label or f.kind }}</td>
     <td class="muted">{{ f.machine_message }}</td>
   </tr>
   {% endfor %}

@@ -132,6 +132,20 @@ def get_score(score_id: int) -> ScoreOut:
     return out
 
 
+def _public_technical_warnings(row: ScoreRecord, warnings):
+    """技术未完成格的工作台 warnings 统一为对外口径（历史行保留旧措辞，读取时改写，不回写库）。"""
+    from app.services.automation_service import technical_fallback, technical_public_message
+
+    if not warnings or not technical_fallback(row):
+        return warnings
+    fallback = ((row.ai_raw_json or {}).get("auto_review") or {}).get("fallback") or {}
+    return [
+        {**w, "message": technical_public_message(fallback)}
+        if isinstance(w, dict) and w.get("fallback_score") else w
+        for w in warnings
+    ]
+
+
 def _attach_context(out: ScoreOut, row: ScoreRecord) -> None:
     """补上工作台展示所需的评分项/投标人信息（只读）。"""
     from sqlalchemy import select
@@ -142,6 +156,7 @@ def _attach_context(out: ScoreOut, row: ScoreRecord) -> None:
         if _managed_score(s, row):
             from app.services.automation_service import public_auto_review
             out.auto_review = public_auto_review(row)
+            out.warnings_json = _public_technical_warnings(row, out.warnings_json)
         crit = s.get(Criterion, row.criterion_id)
         bidder = s.get(Bidder, row.bidder_id)
         if crit is not None:
@@ -175,6 +190,7 @@ def reveal_score(score_id: int, body: RevealBody, actor: str = Depends(get_actor
             out = ScoreOut.model_validate(row)
             from app.services.automation_service import public_auto_review
             out.auto_review = public_auto_review(row)
+            out.warnings_json = _public_technical_warnings(row, out.warnings_json)
             return out
         if row.ai_revealed_at is not None:
             s.expunge(row)

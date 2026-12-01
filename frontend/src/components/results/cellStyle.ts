@@ -20,6 +20,17 @@ export function cellStyle(cell: MatrixCell | undefined, managed = false): { bg: 
     return { bg: "#f6ffed", label: "通过", tip };
   }
   if (managed && cell.auto_review_basis === "fallback") {
+    // 技术未完成（系统原因未走完核验）≠ 材料缺口：单独配色与文案，不冠以「已核验（含描述兜底）」
+    if (cell.auto_review_technical) {
+      const judge = cell.score_type === "veto" || cell.score_type === "match";
+      return {
+        bg: "#fff7e6",
+        label: judge ? "技术未完成" : cell.final_score != null ? `${cell.final_score}` : "技术未完成",
+        tip: judge
+          ? "自动核验因系统原因未走完（依据见理由抽屉）；未见确定性否决依据，按通过计入。如需完整结论请重新发起评分运行"
+          : `自动核验因系统原因未走完（依据见理由抽屉）；已按当前材料计 ${cell.final_score ?? 0} 分。如需完整结论请重新发起评分运行`,
+      };
+    }
     // R4（2026-12-01）：fallback 格是**终态已定分**——按已见材料/描述计入，
     // 材料完整度标注见理由抽屉（不再有暂定/待复核态）。
     if (cell.auto_review_fallback_kind === "duplicate_summary" || cell.machine_status === "not_deeply_reviewed")

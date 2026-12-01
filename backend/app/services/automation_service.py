@@ -31,6 +31,19 @@ TECHNICAL_FALLBACK_KINDS = frozenset({
     "sample_volume_unverified", "value_extraction_unresolved", "provisional_zero",
     "provisional_conclusion", "min_level_floor", "execution_failed",
 })
+# 技术原因（系统侧未走完核验）的 reason_code。与材料缺口/描述兜底（presence_unverified、
+# value_extraction_unresolved、无 reason_code 的材料兜底）区分：技术格对外必须标「技术未完成」，
+# 不得冠以「材料完整度与描述兜底」——二者都是终态已定分，但含义完全不同。
+TECHNICAL_REASON_CODES = frozenset({
+    "evidence_binding", "reading_incomplete", "model_output_incomplete", "execution_incomplete",
+})
+# 对外原因说明按 reason_code 固定映射，不回显历史落库的 technical_note（旧措辞含「技术故障」）。
+_TECHNICAL_PUBLIC_NOTE = {
+    "evidence_binding": "证据绑定未闭合（引用校验未通过）",
+    "reading_incomplete": "原页读取未完成（已尝试视觉/OCR 补读）",
+    "model_output_incomplete": "模型输出不完整（重新核验未通过）",
+    "execution_incomplete": "自动核验执行中断，未走完全部核验步骤",
+}
 
 
 def _json(value):
@@ -200,6 +213,23 @@ def technical_fallback_kind(score: ScoreRecord | None) -> str | None:
     return None
 
 
+def technical_fallback(score: ScoreRecord | None) -> bool:
+    """fallback 格是否为系统技术原因未走完核验（而非材料缺口）。"""
+    if not technical_fallback_kind(score):
+        return False
+    fallback = ((score.ai_raw_json or {}).get("auto_review") or {}).get("fallback") or {}
+    return fallback.get("reason_code") in TECHNICAL_REASON_CODES
+
+
+def technical_public_message(fallback: dict) -> str:
+    """技术未完成格的对外说明：理由抽屉、计分复算、报告机器说明共用同一口径。"""
+    note = _TECHNICAL_PUBLIC_NOTE.get(str(fallback.get("reason_code") or ""), "自动核验未走完")
+    if str(fallback.get("score_type") or "") in ("veto", "match"):
+        return f"{note}；未见确定性否决依据，按通过计入"
+    value = fallback.get("value")
+    return f"{note}；按当前材料计 {value if value is not None else 0} 分"
+
+
 def provisional_fallback(score: ScoreRecord | None) -> dict | None:
     """已退役（R4，2026-12-01）：「暂定格」概念取消，恒返回 None。
 
@@ -242,12 +272,19 @@ def public_auto_review(score: ScoreRecord | None) -> dict | None:
     if technical_fallback_kind(score):
         # R4（2026-12-01）：fallback 格是终态已定分——透出材料完整度/描述
         # 兜底信息（缺什么/线索页），供理由抽屉与材料完整度清单展示。
-        result["material_review_pending"] = {
+        # technical=True：系统原因未走完核验（非材料缺口），展示端必须改用「技术未完成」措辞。
+        pending = {
             key: clean(fallback[key]) for key in (
                 "reason_code", "reason", "value", "value_role",
                 "required_materials", "candidate_pages", "terminal",
             ) if key in fallback
         }
+        pending["technical"] = fallback.get("reason_code") in TECHNICAL_REASON_CODES
+        if pending["technical"]:
+            pending["technical_note"] = _TECHNICAL_PUBLIC_NOTE[fallback["reason_code"]]
+            # 计分复算不沿用「按已见材料与描述计 X 分」（那是材料缺口的口径）
+            result["calculation"] = technical_public_message(fallback)
+        result["material_review_pending"] = pending
     result["visual_evidence"] = [
         {key: clean(item[key]) for key in (
             "document_id", "page_no", "observation", "quote", "sha256", "image_sha256",
