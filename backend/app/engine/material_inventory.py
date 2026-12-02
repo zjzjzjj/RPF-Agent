@@ -39,6 +39,8 @@ class ContractRecord:
     materials_state: dict[str, bool | None] = field(default_factory=dict)
     # 图上/文本所见项目类型原词（"运维""系统集成"…，只转述不归类）——类型闸输入
     project_type: str | None = None
+    # 案例行/叙述项原文（含采购方、产品内容描述）——「所投产品…同类项目」类型闸输入
+    context: str = ""
     # VL 人员归属/人员材料（2026-11-25 翻案通道收口）：person_names=材料上出现的
     # 评分人员姓名并集；person_states 四键三态（work_proof/experience_proof/
     # social_security/cert_proof），只升不降（VL True 可翻案）
@@ -301,6 +303,64 @@ def _contract_name_overlap(left: str, right: str) -> bool:
     return difflib.SequenceMatcher(None, a, b).ratio() >= 0.6
 
 
+# 叙述式业绩清单（2026-12-02 测试8 厦门 p50「近三年来完成或正在履行的重大合同情况」）：
+#   1、2023 年气相色谱离子迁移谱联用仪更新项目，甲方：山东中烟青岛卷烟厂，
+#      合同金额：189 万，履行情况：已交货安装调试。
+# 投标人情况表的标准字段，逐条「序号、项目名，甲方：…，合同金额：…万」是结构化
+# 自述业绩（宽口径：描述即给分，见 objective_fastpath._score_contracts 材料政策）。
+# PDF 折行/表格标签列会把「甲方：山东中烟青岛卷\n烟厂」「合同金\n额：1050 万」
+# 拆行、在金额前插标签词——先拍平空白再解析（句号是唯一条目边界）。
+_RE_NARRATIVE_CASE = re.compile(
+    r"(?:^|。)[^\d]{0,24}?(\d{1,2})、"
+    r"([^，,；;。]{4,50}?)(?:项目|合同)"
+    r"[，,](?:甲方|买方|采购方|需方|发包人|采购单位)："
+    r"([^，,；;。]{2,30})"
+    r"[^。]{0,40}?合同金额：[^\d]{0,16}([0-9][0-9.,]*)\s*(万元|万|元)"
+)
+_RE_NARRATIVE_YEAR = re.compile(r"(20\d{2})\s*年")
+
+
+def _contracts_from_narrative(pages: list[dict]) -> list[ContractRecord]:
+    """叙述式重大合同清单 → 合同记录（source=narrative）。
+
+    只认「序号、项目名 + 甲方/采购方： + 合同金额：N万」的逐条清单形态——
+    结构化字段是投标人的明确业绩主张；单句提到的金额不收（防技术方案里的
+    价格示例）。金额/时间门槛由评分侧统一执行。
+    """
+    records: list[ContractRecord] = []
+    for page in pages:
+        text = str(page.get("text") or "")
+        if "合同金额" not in text and "合同金" not in text:
+            continue
+        number = int(page.get("page_no") or 0)
+        flat = re.sub(r"[\s　]+", "", text)
+        for m in _RE_NARRATIVE_CASE.finditer(flat):
+            project = m.group(2).strip()
+            buyer = m.group(3).strip()
+            try:
+                amount = Decimal(str(m.group(4).replace(",", "")))
+            except Exception:  # noqa: BLE001
+                continue
+            unit = m.group(5)
+            if unit.startswith("万"):
+                amount = amount * Decimal(10_000)
+            if amount <= 0:
+                continue
+            year_m = _RE_NARRATIVE_YEAR.search(project) or _RE_NARRATIVE_YEAR.search(
+                flat[max(0, m.start() - 40): m.start() + 120]
+            )
+            signed = f"{year_m.group(1)}-01-01" if year_m else None
+            records.append(ContractRecord(
+                name=f"{project}（甲方：{buyer}）",
+                amount_yuan=amount,
+                signed_date=signed,
+                pages=[number],
+                source="narrative",
+                context=m.group(0).strip(),
+            ))
+    return records
+
+
 def _apply_heading_material_states(blocks: list, pages: list[PageRec]) -> None:
     """Bind explicit case subheadings even when page image statistics are unavailable."""
     by_no = {page.page_no: page for page in pages}
@@ -450,6 +510,7 @@ def _contracts_from_case_table(pages: list[dict], pdf_path: str | None) -> list[
             signed_date=str(case.get("sign_date") or "") or None,
             pages=sorted(set(pages_found)), materials=materials,
             materials_state=materials_state, source="table",
+            context=str(case.get("row_raw") or ""),
         ))
     return out
 
@@ -830,7 +891,33 @@ def _certs_from_pages(pages: list[dict]) -> list[CertRecord]:
             r"资质类别及等级|资质证书|认证机构|评估证书|成熟度|评估机构|CMMI|CSMM",
             text,
         ))
+        # 章节标题式证书页（2026-12-02 测试8 执锐 p35 实证）：「5.3、职业健康
+        # 安全管理体系认证证」标题 + 证书扫描图（无文字层）——标题即投标人的
+        # 明确出示（宽口径：描述即给分）。只认短页上的编号小节标题；要求句
+        # （"投标人应提供ISO9001认证证书"）与索引/评审表不在此列。
         if not cert_context:
+            head_names = []
+            if len(text.strip()) < 400 and not re.search(
+                    r"应|须|提供|不得|要求|评分|评审|【", text):
+                for line in text.splitlines()[:6]:
+                    hm = re.match(
+                        r"^\s*\d+(?:\.\d+)*\s*[、.．]\s*"
+                        r"([^\n。；]{2,40}?(?:认证证[书]?|资质证[书]?))\s*$",
+                        line.strip(),
+                    )
+                    if hm:
+                        head_names.append(hm.group(1))
+            if not head_names:
+                continue
+            for hname in head_names:
+                for match in _RE_SYSTEM_CERT.finditer(hname):
+                    add(match.group(1), number, None, None)
+                for match in _RE_ISO_TOKEN.finditer(hname):
+                    raw = match.group(0)
+                    if raw and "9000" not in re.sub(r"\D", "", raw):
+                        add(raw, number, None, None)
+                if re.search(r"CMMI|CSMM|能力成熟度", hname, re.I):
+                    add("CMMI", number, None, None)
             continue
         valid = None
         valid_match = _RE_VALID_TO.search(text)
@@ -1778,6 +1865,18 @@ def build_inventory(bidder_id: int, pages: list[dict]) -> MaterialInventory:
     for record in contracts:
         record.materials_state["_case_block_complete"] = True
     contracts.extend(_contracts_from_text(pages))
+    # 叙述式重大合同清单（测试8 厦门 p50）：与表行/合同块同额同名的不重复计。
+    for record in _contracts_from_narrative(pages):
+        dup = False
+        for existing in contracts:
+            if (record.amount_yuan is not None
+                    and existing.amount_yuan is not None
+                    and abs(existing.amount_yuan - record.amount_yuan)
+                    <= max(existing.amount_yuan, record.amount_yuan) * Decimal("0.005")):
+                dup = True
+                break
+        if not dup:
+            contracts.append(record)
     # A performance-table row and the prose contract copy often describe the
     # same agreement.  Merge the table row into the page-bound text record so
     # the same amount is not counted twice.

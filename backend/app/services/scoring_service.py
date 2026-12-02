@@ -830,6 +830,8 @@ def execute_run(
     # 解析出的目标页文本；指针缺失回退承诺章节（页首标题区命中 承诺函|服务承诺|
     # 响应承诺|售后…承诺）文本。都没解析到 → None（抽取侧回退全文语境分排序）。
     _RE_COMMIT_HEADING = re.compile(r"承诺函|服务承诺|响应承诺|售后.{0,6}承诺")
+    # 索引/评审表页不产承诺窗口（页内是评分规则原文，不是投标人应答）
+    _RE_INDEX_GATE_SCORING = re.compile(r"详细评审索引表|评审索引|索引目录|证明文件（如有）|见\s*投\s*标\s*文\s*件")
 
     def _window_pages_for(bid_id: int, c) -> set[int]:  # noqa: ANN001
         """评分项索引指针窗口的页码集合（P1-6 选段加成用；空集=无指针）。"""
@@ -856,6 +858,25 @@ def execute_run(
         if not rows:
             return None
         pages = _window_pages_for(bid_id, c)
+        # 应答章节页（2026-12-02 测试8 c29）：索引表常把项名与「见投标文件（N）页」
+        # 拆行/拆栏，指针解析不到时以**评分项命名的应答章节标题页**为窗口
+        # （"6.免费保修优惠情况"→投标人对本项的正式承诺应答）。只认独立成行的
+        # 章节标题；索引/评审表里"项名+规则原文/指针"的长行不算（规则原文里的
+        # 数值会污染承诺值抽取），索引页整体排除。
+        name = str(c.get("name") or "").strip()
+        if name:
+            name_compact = re.sub(r"[\s　]", "", name)
+            for no, t, _s in rows:
+                raw = t or ""
+                if _RE_INDEX_GATE_SCORING.search(raw[:600]):
+                    continue
+                for line in raw.splitlines()[:16]:
+                    line_c = re.sub(r"[\s　]", "", line)
+                    line_c = re.sub(r"^\d+(?:\.\d+)*[、.．:：]?", "", line_c)
+                    line_c = line_c.rstrip("：:。．、")
+                    if line_c == name_compact:
+                        pages.add(no)
+                        break
         if pages:
             picked = [t for no, t, _s in rows if no in pages]
             text = "\n".join(x for x in picked if x).strip()
@@ -1787,6 +1808,7 @@ def _cases_from_blocks(blocks: list) -> list[dict]:
                 "quote": r.name,  # 表行本身即评分依据
                 "quote_source": "table_row",
                 "case_source": "table",
+                "row_raw": getattr(r, "raw", "") or "",
                 "table_page": r.page,
                 "block_pages": list(b.pages or []),
                 "material_pages": b.pages_by_material,

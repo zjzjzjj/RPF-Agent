@@ -138,6 +138,10 @@ def build_objective_plan(criterion: dict) -> ObjectivePlan | None:
     text = _rule_text(criterion)
     name = str(criterion.get("name") or "")
     params = dict(criterion.get("params") or {})
+    # 冻结包可能只留 per_item/max_items 而无 engine（测试8 c29）；
+    # 运行时按规则原文补推 value_linear/count_tier 等，避免整格掉 LLM 路径。
+    if score_type == "count" and not params.get("engine"):
+        params = infer_count_params(criterion, params)
     expanded = f"{name}\n{text}"
 
     # 单人证书门槛 + 年限分档的主观格：交 LLM 按原文逐档判定（不走逐人相加的确定性统计）。
@@ -321,9 +325,8 @@ def _missing_required_materials(
     合同件：正文合同块（source=text）本身就是投标文件提供的合同复印件；
     业绩表行（source=table）只是主张，必须另有关联合同页才认。
     三态（2026-11-24 run155 实证）：True=材料在（或合同豁免）；False=可读
-    确认缺（判 0，红线不放宽）；None=不可读/未绑上 → 未核实（run158 放水
-    修正：严口径不计入，交 VL 翻案/人工；BID_EVAL_CASE_UNVERIFIED_COUNT=1
-    回退旧"计入+疑问"）。返回 (确认缺失, 未核实)。
+    确认缺；None=不可读/未绑上。返回 (确认缺失 kinds, 未核实 kinds)——
+    计分侧按文档级供给决定是否制裁（见 _score_contracts 材料政策）。
     """
     def state(kind: str) -> bool | None:
         if kind == "contract":
@@ -334,8 +337,6 @@ def _missing_required_materials(
             return bool(st)
         return True if record.materials.get(kind) else None
 
-    labels = {"contract": "合同", "invoice": "发票",
-              "acceptance": "验收证明", "owner_proof": "业主证明"}
     satisfied_or = bool(or_group) and any(state(k) is True for k in or_group)
     missing: list = []
     unverified: list = []
@@ -344,9 +345,9 @@ def _missing_required_materials(
             continue
         st = state(kind)
         if st is False:
-            missing.append(labels[kind])
+            missing.append(kind)
         elif st is None:
-            unverified.append(labels[kind])
+            unverified.append(kind)
     return missing, unverified
 
 
@@ -359,6 +360,74 @@ def _guard_on(inventory: MaterialInventory) -> bool:
         return config.material_guard_enabled() and locator_enabled() == "on"
     except Exception:  # noqa: BLE001
         return False
+
+
+# ---------------------------------------------------------------------------
+# 产品类目类型闸 + 材料供给口径（2026-12-02 测试8 用户口径）
+# ---------------------------------------------------------------------------
+_RE_PRODUCT_ANCHOR = re.compile(r"所投产品\s*[（(]([^）)]{2,20})[）)]")
+_RE_BUYER_IN_NAME = re.compile(r"[（(](?:甲方|买方|采购方|需方|发包人|采购单位)：\s*([^）)]{2,40})[）)]")
+_MATERIAL_HEAD_TAIL = {
+    "contract": re.compile(r"(?:^|\n)\s*(?:\d+(?:\.\d+)*\s*[、.．]?\s*)?[^\n]{0,60}合同\s*(?:\n|$)"),
+    "invoice": re.compile(
+        r"发票代码|发票号码|价税合计|发票专用章|开票人\s*[:：]"
+        r"|(?:^|\n)\s*(?:\d+(?:\.\d+)*\s*[、.．]?\s*)?[^\n]{0,60}(?:电子)?发票[0-9０-９]{0,2}\s*(?:\n|$)"
+    ),
+    "acceptance": re.compile(r"验收报告|验收结论|验收意见|验收合格|验收单|终验证书|业主证明|用户证明"),
+    "owner_proof": re.compile(r"业主证明|用户证明|使用证明"),
+}
+
+
+def _doc_material_presence(inventory: MaterialInventory) -> dict[str, bool]:
+    """文档级材料供给信号（任一页出现该类材料的标题/凭证特征即视为"有提供"）。
+
+    2026-12-02 用户口径：业绩"证明核验只是辅助"——细则「以上资料未提供的不得分」
+    按**该投标人是否提供过此类材料**执行，不按绑定器是否把材料挂到该案例行
+    （未绑定≠未提供）。全篇一份都没提供的材料类型仍按细则制裁句剔除。
+    """
+    presence = {kind: False for kind in _MATERIAL_HEAD_TAIL}
+    for page in inventory.pages:
+        text = str(page.get("text") or "")
+        if not text:
+            continue
+        for kind, pattern in _MATERIAL_HEAD_TAIL.items():
+            if not presence[kind] and pattern.search(text):
+                presence[kind] = True
+    return presence
+
+
+def _product_type_state(record, rule_text: str) -> bool | None:
+    """「所投产品(P)…同类项目」类型闸（2026-12-02 测试8 c21）。
+
+    规则点名产品类目时才启用；案例命中类目 2-gram，或采购方名含类目字
+    （「中烟/烟草」含「烟」= 烟草行业使用场景）→ True；可评估且零命中 → False
+    （"直接检查出不一致的大问题"——如医药洁净设备冒充烟丝检验仪器业绩）；
+    评估不了 → None（保留）。合同购买方证明材料在 → 直接过（规则注解）。
+    """
+    m = _RE_PRODUCT_ANCHOR.search(rule_text or "")
+    if not m:
+        return None
+    product = re.sub(r"[\s　]", "", m.group(1))
+    if len(product) < 3:
+        return None
+    if (record.materials or {}).get("owner_proof"):
+        return True
+    text = " ".join(str(x) for x in (
+        record.name, record.context, record.project_type) if x)
+    if not text.strip():
+        return None
+    grams = {product[i:i + 2] for i in range(len(product) - 1)}
+    if any(g in text for g in grams):
+        return True
+    buyer = str(record.name or "")
+    mb = _RE_BUYER_IN_NAME.search(str(record.name or ""))
+    if mb:
+        buyer = mb.group(1)
+    if getattr(record, "source", "") == "table":
+        buyer = str(record.name or "")  # 表行 name 列即采购方/买方名称
+    if buyer and any(ch in buyer for ch in product):
+        return True
+    return False
 
 
 def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathResult:
@@ -423,6 +492,7 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
     unverified_records: list[dict] = []
     date_dropped = type_dropped = incomplete_dropped = 0
     date_unsure = type_unsure = seal_unverified = 0
+    doc_presence = _doc_material_presence(inventory)
     # 宽口径（2026-12-01 用户拍板 R1/R2）：合同记录本身（名称/金额/页码，来自
     # 业绩表行/合同块）即「描述」——缺件/未核实只作材料完整度标注，不再剔除；
     # 只有日期窗外/明确非同类（规则结论）才剔除。细则「未提供的不得分」按
@@ -467,6 +537,11 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
             rejected.append(f"{record.name}（明确非细则要求类型，按类型门槛剔除）")
             type_dropped += 1
             continue
+        p_state = _product_type_state(record, text)
+        if p_state is False:
+            rejected.append(f"{record.name}（与细则所投产品非同类项目，按类型门槛剔除）")
+            type_dropped += 1
+            continue
         if t_state is None and "运维" in text:
             type_unsure += 1
         if d_state is None and (date_window[0] or date_window[1]):
@@ -475,19 +550,31 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
         if fallback_rate is not None:
             record_unverified.append("金额未载明，按最高档计入")
         if required_materials:
-            missing, unverified = _missing_required_materials(
+            missing_kinds, unverified_kinds = _missing_required_materials(
                 record, required_materials, or_group)
-            # 2026-11-30 run214（对齐人工评分）：细则明文「不提供或提供证明
-            # 材料不全的不得分」——缺任一必备材料（合同/发票/验收或业主证明）
-            # 的案例不计分（先进数通 c50=0、诚道 c50=4 人工实证）。
-            # BID_EVAL_STRICT_MATERIAL_PROOF=0 回退宽口径（缺件仅标注）。
-            if config.strict_material_proof_enabled() and (missing or unverified):
-                gaps = "/".join(missing + [f"{u}未核实" for u in unverified])
-                rejected.append(f"{record.name}（证明材料不全：{gaps}，按细则不计入）")
+            # 材料政策（2026-12-02 用户口径：证明核验只是辅助，业绩描述即给分）：
+            # 细则「以上资料未提供的不得分」按**文档级供给**执行——案例缺的材料
+            # 类型若全篇一份都没提供才剔除（先进数通 c50 全篇无发票实证保留）；
+            # 材料在文档里有、只是没绑定到本案例行 → 计入并标注（测试8 焦耳/
+            # 执锐/厦门）。叙述式业绩（source=narrative）纯按描述计分，材料只标注。
+            labels = {"contract": "合同", "invoice": "发票",
+                      "acceptance": "验收证明", "owner_proof": "业主证明"}
+            gap_kinds = [k for k in sorted(required_materials)
+                         if k in missing_kinds or k in unverified_kinds]
+            absent_wide = [k for k in gap_kinds if not doc_presence.get(k)]
+            if (config.strict_material_proof_enabled() and absent_wide
+                    and record.source != "narrative"):
+                gaps = "/".join(
+                    labels[k] + ("未核实" if k in unverified_kinds else "")
+                    for k in absent_wide
+                )
+                rejected.append(
+                    f"{record.name}（证明材料不全：{gaps}，全篇未提供，按细则不计入）")
                 incomplete_dropped += 1
                 continue
-            # 宽口径 R1：缺件/未核实只作材料完整度标注，不剔除——
-            # 合同记录本身即「描述」，细则「未提供的不得分」按描述算已提供。
+            # 其余缺口只作材料完整度标注，不剔除（宽口径 R1 / 2026-12-02）。
+            missing = [labels[k] for k in missing_kinds]
+            unverified = [labels[k] for k in unverified_kinds]
             if missing:
                 record_unverified.append(f"缺{'/'.join(missing)}")
             if unverified:

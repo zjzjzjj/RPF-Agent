@@ -938,6 +938,11 @@ def find_cert_copy_pages_anchored(
         nt = _nnw(t)
         if not any(pat.search(nt) for pat in pats) and tail not in nt and norm_name not in nt:
             continue
+        # 索引/评审表页里的是评分要求原文（"ISO9001…认证等，否则不得分"），
+        # 不是证书复印件——不得作为证书锚（2026-12-02 测试8 c22 复核）。
+        if re.search(r"详细评审索引表|评审索引|索引目录|投标文件目录|"
+                     r"证明文件（如有）|见投标文件（\d+", t[:800]):
+            continue
         pos = t.find(name_raw.strip())
         if pos < 0:
             # 归一化命中：退化取页首窗口（宿主合成期会再逐字复核）
@@ -2308,13 +2313,26 @@ _RE_HOURS = re.compile(
     r"(?:到达|到现场|到场|响应)"
 )
 # 质保期承诺："免费保修 3 年" / "质保期：36 个月" / "质保期为 3 年" / "质保 3 年"
+# 真实标书常见夹注（「质保期：验收合格后3年」「保修期买方验收合格之日起36个月」
+# 「36个月（3年）的免费保修」），标签与数字间允许短插入语、数字后允许括注。
 _RE_WARRANTY_LABELED = re.compile(
     r"(?:免费保修|质保期|保修期|质量保证期|质保|保修)"
-    + _RE_VALUE_SEP
+    + r"[^。；\n]{0,16}?"
     + _NUM_TOKEN + r"\s*(?:个)?\s*(年|个月|月)"
 )
 _RE_WARRANTY = re.compile(
-    _NUM_TOKEN + r"\s*(?:个)?\s*(年|个月|月)\s*(?:的)?\s*(?:免费)?(?:保修|质保)"
+    _NUM_TOKEN + r"\s*(?:个)?\s*(年|个月|月)"
+    r"(?:\s*[（(][^）)]{0,24}[）)])?"
+    + r"\s*(?:的)?\s*(?:免费)?(?:保修|质保)"
+)
+# 基线+延长合计（测试8 c29 三家实证）：「在1年质保期基础上额外延长24个月」
+# 「1年质保期以外再增加24个月」——规则本身就是"基线+额外"结构，总额=基线+延长。
+# 只认质保/保修语境内的延长句，不猜其他"增加"。分组 (1,2)=(基线数值,单位)，
+# (3,4)=(延长数值,单位)。
+_RE_WARRANTY_EXTRA = re.compile(
+    _NUM_TOKEN + r"\s*(?:个)?\s*(年|个月|月)"
+    r"[^。；]{0,16}?(?:质保|保修)(?:期)?[^。；]{0,16}?"
+    r"(?:额外)?(?:延长|增加)\s*" + _NUM_TOKEN + r"\s*(?:个)?\s*(年|个月|月)"
 )
 # 锚词预筛（包A）：全文扫描/残差 LLM 前先确认文本里确有承诺语境词。
 # 上述正则命中的形式必然落在这些锚词内（标签词/单位词/承诺动词），预筛
@@ -2372,6 +2390,16 @@ def _months_from_match(m: re.Match) -> Decimal | None:
     return _units_to_months(number, m.group(2))
 
 
+def _months_from_extra_match(m: re.Match) -> Decimal | None:
+    """「基线 N 年质保期…额外延长 M 个月」→ 合计月数（N×12+M，测试8 c29）。"""
+    base = _cn_decimal(m.group(1))
+    extra = _cn_decimal(m.group(3))
+    if base is None or extra is None or base < 0 or extra < 0:
+        return None
+    total = _units_to_months(base, m.group(2)) + _units_to_months(extra, m.group(4))
+    return total if total > 0 else None
+
+
 def _norm_value_text(text: str | None) -> str:
     return (text or "").translate(_FULLWIDTH_TRANS)
 
@@ -2408,7 +2436,8 @@ def _deviation_regions(text: str) -> list[tuple[int, int]]:
 
 
 def _value_candidates(
-    text: str, labeled: re.Pattern, plain: re.Pattern, to_value
+    text: str, labeled: re.Pattern, plain: re.Pattern, to_value,
+    extra: tuple[re.Pattern, object] | None = None,
 ) -> list[tuple[Decimal, str, int, int]]:
     """全量收集候选值：(值, 原文片段, 位置, 语境分)。
 
@@ -2421,10 +2450,13 @@ def _value_candidates(
     out: list[tuple[Decimal, str, int, int]] = []
     regions = _deviation_regions(text)
     seen: set[tuple[Decimal, int]] = set()
-    for regex, base in ((labeled, 3), (plain, 0)):
+    pairs = [(labeled, to_value, 3), (plain, to_value, 0)]
+    if extra is not None:
+        pairs.append((extra[0], extra[1], 3))
+    for regex, converter, base in pairs:
         for m in regex.finditer(text):
             try:
-                value = to_value(m)
+                value = converter(m)
             except Exception:  # noqa: BLE001
                 continue
             if value is None:
@@ -2463,12 +2495,13 @@ def _pick_value(cands: list[tuple[Decimal, str, int, int]]) -> tuple[Decimal | N
 
 
 def _scan_value(
-    src: str, labeled: re.Pattern, plain: re.Pattern, to_value, anchor: re.Pattern
+    src: str, labeled: re.Pattern, plain: re.Pattern, to_value, anchor: re.Pattern,
+    extra: tuple[re.Pattern, object] | None = None,
 ) -> list[tuple[Decimal, str, int, int]]:
     """锚词预筛后再跑候选正则（包A 性能闸）：无承诺语境词的文本直接跳过。"""
     if not src or not anchor.search(src):
         return []
-    return _value_candidates(src, labeled, plain, to_value)
+    return _value_candidates(src, labeled, plain, to_value, extra=extra)
 
 
 def _extract_response_hours(
@@ -2496,23 +2529,52 @@ def _extract_response_hours(
     return _pick_value(cands)
 
 
+def _pick_warranty_value(cands: list[tuple[Decimal, str, int, int]]) -> tuple[Decimal | None, str]:
+    """质保承诺取值：语境最优带内取**最长**承诺（测试8 c29 五家实证）。
+
+    质保月数是单调事实——细则按"每额外增加12个月加1分"线性计分，投标人对本
+    项目的承诺是其应答里最长的免费保修期；同页并存基础期限（"满足招标要求的
+    1年"）、部件期限（"激光头质保2年"）与合计口径（"总计36个月"/"基线+延长"）时，
+    承诺带（语境分不劣于最优 2 分内）取最长。带外低分值（偏离表/旧合同通用
+    条款）不参与，防历史条款抢值。多值分歧整段留痕（可审计、可复算）。
+    """
+    if not cands:
+        return None, ""
+    best_score = max(c[3] for c in cands)
+    band = [c for c in cands if c[3] >= best_score - 2]
+    best = max(band, key=lambda c: (c[0], c[3]))
+    value, snippet = best[0], best[1]
+    distinct = sorted({c[0] for c in cands}, reverse=True)
+    if len(distinct) > 1:
+        alts = "、".join(f"{v}（{s[:16]}）" for v, s, _p, _sc in cands[:4])
+        snippet = f"{snippet}｜多值分歧：{alts}，取承诺带内最长 {value}"
+    return value, snippet
+
+
 def _extract_warranty_months(
     text: str, window: str | None = None, fulltext: str | None = None
 ) -> tuple[Decimal | None, str]:
-    """投标人质保期承诺（统一换算月）。窗口/全文/语料三级语义同 _extract_response_hours。"""
+    """投标人质保期承诺（统一换算月）。窗口/全文/语料三级语义同 _extract_response_hours。
+
+    取值按 _pick_warranty_value：语境最优带内取最长承诺（应答章节是投标人对本
+    项的正式承诺，短期限多是基线/部件期限）。基线+延长句（"1年质保期基础上额外
+    延长24个月"）合计为总额后参与比较。
+    """
     text_n = _norm_value_text(text)
     window_n = _norm_value_text(window)
     full_n = _norm_value_text(fulltext)
-    src = window_n if window_n.strip() else text_n
-    cands = _scan_value(src, _RE_WARRANTY_LABELED, _RE_WARRANTY, _months_from_match,
-                        _RE_WARRANTY_ANCHOR)
-    if not cands and window_n.strip() and text_n:
-        cands = _scan_value(text_n, _RE_WARRANTY_LABELED, _RE_WARRANTY, _months_from_match,
-                            _RE_WARRANTY_ANCHOR)
-    if not cands and full_n and full_n not in (src, text_n):
+    extra = (_RE_WARRANTY_EXTRA, _months_from_extra_match)
+    window_cands = _scan_value(window_n, _RE_WARRANTY_LABELED, _RE_WARRANTY,
+                               _months_from_match, _RE_WARRANTY_ANCHOR,
+                               extra=extra) if window_n.strip() else []
+    if window_cands:
+        return _pick_warranty_value(window_cands)
+    cands = _scan_value(text_n, _RE_WARRANTY_LABELED, _RE_WARRANTY, _months_from_match,
+                        _RE_WARRANTY_ANCHOR, extra=extra)
+    if not cands and full_n and full_n != text_n:
         cands = _scan_value(full_n, _RE_WARRANTY_LABELED, _RE_WARRANTY, _months_from_match,
-                            _RE_WARRANTY_ANCHOR)
-    return _pick_value(cands)
+                            _RE_WARRANTY_ANCHOR, extra=extra)
+    return _pick_warranty_value(cands)
 
 
 def value_anchor_snippets(

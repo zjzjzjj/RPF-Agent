@@ -184,7 +184,7 @@ def _header_cols(cells: list[str]) -> dict[str, int | None]:
     """表头 → 列序号（项目名称/合同金额/签订时间/序号）。"""
     out: dict[str, int | None] = {"name": None, "amount": None, "date": None, "seq": None}
     for i, c in enumerate(cells):
-        if out["name"] is None and "项目名称" in c:
+        if out["name"] is None and _RE_HDR_NAME.search(c):
             out["name"] = i
         if out["amount"] is None and ("金额" in c):
             out["amount"] = i
@@ -217,7 +217,11 @@ def _printed_page(text: str) -> int | None:
 # 第三列词（序号/时间类）。旧口径硬绑"项目名称"，真实标书常见"业绩名称/案例名称/
 # 合同名称 + 中标金额"变体 → 表路径整条落空；三元组仍**全要求**，防把目录/索引页
 # （只有"项目名称+金额"或只有"序号"的模块表）误配成业绩表。
-_RE_HDR_NAME = re.compile(r"项目名称|业绩名称|案例名称|合同名称")
+# 名称列词：除经典「项目/业绩/案例/合同名称」外，真实业绩表常见
+# 「采购方名称/买方名称」等主体列（测试8 厦门、南京执锐实证）。
+_RE_HDR_NAME = re.compile(
+    r"项目名称|业绩名称|案例名称|合同名称|采购方名称|买方名称|服务名称|客户名称"
+)
 _RE_HDR_AMOUNT = re.compile(r"金额|中标金额|合同金额")  # "金额"已覆盖后两词，列此备查
 _RE_HDR_THIRD = re.compile(r"序号|编号|时间|签订|日期")
 
@@ -478,8 +482,10 @@ def locate_section(
     主判据：索引页「业绩…第X页到第Y页」+ 同页页脚印刷页码求 offset。
     回退：找表头页（项目名称+合同金额）后向前扩展到章节边界。
     """
-    # 1) 索引 + 页脚 offset（行距 0 = 旧口径，业绩指针与关键词同线）
-    guess = resolve_index_pages(pages, "业绩", line_window=0)
+    # 1) 索引 + 页脚 offset。表格索引里关键词与「见投标文件（X-Y）页」常被
+    # 拆到不同行（测试8 实证行距可达 9 行），line_window=0 会整段扑空；
+    # 放宽到 12，仍按 kw_distance 取最近指针，防抢配其他模块。
+    guess = resolve_index_pages(pages, "业绩", line_window=12)
     if guess.found:
         start, end, offset = guess.start, guess.end, guess.offset
         if _has_case_table_header(pages, start, 3):
