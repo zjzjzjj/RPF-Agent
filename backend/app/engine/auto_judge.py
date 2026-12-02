@@ -13,6 +13,7 @@ unverifiable。模型调用与输出契约失败必须抛错，不能伪造不�
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -145,9 +146,18 @@ class AutoJudgements(BaseModel):
 
 
 def _facts_summary(facts: BidFacts) -> dict:
-    """BidFacts → 紧凑 JSON 摘要（裁决输入；全文另走 <bid> 块）。"""
+    """BidFacts → 紧凑 JSON 摘要（裁决输入；全文另走 <bid> 块）。
+
+    金额字段带单位声明（R47，2026-12-02 测试8 run233）：LLM 曾拿无单位的
+    元裸串（"3604700.00"）与规则原文"365万元"跨单位比数误判超限。
+    """
+    if facts.bid_price is not None:
+        wan = (facts.bid_price / Decimal(10_000)).normalize()
+        bid_price = f"{facts.bid_price} 元（={wan:f} 万元）"
+    else:
+        bid_price = None
     return {
-        "bid_price": str(facts.bid_price) if facts.bid_price is not None else None,
+        "bid_price": bid_price,
         "bid_price_upper": facts.bid_price_upper,
         "documents": facts.documents,
         "certificates": facts.certificates,

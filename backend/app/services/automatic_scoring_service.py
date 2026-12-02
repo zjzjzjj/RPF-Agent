@@ -1178,6 +1178,12 @@ def _verified_price_limit(criterion: dict, decision) -> tuple[str, str, dict]:
         number = _decimal(value, key)
         if number < 0 or limit <= 0:
             raise LLMError("报价或最高限价数值无效")
+        # R47 量级护栏（2026-12-02）：报价数值比限价小 3 个数量级 → 疑似以
+        # 万元填写（360.47 vs 3650000）——不比不判，交补评换算后重报。
+        if number < Decimal(10_000) <= limit:
+            raise LLMError(
+                "报价数值量级存疑（疑似以万元填写），须补充以元为单位的报价数值"
+            )
         values[key] = str(number)
         exceeded |= number > limit
         comparisons.append(f"{key}: {number} {'>' if number > limit else '≤'} {limit} 元")

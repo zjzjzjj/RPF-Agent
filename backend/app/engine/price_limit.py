@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
 # 限价类语境（条款原文）：刻意覆盖"最高限价/控制价/不得超过…价"等通用句式
@@ -119,8 +120,9 @@ _RE_LIMIT_WORD = re.compile(r"最高.{0,6}限价|投标限价|限价|控制价|�
 _RE_AMOUNT = re.compile(r"(\d+(?:[,，]\d{3})*(?:\.\d+)?)\s*(万元|元)")
 # 分年度限价："第一年度151.98万元"（"年度"与数字必须紧邻，防把
 # "第一年度报价151.98万"这类非限价数字抓进来——中间夹"报价/限价"词即不匹配）
+# 单位兼容"元"字面（2026-12-02 单位纠察：年度限价写"元"旧正则漏抓）
 _RE_YEARLY = re.compile(
-    r"第[一二三四五六七八九十\d]{1,3}年度\s*(\d+(?:[,，]\d{3})*(?:\.\d+)?)\s*万元"
+    r"第[一二三四五六七八九十\d]{1,3}年度\s*(\d+(?:[,，]\d{3})*(?:\.\d+)?)\s*(万元|元)"
 )
 # 单价型限价："98230.00元/万套"（有"元/"即单价型，不产出总价比对）
 _RE_UNIT_PRICE = re.compile(
@@ -192,8 +194,8 @@ def parse_price_limit_text(text: str) -> tuple[dict | None, str | None]:
         return {"price_limit_kind": "unit_price"}, None
     if yearly := _RE_YEARLY.findall(text):
         vals: list[str] = []
-        for num in yearly:
-            v = _to_yuan(num, "万元")
+        for num, unit in yearly:
+            v = _to_yuan(num, unit)
             if v is None:
                 continue
             vals.append(_yuan_str(v))
@@ -248,3 +250,163 @@ def align_tax_basis(
     else:
         aligned = bid / factor  # 报价含税 → 除到不含税口径
     return aligned.quantize(Decimal("0.01")), True
+
+
+# ---------------------------------------------------------------------------
+# R47：限价比对单源化 + 跨单位误否决防线（2026-12-02 测试8 run233 实证）
+# ---------------------------------------------------------------------------
+def fmt_yuan(value: Decimal) -> str:
+    """元金额 → 显示串（千分位 2 位小数；与 objective._money 同格式）。"""
+    return f"{value:,.2f}"
+
+
+# 量级护栏阈值：真实项目限价低于 1 万元不合理——疑似"365（万元）"未换算成
+# "365（元）"的参数错位。通用量级，非项目拟合。
+_MAGNITUDE_GUARD_MIN = Decimal(10_000)
+
+
+@dataclass
+class LimitComparison:
+    """限价比对结论（state: exceeded|within|skipped|no_bid）。
+
+    message 与 _check_math 既有文案逐字一致（既有测试以子串断言锚定），
+    快审复算闸门与确定性前置共用本结论，保证三处口径不分叉。
+    """
+
+    state: str
+    message: str
+    limit_value: Decimal | None = None
+    aligned_bid: Decimal | None = None
+    parse_warn: str = ""
+
+
+def compare_bid_to_limit(
+    bid_price: Decimal | None,
+    bid_incl: bool | None,
+    bid_rate: Decimal | None,
+    params: dict | None,
+    rule_text: str,
+) -> LimitComparison:
+    """投标报价 vs 最高投标限价——唯一比对实现（元为单位，万元×10000 归一）。
+
+    从 objective._check_math 的 limit 分支原样抽取（R46-A：键归一 → 原文解析
+    为准 → 税口径决策表 → 比较）；新增量级护栏：解析出的限价 < 1 万元且报价
+    超过它时不硬判 exceeded（疑似未换算万元的参数错位），落 skipped 注记。
+    """
+    total_p, yearly_p, incl_p, rate_p, kind_p = resolve_limit_keys(params)
+    # R46-A 条款原文确定性解析：params 缺失时兜底；两者不等 → 原文为准
+    total, yearly, incl, rate, kind = total_p, yearly_p, incl_p, rate_p, kind_p
+    parse_warn = ""
+    parsed, pwarn = parse_price_limit_text(rule_text) if rule_text else (None, None)
+    if parsed:
+        total_n, yearly_n, incl_n, rate_n, kind_n = resolve_limit_keys(parsed)
+        if total_p is not None and total_n is not None and total_p != total_n:
+            parse_warn = (
+                f"限价以细则原文解析为准（规则包 {fmt_yuan(total_p)} vs 原文 {fmt_yuan(total_n)}）"
+            )
+            total, yearly, incl, rate, kind = total_n, yearly_n, incl_n, rate_n, kind_n
+        elif total_p is None and yearly_p is None and kind_p is None:
+            total, yearly, incl, rate, kind = total_n, yearly_n, incl_n, rate_n, kind_n
+        else:
+            # params 已有限价值：原文补口径/税率缺口
+            if incl is None and incl_n is not None:
+                incl = incl_n
+            if rate is None and rate_n is not None:
+                rate = rate_n
+    if pwarn:
+        parse_warn = (parse_warn + "；" if parse_warn else "") + pwarn
+    limit_value = total or (sum(yearly) if yearly else None)
+    if kind == "unit_price":
+        return LimitComparison(
+            "skipped", "单价型限价（元/万套），未作总价比对（注记）",
+            limit_value=limit_value, parse_warn=parse_warn,
+        )
+    if limit_value is None:
+        return LimitComparison(
+            "skipped", "未解析到最高限价金额，未作限价比对（注记）",
+            parse_warn=parse_warn,
+        )
+    if bid_price is None:
+        return LimitComparison("no_bid", "未提取到投标报价",
+                               limit_value=limit_value, parse_warn=parse_warn)
+    # 量级护栏（2026-12-02）：限价 < 1 万元且报价更高 → 疑似参数未换算万元，
+    # 不硬判 exceeded（误否决绝对不可接受），落 skipped 注记。
+    if limit_value < _MAGNITUDE_GUARD_MIN and bid_price > limit_value:
+        note = (
+            f"限价数值 {fmt_yuan(limit_value)} 元量级异常（疑似未换算万元），"
+            "未作硬性限价比对（注记）"
+        )
+        if limit_value * 10_000 >= bid_price:
+            note += f"（按万元换算后限价为 {fmt_yuan(limit_value * 10_000)} 元，报价未超）"
+        return LimitComparison("skipped", note,
+                               limit_value=limit_value, parse_warn=parse_warn)
+    # R46-A 税口径决策表：不对称停比、双盲照比（2026-11-24 拍板）
+    aligned, ok = align_tax_basis(bid_price, bid_incl, limit_value, incl, rate)
+    if not ok:
+        return LimitComparison(
+            "skipped", "含税/不含税口径不对称且无法换算，未作限价比对（注记）",
+            limit_value=limit_value, parse_warn=parse_warn,
+        )
+    if aligned > limit_value:
+        msg = (
+            f"投标报价 {fmt_yuan(bid_price)} 超过最高限价 {fmt_yuan(limit_value)}"
+        )
+        return LimitComparison(
+            "exceeded", (parse_warn + "；" if parse_warn else "") + msg,
+            limit_value=limit_value, aligned_bid=aligned, parse_warn=parse_warn,
+        )
+    shown = (
+        fmt_yuan(bid_price)
+        if aligned == bid_price
+        else f"{fmt_yuan(bid_price)}（口径对齐后 {fmt_yuan(aligned)}）"
+    )
+    ex = f"投标报价 {shown} ≤ 最高限价 {fmt_yuan(limit_value)}"
+    return LimitComparison(
+        "within", (parse_warn + "；" if parse_warn else "") + ex,
+        limit_value=limit_value, aligned_bid=aligned, parse_warn=parse_warn,
+    )
+
+
+# 「超过/高于限价族」断言识别（快审 reason 复算闸门用）：
+# 双向（断言词在限价词前后均可），"(?<![未不])" 防「未超过限价」「不得超过」
+# 这类否定/义务句被误认成超限断言。
+_RE_CEILING_CLAIM = re.compile(
+    r"(?<![未不])(?:超(?:过|出|于|限)|高(?:于|过)|大(?:于|过))[^。；，,]{0,24}?"
+    r"(?:最高投标限价|最高限价|投标限价|限价|控制价|最高投标报价|报价上限)"
+    r"|(?:最高投标限价|最高限价|投标限价|控制价|最高投标报价|报价上限)"
+    r"[^。；，,]{0,24}?(?<![未不])(?:超(?:过|出|于|限)|高(?:于|过)|大(?:于|过))"
+)
+
+
+def is_ceiling_exceedance_claim(reason: str) -> bool:
+    """LLM 结论文本是否包含「报价超过最高限价族」的比较断言。
+
+    命中 → 该断言必须经 compare_bid_to_limit 确定性复算后才可支撑 reject
+    （引文只能证明两个操作数存在，不能证明比较关系成立）。
+    """
+    return bool(_RE_CEILING_CLAIM.search(str(reason or "")))
+
+
+# 纯限价条款谓词的排除词：命中即视为复合义务条款（如"报价不得缺漏，同时不得
+# 超过最高限价"），不做确定性前置、维持进快审（复算闸门兜底）。
+_RE_CEILING_CLAUSE_OTHER = re.compile(
+    r"缺漏|未按要求提供|提供|签署|盖章|签字|有效期|资格|等级"
+)
+
+
+def is_pure_ceiling_clause(criterion: dict | None) -> bool:
+    """纯限价族条款（只谈报价 vs 限价，不含其它义务）→ 可确定性前置结案。"""
+    if not criterion:
+        return False
+    blob = "\n".join(
+        str(criterion.get(k) or "") for k in ("name", "description", "source_quote")
+    )
+    if not blob.strip():
+        return False
+    if not _RE_LIMIT_TEXT.search(blob) and not _RE_LIMIT_WORD.search(blob):
+        return False
+    if not re.search(r"报价|投标价|投标总价", blob):
+        return False
+    if _RE_CEILING_CLAUSE_OTHER.search(blob):
+        return False
+    return True

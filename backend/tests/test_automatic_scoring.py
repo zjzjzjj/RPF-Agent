@@ -53,6 +53,18 @@ def test_conflicting_extracted_total_requires_reextraction():
         scoring._verified_price_limit(PRICE_LIMIT_RULE, result)
 
 
+def test_verified_price_limit_wan_magnitude_fact_raises():
+    """R47 量级护栏：LLM 报价值疑似以万元填写（360.47 vs 限价 504 万）→ 不比不判。"""
+    rule = {
+        "score_type": "veto", "check_type": "math_relation",
+        "params": {"max_amount_yuan": "5049600"},
+        "_frozen_bidder": {},
+    }
+    result = AutoReviewDecision(verdict="pass", reasoning="未超限", facts={"bid_price": "360.47"})
+    with pytest.raises(LLMError, match="量级存疑"):
+        scoring._verified_price_limit(rule, result)
+
+
 def test_horizontal_executor_includes_all_frozen_bidders_and_preserves_ownership(managed_run, monkeypatch):
     with session_scope() as s:
         original = s.get(EvaluationRun, managed_run["id"])

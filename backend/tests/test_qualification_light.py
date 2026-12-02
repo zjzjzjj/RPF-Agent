@@ -583,3 +583,187 @@ def test_limit_clause_missing_amount_pass_with_human_check():
     assert "未作限价比对" in results["C13"].reason
     assert "未超限价" not in results["C13"].reason
     assert gateway.calls == 0
+
+
+# ---------------------------------------------------------------------------
+# R47：跨单位价格误否决防线（2026-12-02 测试8 run233 实证）
+# LLM 快审曾把 3604700.00 元 与 "365万元" 跨单位比数误判超限 → 建议否决。
+# 比较断言须经 compare_bid_to_limit 确定性复算；证伪/不可复算不支撑 reject。
+# ---------------------------------------------------------------------------
+_RUN233_PAGES = [
+    _page(
+        "投标分项报价表\n序号 名称 数量 单价 金额\n"
+        "1 烟丝检验仪器 5 720940.00 3604700.00\n合计 3604700.00\n"
+        "投标总价：3604700.00"
+    ),
+]
+_RUN233_QUOTE = "投标总价：3604700.00"
+# 生产原形态：报价声明含税、限价原文无口径 → R46-A 不对称停比（仍须降级）
+_RUN233_TAX_PAGES = [
+    _page("投标分项报价表\n合计 3604700.00\n投标总价（含税）：3604700.00"),
+]
+
+
+def _run233_criteria():
+    # 复合义务条款（"不得缺漏，同时不得超过…"）→ 维持进快审，由复算闸门兜底
+    return [{
+        "code": "P1", "name": "投标报价完整性及限价", "score_type": "veto",
+        "check_type": "human_only", "params": {},
+        "source_quote": "投标报价不得缺漏，同时不得超过规定的最高限价365万元，否则投标文件将被否决。",
+    }]
+
+
+_RUN233_REASON = (
+    "分项报价表载明投标总价（含税）为3604700.00元，超过最高投标限价365万元，"
+    "按条款应作无效标处理。"
+)
+
+
+def test_quick_reject_cross_unit_claim_downgraded():
+    """run233 主用例：跨单位「超过限价」断言被确定性复算证伪 → 降级为线索。"""
+    gateway = FakeGateway(items=[{
+        "code": "P1", "status": "reject", "reason": _RUN233_REASON,
+        "evidence": [{"quote": _RUN233_QUOTE, "document_id": 1, "page_no": 1}],
+    }])
+    results = light.review_bidder_qualification(
+        _run233_criteria(), _RUN233_PAGES, "synthetic", gateway)
+    r = results["P1"]
+    assert r.status == "pass"
+    assert r.reject_source == ""
+    assert r.evidence_items == []
+    assert r.needs_human_check is True
+    assert "复算" in r.reason and "≤ 最高限价" in r.reason
+    assert "建议否决" not in r.reason
+    assert _RUN233_REASON[:20] in r.reason  # 线索保留
+
+
+def test_quick_reject_tax_asymmetric_shape_still_downgraded():
+    """run233 生产原形态：含税报价 vs 无口径限价 → 复算不可比同样不支撑 reject。"""
+    gateway = FakeGateway(items=[{
+        "code": "P1", "status": "reject", "reason": _RUN233_REASON,
+        "evidence": [{"quote": "投标总价（含税）：3604700.00", "document_id": 1, "page_no": 1}],
+    }])
+    results = light.review_bidder_qualification(
+        _run233_criteria(), _RUN233_TAX_PAGES, "synthetic", gateway)
+    r = results["P1"]
+    assert r.status == "pass"
+    assert r.reject_source == ""
+    assert r.needs_human_check is True
+    assert "不作为否决依据" in r.reason
+    assert "建议否决" not in r.reason
+
+
+def test_quick_reject_confirmed_over_limit_still_rejects():
+    """真超限（370 万 > 365 万）复算成立 → reject 保留（防过杀回归）。"""
+    pages = [_page(
+        "投标分项报价表\n合计 3700000.00\n投标总价：3700000.00")]
+    gateway = FakeGateway(items=[{
+        "code": "P1", "status": "reject",
+        "reason": "分项报价表载明投标总价为3700000.00元，超过最高投标限价365万元，按条款应作无效标处理。",
+        "evidence": [{"quote": "投标总价：3700000.00", "document_id": 1, "page_no": 1}],
+    }])
+    results = light.review_bidder_qualification(
+        _run233_criteria(), pages, "synthetic", gateway)
+    r = results["P1"]
+    assert r.status == "fail"
+    assert r.reject_source == "llm"
+    assert len(r.evidence_items) == 1
+
+
+def test_quick_reject_price_claim_uncomputable_limit_downgraded():
+    """限价无法确定性换算复算 → 跨单位比较结论不支撑 reject（宁漏勿错杀）。"""
+    criteria = [{
+        "code": "P1", "name": "投标报价完整性及限价", "score_type": "veto",
+        "check_type": "human_only", "params": {},
+        "source_quote": "投标报价不得缺漏，同时不得超过规定的最高限价，否则投标文件将被否决。",
+    }]
+    gateway = FakeGateway(items=[{
+        "code": "P1", "status": "reject", "reason": _RUN233_REASON,
+        "evidence": [{"quote": _RUN233_QUOTE, "document_id": 1, "page_no": 1}],
+    }])
+    results = light.review_bidder_qualification(
+        criteria, _RUN233_PAGES, "synthetic", gateway)
+    r = results["P1"]
+    assert r.status == "pass"
+    assert r.needs_human_check is True
+    assert "不作为否决依据" in r.reason
+    assert "建议否决" not in r.reason
+
+
+def test_quick_reject_non_price_claim_untouched():
+    """非价格断言 reject 零干预（复算闸门只管比较型断言）。"""
+    pages = [_page("资质证书显示等级为二级，低于招标要求的一级资质。")]
+    criteria = [{"code": "R1", "name": "资质等级", "score_type": "veto",
+                 "check_type": "human_only", "params": {}}]
+    gateway = FakeGateway(items=[{
+        "code": "R1", "status": "reject", "reason": "资质等级低于要求",
+        "evidence": [{"quote": "资质证书显示等级为二级", "document_id": 1, "page_no": 1}],
+    }])
+    results = light.review_bidder_qualification(criteria, pages, "synthetic", gateway)
+    assert results["R1"].status == "fail"
+    assert results["R1"].reject_source == "llm"
+
+
+class _CapturingGateway(FakeGateway):
+    def chat_json(self, system, user, out_model, **kwargs):
+        self.last_system = system
+        self.last_user = user
+        return super().chat_json(system, user, out_model, **kwargs)
+
+
+def test_payload_declares_units():
+    """快审 payload 单位声明（R47）：报价带元、限价注记换算、prompt 有单位规则。"""
+    gateway = _CapturingGateway(items=[{
+        "code": "P1", "status": "concern", "reason": "无法判断",
+    }])
+    light.review_bidder_qualification(
+        _run233_criteria(), _RUN233_PAGES, "synthetic", gateway)
+    import json
+    payload = json.loads(gateway.last_user)
+    assert "元" in payload["facts"]["bid_price"]
+    rule = payload["rules"][0]
+    assert "3,650,000" in rule.get("price_limit_check_note", "") + rule.get("det_limit_check", "") + rule.get("price_limit_note", "")
+    assert "同一单位" in gateway.last_system
+    assert light.PROMPT_VERSION.startswith("2026-12-02")
+
+
+def test_ceiling_clause_precheck_within_settles_pass():
+    """纯限价条款确定性前置：报价未超限 → 直接 pass，不进快审（R47）。"""
+    pages = [_page("投标总价：3604700.00")]
+    criteria = [{"code": "C1", "name": "投标报价不得超过最高限价", "score_type": "veto",
+                 "check_type": "human_only", "params": {},
+                 "source_quote": "最高投标限价365万元，超过最高投标限价的投标将被否决。"}]
+    gateway = FakeGateway(items=[])
+    results = light.review_bidder_qualification(criteria, pages, "synthetic", gateway)
+    r = results["C1"]
+    assert r.status == "pass"
+    assert r.deterministic == "pass"
+    assert gateway.calls == 0
+    assert "≤ 最高限价" in r.reason
+
+
+def test_ceiling_clause_precheck_exceeded_is_deterministic_fail():
+    """纯限价条款真超限 → 确定性否决点（ADR0017 硬性不符），不靠 LLM。"""
+    pages = [_page("投标总价：3700000.00")]
+    criteria = [{"code": "C1", "name": "投标报价不得超过最高限价", "score_type": "veto",
+                 "check_type": "human_only", "params": {},
+                 "source_quote": "最高投标限价365万元，超过最高投标限价的投标将被否决。"}]
+    gateway = FakeGateway(items=[])
+    results = light.review_bidder_qualification(criteria, pages, "synthetic", gateway)
+    r = results["C1"]
+    assert r.status == "fail"
+    assert r.reject_source == "deterministic"
+    assert "事实与规则原文矛盾" in r.reason
+    assert gateway.calls == 0
+
+
+def test_quick_recheck_gate_rollback_switch(monkeypatch):
+    """BID_EVAL_QUICK_PRICE_RECHECK=0 回退：复算闸门与前置均停用。"""
+    monkeypatch.setenv("BID_EVAL_QUICK_PRICE_RECHECK", "0")
+    gateway = FakeGateway(items=[{
+        "code": "P1", "status": "reject", "reason": _RUN233_REASON,
+        "evidence": [{"quote": _RUN233_QUOTE, "document_id": 1, "page_no": 1}],
+    }])
+    results = light.review_bidder_qualification(
+        _run233_criteria(), _RUN233_PAGES, "synthetic", gateway)
+    assert results["P1"].status == "fail"  # 旧行为：引文命中即建议否决

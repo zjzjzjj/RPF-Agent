@@ -884,6 +884,19 @@ def math_scope_filter_enabled() -> bool:
     )
 
 
+def quick_price_recheck_enabled() -> bool:
+    """快审「报价超限价」类 reject 的确定性复算闸门（R47，默认开）。
+
+    2026-12-02 测试8 run233 实证：LLM 快审跨单位比数（3604700.00 元 vs
+    "365万元"）误判超限 → 建议否决。闸门对比较断言做确定性复算，复算证伪/
+    不可复算的 reject 降级为线索；纯限价条款同时确定性前置结案。
+    置 0（BID_EVAL_QUICK_PRICE_RECHECK=0）跳过闸门与前置，供紧急回退。
+    """
+    return os.environ.get("BID_EVAL_QUICK_PRICE_RECHECK", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
 def veto_llm_enabled() -> bool:
     """资格与符合性 AI 深评默认开启；关闭时不能宣称全自动评审完成。"""
     return os.environ.get("BID_EVAL_VETO_LLM", "1").strip().lower() not in (

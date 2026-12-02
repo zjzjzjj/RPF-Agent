@@ -298,3 +298,97 @@ def test_misbasis_no_longer_creates_false_exceeded():
     assert result.status == "pass"
     assert "1,904" not in result.message  # 不再有 ×1.06 错误换算
     assert "1,872,000" in result.message
+
+
+# ---------------------------------------------------------------------------
+# R47：compare_bid_to_limit 单源比对 + 跨单位误否决防线（2026-12-02 测试8 run233）
+# ---------------------------------------------------------------------------
+def test_compare_within_run233_shape():
+    """run233 形态（双盲口径）：报价 3,604,700 元 vs 限价 3,650,000 元 → 未超限。"""
+    from app.engine.price_limit import compare_bid_to_limit
+
+    cmp = compare_bid_to_limit(
+        D("3604700"), None, None, {"max_amount_yuan": "3650000"}, "")
+    assert cmp.state == "within"
+    assert "3,604,700.00" in cmp.message
+    assert "≤ 最高限价 3,650,000.00" in cmp.message
+
+
+def test_compare_exceeded_message_unchanged():
+    """真超限文案逐字不变（既有断言锚）。"""
+    from app.engine.price_limit import compare_bid_to_limit
+
+    cmp = compare_bid_to_limit(
+        D("3700000"), None, None, {"max_amount_yuan": "3650000"}, "")
+    assert cmp.state == "exceeded"
+    assert cmp.message == "投标报价 3,700,000.00 超过最高限价 3,650,000.00"
+
+
+def test_compare_params_wan_healed_by_text():
+    """params 填未换算万数（365）、原文「365万元」→ 原文为准换算 3,650,000。"""
+    from app.engine.price_limit import compare_bid_to_limit
+
+    cmp = compare_bid_to_limit(
+        D("3604700"), None, None, {"max_amount_yuan": "365"},
+        "投标报价不得超过最高投标限价365万元。")
+    assert cmp.state == "within"
+    assert "3,650,000.00" in cmp.message
+    assert "限价以细则原文解析为准" in cmp.message
+
+
+def test_compare_small_limit_magnitude_guard():
+    """限价 <1 万且报价更高 → 量级异常落 skipped，不硬判 exceeded（疑似未换算）。"""
+    from app.engine.price_limit import compare_bid_to_limit
+
+    cmp = compare_bid_to_limit(
+        D("3604700"), True, None, {"max_amount_yuan": "365"}, "")
+    assert cmp.state == "skipped"
+    assert "量级" in cmp.message and "疑似未换算" in cmp.message
+    assert "超过最高限价" not in cmp.message
+    assert "3,650,000.00" in cmp.message  # 按万元换算后的提示
+
+
+def test_compare_unit_price_kind_skips():
+    from app.engine.price_limit import compare_bid_to_limit
+
+    cmp = compare_bid_to_limit(
+        D("3604700"), True, None, {"price_limit_kind": "unit_price"},
+        "最高限价 98230.00元/万套。")
+    assert cmp.state == "skipped"
+    assert cmp.message == "单价型限价（元/万套），未作总价比对（注记）"
+
+
+def test_compare_asymmetric_tax_stops():
+    from app.engine.price_limit import compare_bid_to_limit
+
+    cmp = compare_bid_to_limit(
+        D("3604700"), None, None,
+        {"max_amount_yuan": "3650000", "price_includes_tax": False}, "")
+    assert cmp.state == "skipped"
+    assert cmp.message == "含税/不含税口径不对称且无法换算，未作限价比对（注记）"
+
+
+def test_parse_yearly_yuan_unit():
+    """分年度限价写「元」字面也要认（R47 单位纠察）。"""
+    out, warn = parse_price_limit_text(
+        "最高限价：第一年度1519800元，第二年度1683200元。")
+    assert warn is None
+    assert out is not None
+    assert out["yearly_max_amount_yuan"] == ["1519800", "1683200"]
+
+
+def test_ceiling_claim_and_pure_clause_predicates():
+    from app.engine.price_limit import (
+        is_ceiling_exceedance_claim, is_pure_ceiling_clause,
+    )
+
+    assert is_ceiling_exceedance_claim(
+        "分项报价表载明投标总价（含税）为3604700.00元，超过最高投标限价365万元，按条款应作无效标处理")
+    assert not is_ceiling_exceedance_claim("投标报价未超过最高限价")
+    assert not is_ceiling_exceedance_claim("资质等级低于要求")
+    assert is_pure_ceiling_clause({
+        "name": "投标报价不得超过最高限价", "source_quote": "超过最高投标限价365万元的作无效标处理"})
+    # 复合义务条款（run233 形态）不做确定性前置
+    assert not is_pure_ceiling_clause({
+        "name": "投标报价完整性及限价",
+        "source_quote": "投标报价不得缺漏，同时不得超过规定的最高限价，否则投标文件将被否决"})

@@ -36,7 +36,7 @@ from app.engine.facts import BidFacts, extract_bid_facts
 from app.engine.objective import run_check
 
 SCHEMA_VERSION = 3
-PROMPT_VERSION = "2026-11-23.qual-light.3"
+PROMPT_VERSION = "2026-12-02.qual-light.4"
 RULE_TEXT_LIMIT = 300
 MAX_REJECT_QUOTES = 5
 
@@ -55,6 +55,9 @@ reject 必须附 evidence 数组：反面原文逐字摘录（≥10 字，不得
 若 input_complete=false（输入为节选），任何“材料缺失”结论只能给 concern，不得给 pass；
 但已有逐字反面原文的 reject 不受此限（引文本身即证明）。
 签章、盖章、签字、照片、现场密封、递交时间、平台记录等需要原件/视觉/外部记录的事项，一律给 concern。
+金额比较必须先换算到同一单位再比：系统内金额一律以“元”为准，规则原文“X万元”=X×10000元；
+涉及报价/限价等数值比较的 reject，reason 中必须给出换算为元后的双方数值与比较式；
+不得跨单位直接比数（例如把 3604700.00 元 直接与 “365万元” 比大小）；单位无法确定时只能给 concern，不得 reject。
 严格输出 JSON：{"items":[{"code":"条款code","status":"pass|concern|reject","reason":"简短理由",
 "evidence":[{"quote":"逐字原文","document_id":1,"page_no":3}]}]}
 每个待审条款都必须出现一次；没有把握就写 concern。"""
@@ -136,12 +139,12 @@ def _page_text(pages: list[dict]) -> str:
     return "\n".join(str(p.get("text") or "") for p in pages)
 
 
-def _rule_payload(criterion: dict) -> dict:
+def _rule_payload(criterion: dict, facts=None) -> dict:
     def cut(value) -> str:
         text = str(value or "")
         return text[:RULE_TEXT_LIMIT]
 
-    return {
+    out = {
         "code": criterion.get("code"),
         "name": cut(criterion.get("name")),
         "description": cut(criterion.get("description")),
@@ -149,6 +152,36 @@ def _rule_payload(criterion: dict) -> dict:
         "check_type": criterion.get("check_type") or "human_only",
         "params": criterion.get("params") or {},
     }
+    # R47 单位注记（2026-12-02 测试8 run233）：限价以元为准给出确定性解析值
+    # 与比对结论，从源头压掉 LLM 跨单位比数（"3604700.00 元" vs "365万元"）。
+    # 解析不到限价就不注入（不猜）。
+    if facts is not None and getattr(facts, "bid_price", None) is not None:
+        from app.engine.price_limit import (
+            compare_bid_to_limit, fmt_yuan, parse_price_limit_text,
+        )
+
+        blob = "\n".join(
+            str(criterion.get(k) or "") for k in ("name", "description", "source_quote")
+        )
+        parsed, _warn = parse_price_limit_text(blob) if blob else (None, None)
+        if parsed:
+            from app.engine.price_limit import resolve_limit_keys
+
+            total, yearly, _incl, _rate, _kind = resolve_limit_keys(parsed)
+            limit_value = total or (sum(yearly) if yearly else None)
+            if limit_value is not None:
+                out["price_limit_note"] = (
+                    f"确定性解析：最高限价 {fmt_yuan(limit_value)} 元"
+                    "（原文「万元」已换算为元；系统内金额一律以元为准）"
+                )
+        cmp = compare_bid_to_limit(
+            facts.bid_price, facts.bid_price_includes_tax,
+            facts.bid_price_tax_rate,
+            dict(criterion.get("params") or {}), blob,
+        )
+        if cmp.state in ("within", "exceeded"):
+            out["det_limit_check"] = cmp.message + "（系统已换算为元后比较，以此为准）"
+    return out
 
 
 def _facts_summary(facts: BidFacts) -> dict:
@@ -240,6 +273,57 @@ def _verified_counter_quotes(evidence, pages: list[dict]) -> list[dict]:
     return verified
 
 
+def _price_claim_recheck(
+    reason: str, criterion: dict, facts, criteria: list[dict]
+) -> tuple[bool, str]:
+    """「报价超过最高限价族」比较断言的确定性复算闸门（R47，2026-12-02）。
+
+    返回 ``(断言被证伪/不可复算, 复算说明)``。引文只能证明两个操作数存在，
+    不能证明比较关系成立——LLM 曾把 3604700.00 元 与 "365万元" 跨单位比数
+    误判超限（测试8 run233）。仅对超限比较断言生效；非价格断言零干预。
+    复算口径与 _check_math 同源（compare_bid_to_limit 单源）：
+    - within → 断言证伪（驳回 reject）；
+    - exceeded → 断言成立（reject 保留，真超限不误杀）；
+    - 无法复算（限价解析不到/口径不可比/歧义）→ 同样不支撑 reject
+      （宁漏勿错杀；真超限场景由确定性路径硬判）。
+    """
+    from app.engine.price_limit import compare_bid_to_limit, is_ceiling_exceedance_claim
+
+    if not config.quick_price_recheck_enabled():
+        return False, ""
+    if not is_ceiling_exceedance_claim(reason):
+        return False, ""
+    params = dict(criterion.get("params") or {})
+    rule_text = "\n".join(
+        str(criterion.get(k) or "") for k in ("name", "description", "source_quote")
+    )
+    cmp = compare_bid_to_limit(
+        facts.bid_price, facts.bid_price_includes_tax,
+        facts.bid_price_tax_rate, params, rule_text,
+    )
+    if cmp.state == "skipped" and "未解析到最高限价金额" in cmp.message:
+        # 限价可能写在另一条款原文里（run233：限价在 c8 原文、reject 挂在
+        # 分项报价表条款）——回退用全部条款原文再解析一次；parse_price_limit_text
+        # 自带"多个不等总价→歧义不猜"保护。
+        all_text = "\n".join(
+            "\n".join(str(c.get(k) or "") for k in ("name", "description", "source_quote"))
+            for c in criteria or []
+        )
+        if all_text.strip():
+            cmp = compare_bid_to_limit(
+                facts.bid_price, facts.bid_price_includes_tax,
+                facts.bid_price_tax_rate, {}, all_text,
+            )
+    if cmp.state == "within":
+        return True, f"确定性复算：{cmp.message}（金额已换算为元后比较）"
+    if cmp.state == "exceeded":
+        return False, cmp.message
+    return True, (
+        f"限价金额未能确定性换算为同一单位（元）复算（{cmp.message}），"
+        "跨单位比较结论不作为否决依据"
+    )
+
+
 def _call_quick_review(gateway, payload: dict, data_class: str) -> _QuickReview | None:
     from app.llm.request_sizing import ReviewContextExceeded, assert_request_fits
 
@@ -267,6 +351,7 @@ def review_bidder_qualification(criteria: list[dict], pages: list[dict], data_cl
                                 gateway=None) -> dict[str, LightResult]:
     """One deterministic precheck + one consolidated LLM screen for this bidder."""
     from app.engine.auto_review import is_external_requirement
+    from app.engine.price_limit import is_pure_ceiling_clause
     from app.services.automatic_scoring_service import _is_visual_requirement
 
     facts = extract_bid_facts(_page_text(pages))
@@ -299,9 +384,31 @@ def review_bidder_qualification(criteria: list[dict], pages: list[dict], data_cl
                 }, facts, criterion=criterion)
                 det = _deterministic_state(primitive)
             else:
-                primitive = run_check(
-                    check_type, params, facts, criterion=criterion
-                )
+                primitive = None
+                # 纯限价条款确定性前置（R47，2026-12-02）：报价 vs 限价先用
+                # 元口径确定性比对结案，不留给 LLM 跨单位比数；复合义务条款
+                # （如"不得缺漏，同时不得超过最高限价"）不适用、维持进快审
+                # （归并处的复算闸门兜底）。
+                if config.quick_price_recheck_enabled() and is_pure_ceiling_clause(criterion):
+                    from app.engine.models import PrimitiveResult as _PR
+                    from app.engine.price_limit import compare_bid_to_limit
+
+                    blob = "\n".join(
+                        str(criterion.get(k) or "")
+                        for k in ("name", "description", "source_quote")
+                    )
+                    cmp = compare_bid_to_limit(
+                        facts.bid_price, facts.bid_price_includes_tax,
+                        facts.bid_price_tax_rate, params, blob,
+                    )
+                    if cmp.state == "within":
+                        primitive = _PR("pass", cmp.message)
+                    elif cmp.state == "exceeded":
+                        primitive = _PR("fail", cmp.message, need_human=True)
+                if primitive is None:
+                    primitive = run_check(
+                        check_type, params, facts, criterion=criterion
+                    )
                 det = _deterministic_state(_apply_scan_hint(primitive, check_type, scan_hint)) if primitive else "unknown"
         except Exception:  # noqa: BLE001 - a broken primitive must not fail the run
             primitive = None
@@ -335,7 +442,7 @@ def review_bidder_qualification(criteria: list[dict], pages: list[dict], data_cl
             "facts": _facts_summary(facts),
             # Only unresolved clauses are sent: deterministic pass/fail/concern
             # and visual/external clauses are already settled without the LLM.
-            "rules": [_rule_payload(c) for c in pending],
+            "rules": [_rule_payload(c, facts) for c in pending],
             "pages": digest,
         }
         try:
@@ -402,10 +509,21 @@ def review_bidder_qualification(criteria: list[dict], pages: list[dict], data_cl
                     + "（轻量预检，不构成完整资格审查）"
                 )
             else:
-                result.reason = "通过（确定性预检符合，轻量预检，不构成完整资格审查）"
+                # 文案富化（R47）：附上确定性预检证据（如「投标报价 X ≤ 最高限价 Y」），
+                # 让通过结论的比对依据对用户可见。
+                result.reason = (
+                    "通过（确定性预检符合，轻量预检，不构成完整资格审查）——"
+                    + result.reason.removeprefix("确定性预检：")
+                )[:600]
         elif quick_status == "reject":
+            # 双闸（R47，2026-12-02）：引文逐字命中 AND 比较断言确定性复算
+            # 未被证伪，reject 才生效。比较断言（如"报价超过最高限价"）的
+            # 引文只证操作数存在、不证比较关系成立——跨单位比数误判（测试8
+            # run233）由复算闸门驳回；非价格断言零干预。
             verified = _verified_counter_quotes(quick_evidence, pages)
-            if verified:
+            refuted, recheck_note = _price_claim_recheck(
+                quick_reason, criterion, facts, criteria)
+            if verified and not refuted:
                 result.status = "fail"
                 result.reject_source = "llm"
                 result.evidence_items = verified
@@ -414,8 +532,13 @@ def review_bidder_qualification(criteria: list[dict], pages: list[dict], data_cl
             else:
                 result.status = "pass"
                 result.needs_human_check = True
-                result.reason = ("通过（未见确定性否决点）：快审拟判不符合但反面引文未能逐字核验，"
-                                 "线索保留——" + quick_reason[:400])
+                detail = ""
+                if not verified:
+                    detail += "反面引文未能逐字核验，"
+                if refuted:
+                    detail += "数值比较经确定性复算不成立/不可复算——" + recheck_note + "；"
+                result.reason = ("通过（未见确定性否决点）：快审拟判不符合但" + detail
+                                 + "线索保留——" + quick_reason[:400])
         elif quick_status == "pass":
             result.status = "pass"
             # 节选 pass 的覆盖有限：结论仍是 pass，但归入待人工核对（误放须可见）

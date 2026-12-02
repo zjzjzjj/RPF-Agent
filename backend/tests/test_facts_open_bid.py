@@ -103,3 +103,25 @@ def test_all_limit_context_returns_none() -> None:
     facts = extract_bid_facts(text)
     # 限价值被护栏剔除后无候选；标签级"投标总价"也不存在 → 走不到报价
     assert facts.bid_price != Decimal("1872000"), facts.bid_price
+
+
+def test_items_total_wan_unit() -> None:
+    """分项报价表合计以万元计 → ×10000 归一为元（R47 单位纠察）。"""
+    text = """投标分项报价表
+序号 名称 数量 单价 金额
+1 烟丝检验仪器 5 72.094 360.47
+合计 360.47 万元
+投标总价：3604700.00
+"""
+    facts = extract_bid_facts(text)
+    assert facts.price_items_total == Decimal("3604700"), facts.price_items_total
+
+
+def test_contextual_price_wan_suffix() -> None:
+    """「¥179.67万」型万元缩写 → 1796700（R47）；数量词「万套」不误伤。"""
+    text = "开标一览表\n投标总价：¥179.67万\n"
+    facts = extract_bid_facts(text)
+    assert facts.bid_price == Decimal("1796700"), facts.bid_price
+    text2 = "开标一览表\n投标报价 ¥1,000万套 采购数量\n投标总价：2545211.58\n"
+    facts2 = extract_bid_facts(text2)
+    assert facts2.bid_price == Decimal("2545211.58"), facts2.bid_price

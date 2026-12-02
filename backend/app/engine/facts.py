@@ -20,7 +20,8 @@ _RUN_UPPER = re.compile(r"[零壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元�
 _RE_PRICE_TOTAL_ROW = re.compile(
     r"投标总价\s*[：:（(]*(?:大写|小写)?[）)]?\s*[|｜]?\s*([\d,，]+(?:\.\d+)?)\s*(万\s*元)?"
 )
-_RE_PRICE_SYMBOL = re.compile(r"[¥￥]\s*([\d,，]+(?:\.\d+)?)")
+# 尾缀"万"=万元缩写（¥179.67万 → 1796700）；"万套/万人/万台"等数量词不算
+_RE_PRICE_SYMBOL = re.compile(r"[¥￥]\s*([\d,，]+(?:\.\d+)?)\s*(万(?![套人份次台件]))?")
 _RE_PRICE_TOTAL_CN = re.compile(r"投标总价人民币([零壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元整]+)")
 # 分项/报价表合计（2026-11-24 R45-A 锚定重做）：旧版取全文**第一个裸"合计"行**，
 # 会命中标书里其它表格的合计——测试6 实证海晟抽到 698,010、小河流 4,896.28
@@ -30,11 +31,12 @@ _RE_PRICE_TOTAL_CN = re.compile(r"投标总价人民币([零壹贰叁肆伍陆�
 # 正则全部行级 + 有界量词（沿 _RE_ITEM_LINE 的防灾难性回溯教训，勿改回 finditer 嵌套量词）。
 _RE_ITEMS_ANCHOR = re.compile(r"分项报价表|投标分项报价表|开标一览表|报价一览表|价格一览表")
 _RE_ITEMS_TOTAL_ROW = re.compile(
-    r"^\s*[|｜]?\s*(?:合计|总计|投标总价)\s*[|｜]?\s*([\d,，]+(?:\.\d+)?)"
+    r"^\s*[|｜]?\s*(?:合计|总计|投标总价)\s*[|｜]?\s*([\d,，]+(?:\.\d+)?)\s*(万\s*元)?"
 )
 # 弱语境标签（无锚点时的唯一退路）：标签词自带语境，不是裸"合计"
+# 单位兼容"万元"（R47 单位纠察：分项表以万元计旧正则漏换算 → 假"分项合计不一致"）
 _RE_ITEMS_TOTAL_LABEL = re.compile(
-    r"^\s*[|｜]?\s*(?:分项合计|合计金额|总计金额)\s*[|｜]?\s*([\d,，]+(?:\.\d+)?)", re.M
+    r"^\s*[|｜]?\s*(?:分项合计|合计金额|总计金额)\s*[|｜]?\s*([\d,，]+(?:\.\d+)?)\s*(万\s*元)?", re.M
 )
 # 同行出现数量/单位列头词 → 该"合计"是数量合计不是金额合计
 _RE_ITEMS_QTY_WORDS = re.compile(r"数量|单位|台|套|个")
@@ -183,6 +185,8 @@ def _contextual_price(text: str) -> Decimal | None:
         value = _money(m.group(1))
         if value is None:
             continue
+        if m.group(2):  # "¥179.67万" 型：万元缩写 → ×10000（R47 单位纠察）
+            value *= Decimal(10_000)
         context = text[max(0, m.start() - 40) : m.start()]
         if any(k in context for k in ("投标总价", "投标报价", "总报价", "报价")):
             return value
@@ -206,6 +210,11 @@ _PRICE_SECTION_WINDOW = 2000
 _RE_MONEY_LIKE = re.compile(
     r"(?<![\d.a-zA-Z])(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{5,}(?:\.\d+)?)(?![\d.]*%[^\d]|[\d.]*%\s)"
 )
+# 万元缩写金额（"179.67万元"）：裸数字不到 5 位不入 _RE_MONEY_LIKE，单独收；
+# 只认「万元」不认裸「万」（防"万套/万人"数量词误伤）。R47 单位纠察。
+_RE_MONEY_WAN = re.compile(
+    r"(?<![\d.a-zA-Z])(\d{1,3}(?:,\d{3})*(?:\.\d+)?)\s*万\s*元"
+)
 _PRICE_CONTEXT_WORDS = ("投标价", "投标报价", "报价", "总价", "含增值税", "含税")
 _RE_TAX_RATE = re.compile(r"(\d{1,2}(?:\.\d+)?)\s*%")
 _RE_DATE_CONTEXT = re.compile(r"\d{4}\s*年|\d{1,2}\s*月|\d{4}[-/]\d")
@@ -216,9 +225,35 @@ _RE_LIMIT_CONTEXT = re.compile(r"限价|控制价|最高投标价|最高价")
 
 
 def _money_candidates(window: str) -> list[Decimal]:
-    """窗口内金额形态候选（≥10000；排除税率/日期/小额序号/限价语境）。"""
+    """窗口内金额形态候选（≥10000；排除税率/日期/小额序号/限价语境）。
+
+    「N万元」缩写形态单独收集并 ×10000（R47）；同一数字两种形态都命中时
+    只按万元形态计入（防 10000 倍双计）。
+    """
     out: list[Decimal] = []
+    wan_spans: list[tuple[int, int]] = []
+
+    def _ctx_ok(start: int, end: int) -> bool:
+        ctx = window[max(0, start - 6): end + 6]
+        if _RE_DATE_CONTEXT.search(ctx):
+            return False
+        # 限价/控制价语境：只看数字**前侧**（限价词总是修饰其后的数字；
+        # 后侧窗口会把"报价1796700 最高限价：1872000"里的真报价误剔）。
+        near = window[max(0, start - 24): start]
+        return not _RE_LIMIT_CONTEXT.search(near)
+
+    for m in _RE_MONEY_WAN.finditer(window):
+        wan_spans.append((m.start(1), m.end(1)))
+        try:
+            value = Decimal(m.group(1).replace(",", "")) * Decimal(10_000)
+        except InvalidOperation:
+            continue
+        if not _ctx_ok(m.start(1), m.end(1)):
+            continue
+        out.append(value)
     for m in _RE_MONEY_LIKE.finditer(window):
+        if any(s <= m.start(1) < e for s, e in wan_spans):
+            continue
         raw = m.group(1).replace(",", "")
         try:
             value = Decimal(raw)
@@ -226,15 +261,7 @@ def _money_candidates(window: str) -> list[Decimal]:
             continue
         if value < 10_000:
             continue
-        # 日期连写（20240601 形态或紧邻年月日）
-        ctx = window[max(0, m.start() - 6): m.end() + 6]
-        if _RE_DATE_CONTEXT.search(ctx):
-            continue
-        # 限价/控制价语境：只看数字**前侧**（限价词总是修饰其后的数字；
-        # 后侧窗口会把"报价1796700 最高限价：1872000"里的真报价误剔）。
-        # 前 24 字符覆盖"最高限价为人民币"等常见前缀，又不至于跨短语误伤。
-        near = window[max(0, m.start() - 24) : m.start()]
-        if _RE_LIMIT_CONTEXT.search(near):
+        if not _ctx_ok(m.start(1), m.end(1)):
             continue
         out.append(value)
     return out
@@ -400,6 +427,8 @@ def _extract_items_total(text: str) -> Decimal | None:
                     continue  # 数量合计不是金额合计（测试2「1.00」实证）
                 v = _money(lm.group(1))
                 if v is not None:
+                    if lm.group(2):
+                        v *= Decimal(10_000)  # 表内万元 → 元（R47）
                     candidates.append(v)
         if candidates:
             if all(c == candidates[0] for c in candidates):
@@ -413,6 +442,8 @@ def _extract_items_total(text: str) -> Decimal | None:
             continue
         v = _money(m.group(1))
         if v is not None:
+            if m.group(2):
+                v *= Decimal(10_000)  # 表内万元 → 元（R47）
             weak.append(v)
     if weak:
         if all(v == weak[0] for v in weak):
