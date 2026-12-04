@@ -152,7 +152,7 @@ def get_workbench(project_id: str) -> WorkbenchOut:
         unpriced = int(bidder_count - priced_count)
         if bidder_count == 0:
             stages.append(StageState(key="import", label="上传文件", state="pending",
-                                     detail="尚未导入项目包（zip：招标文件 + 各公司投标文件夹）"))
+                                     detail="尚未导入项目包（zip/rar：招标文件 + 各公司投标文件夹）"))
         elif unpriced > 0:
             stages.append(StageState(key="import", label="上传文件", state="active",
                                      detail=f"{bidder_count} 家公司 / {priced_count} 家抽价成功，"

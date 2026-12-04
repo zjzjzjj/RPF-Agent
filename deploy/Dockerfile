@@ -12,9 +12,11 @@ RUN pip install --no-cache-dir -r requirements-frozen.txt \
 # OpenCV / RapidOCR need these shared libraries in the slim runtime image.
 # 2026-11-23：apt 换清华镜像——deb.debian.org 直连实测 18s/包（构建缓存被挤掉后
 # 重建卡 15 分钟+），与 pip 层同源走镜像。
+# 2026-12-04：+unar——RAR 项目包解压后端（rarfile 头解析纯 Python，解压需外部工具；
+# Debian 的 unrar 在 non-free 不可用，unar（The Unarchiver）在 main 且支持 RAR4/5）。
 RUN sed -i 's|http://deb.debian.org|https://mirrors.tuna.tsinghua.edu.cn|g; s|https://deb.debian.org|https://mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list.d/debian.sources \
     && apt-get -o Acquire::Retries=2 -o Acquire::https::Timeout=30 update \
-    && apt-get -o Acquire::Retries=2 -o Acquire::https::Timeout=30 install -y --no-install-recommends libgl1 libglib2.0-0 libxcb1 \
+    && apt-get -o Acquire::Retries=2 -o Acquire::https::Timeout=30 install -y --no-install-recommends libgl1 libglib2.0-0 libxcb1 unar \
     && rm -rf /var/lib/apt/lists/*
 
 COPY backend /app/backend

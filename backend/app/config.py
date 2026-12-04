@@ -71,12 +71,12 @@ def upload_dir() -> Path:
 
 
 def import_dir() -> Path:
-    """项目包（zip）导入的解压暂存目录。"""
+    """项目包（zip/rar）导入的解压暂存目录。"""
     return Path(os.environ.get("BID_EVAL_IMPORT_DIR", data_dir() / "imports"))
 
 
 def import_max_zip_mb() -> int:
-    """项目包（zip）大小上限 MB。真实标书包（含数十份扫描件 PDF）可达数 GB，
+    """项目包（zip/rar）大小上限 MB。真实标书包（含数十份扫描件 PDF）可达数 GB，
     默认 8GB（2026-11-17 从 500MB 上调；3.5GB 利群商标条盒项目包实证）。"""
     return int(os.environ.get("BID_EVAL_IMPORT_MAX_ZIP_MB", "8192"))
 

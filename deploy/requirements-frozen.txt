@@ -51,6 +51,7 @@ python-dotenv==1.2.4
 python-multipart==0.0.32
 PyYAML==6.0.3
 rapidocr-onnxruntime==1.4.4
+rarfile==4.5
 reportlab==5.0.1
 shapely==2.2.0
 six==1.17.0

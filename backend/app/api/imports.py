@@ -1,7 +1,7 @@
-"""项目包导入 API：一个 zip（招标/ + 投标/公司名/）一键导入为评标项目。
+"""项目包导入 API：一个 zip/rar（招标/ + 投标/公司名/）一键导入为评标项目。
 
-同步预检（peek_zip）在建项目**之前**完成：结构不合法直接 4xx，
-不产生项目脏数据；解压/入库/抽价在后台 job（import_bundle）里做，
+同步预检（peek_zip，按魔数分派 zip/rar）在建项目**之前**完成：结构不合法
+直接 4xx，不产生项目脏数据；解压/入库/抽价在后台 job（import_bundle）里做，
 进度走 `GET /jobs/{id}` / SSE `GET /jobs/{id}/events`。
 """
 from __future__ import annotations
@@ -39,7 +39,8 @@ def _save_zip(upload: UploadFile, filename: str | None) -> Path:
     run_dir = config.import_dir() / f"imp_{uuid.uuid4().hex[:12]}"
     run_dir.mkdir(parents=True, exist_ok=True)
     safe = ingest_service.sanitize_filename(filename or "bundle.zip")
-    if not safe.lower().endswith(".zip"):
+    # 保留 .zip/.rar 后缀供排障识别；格式判定不看后缀（zip_intake 按魔数分派）
+    if not safe.lower().endswith((".zip", ".rar")):
         safe += ".zip"
     zip_path = run_dir / safe
 

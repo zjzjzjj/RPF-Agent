@@ -38,6 +38,34 @@ def test_create_returns_202(client, app_env) -> None:  # noqa: ANN001
     assert out["project_id"] and out["job_id"]
 
 
+def test_create_rar_returns_202(client, app_env) -> None:  # noqa: ANN001
+    """rar 项目包与 zip 同口径：预检过 → 202（魔数分派，不看后缀）。"""
+    from pathlib import Path
+
+    fixture = Path(__file__).parent / "fixtures" / "rar" / "standard.rar"
+    if not fixture.exists():
+        import pytest
+
+        pytest.skip("无 rar fixture")
+    from app.ingest.zip_intake import _ensure_rar_tool
+    from app.errors import RarUnsupported
+
+    try:
+        _ensure_rar_tool()
+    except RarUnsupported:
+        import pytest
+
+        pytest.skip("无 RAR 解压后端")
+    r = client.post(
+        "/api/projects/import-bundle",
+        files={"file": ("项目包.rar", fixture.read_bytes(), "application/x-rar-compressed")},
+        data={"name": "rar导入测试"},
+    )
+    assert r.status_code == 202, r.text
+    out = r.json()
+    assert out["project_id"] and out["job_id"]
+
+
 def test_not_a_zip(client, app_env) -> None:  # noqa: ANN001
     r = _post(client, b"this is not a zip")
     assert r.status_code == 422

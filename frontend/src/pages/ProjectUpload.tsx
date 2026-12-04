@@ -74,13 +74,13 @@ export default function ProjectUpload() {
           上传项目文件
         </Typography.Title>
         <Typography.Text type="secondary">
-          上传项目包（zip），系统自动解析招标文件、建档投标人并抽取报价
+          上传项目包（zip / rar），系统自动解析招标文件、建档投标人并抽取报价
         </Typography.Text>
       </div>
 
       <Card>
         <Upload.Dragger
-          accept=".zip"
+          accept=".zip,.rar"
           maxCount={1}
           showUploadList={false}
           disabled={importing || importMut.isPending}
@@ -105,7 +105,7 @@ export default function ProjectUpload() {
                 onError: (e: Error) => {
                   setUploading(false);
                   setProgress(null);
-                  message.error(e.message || "导入失败，请检查 zip 文件结构");
+                  message.error(e.message || "导入失败，请检查项目包文件结构");
                 },
                 onSuccess: () => {
                   setUploading(false);
@@ -121,10 +121,10 @@ export default function ProjectUpload() {
             <FileZipOutlined style={{ fontSize: 48, color: "#1677ff" }} />
           </p>
           <p className="ant-upload-text" style={{ fontSize: 16 }}>
-            点击或拖拽 zip 文件到此处上传
+            点击或拖拽 zip / rar 文件到此处上传
           </p>
           <p className="ant-upload-hint">
-            zip 内含两个顶层文件夹：<b>招标</b>（招标文件 PDF/Word）与
+            压缩包内含两个顶层文件夹：<b>招标</b>（招标文件 PDF/Word）与
             <b>投标</b>（每个公司一个文件夹，内含开标一览表与投标文件）
           </p>
         </Upload.Dragger>
@@ -178,7 +178,7 @@ export default function ProjectUpload() {
             showIcon
             style={{ marginTop: 16 }}
             message="导入失败"
-            description={importJob.error?.split(/\r?\n/, 1)[0] ?? "请检查 zip 文件结构后重试"}
+            description={importJob.error?.split(/\r?\n/, 1)[0] ?? "请检查项目包文件结构后重试"}
           />
         )}
 

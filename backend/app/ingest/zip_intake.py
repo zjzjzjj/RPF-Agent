@@ -1,8 +1,8 @@
-"""项目包（zip）解压与结构识别。
+"""项目包（zip/rar）解压与结构识别。
 
 输入格式（用户约定）：
 
-    项目包.zip
+    项目包.zip / 项目包.rar
     ├── 招标/                  招标文件 PDF/DOCX（首个 = 主招标文件，其余=补遗）
     └── 投标/
         ├── 公司甲/            每个公司一个文件夹（文件夹名 = 投标人名称，严格一层）
@@ -11,20 +11,31 @@
         │   └── …投标文件.pdf
         └── 公司乙/
 
-容错：资源管理器"压缩父文件夹"时 zip 内多一层包装根目录，自动逐层剥掉
+格式分派按文件魔数（`Rar!\\x1a\\x07` → rar，其余走 zipfile），
+不信任扩展名——`.zip` 后缀装 RAR 内容照样识别。
+
+容错：资源管理器"压缩父文件夹"时包内多一层包装根目录，自动逐层剥掉
 （最多 _MAX_WRAPPER_DEPTH 层单子目录链）。
 
 安全边界：
-- zip-slip：解压目标必须落在导入目录内，拒绝绝对路径/盘符/`..` 段；
+- zip-slip：解压目标必须落在导入目录内，拒绝绝对路径/盘符/`..` 段
+  （zip/rar 共用 `_entry_parts`/`_is_safe`）；
 - 文件名编码：Windows 打包的 zip 中文名多为 GBK 且不置 UTF-8 flag，
   zipfile 按 cp437 解出乱码，需转码修复（不修则「招标/投标」目录都识别不出）；
-- 限额：条目数与解压总量（config.import_*）；
+  rar 文件名由 rarfile 自行解码（实测 WinRAR -en ANSI 打包中文名正常）；
+- 限额：条目数与解压总量（config.import_*），zip/rar 同口径；
 - 嵌套压缩包（.zip/.7z/.rar）不解压，原样落盘并警告；
 - symlink/特殊文件跳过并警告。
+
+rar 依赖：头解析（peek）是 rarfile 纯 Python，零外部工具；
+解压需要解压后端（unrar/unar/7z/bsdtar 之一）——镜像由
+deploy/Dockerfile apt 提供 bsdtar，Windows 开发机回退探测
+WinRAR/7-Zip 默认安装路径（见 `_ensure_rar_tool`）。
 """
 from __future__ import annotations
 
 import logging
+import os
 import stat
 import zipfile
 from collections.abc import Iterable
@@ -34,6 +45,7 @@ from pathlib import Path, PurePosixPath
 from app import config
 from app.errors import (
     ImportBundleError,
+    RarUnsupported,
     ZipDuplicateBidder,
     ZipEmptyTender,
     ZipMissingBidDir,
@@ -56,6 +68,73 @@ _MAX_WRAPPER_DEPTH = 5
 _MAX_NAME_LEN = 255  # Bidder.name = String(255)
 
 _CHUNK = 1024 * 1024
+
+# RAR4/RAR5 签名共同前缀（52 61 72 21 1A 07；随后 RAR4=00，RAR5=01 00）
+_RAR_MAGIC = b"Rar!\x1a\x07"
+
+
+def _is_rar(path: Path) -> bool:
+    """按魔数识别 RAR——不信任扩展名（`.zip` 后缀装 RAR 内容照样走 rar 分支）。"""
+    try:
+        with path.open("rb") as f:
+            return f.read(len(_RAR_MAGIC)) == _RAR_MAGIC
+    except OSError:
+        return False
+
+
+def _rarfile_mod():  # noqa: ANN202 — 返回值是模块，避免顶层 import 拖累 zip 路径
+    """懒加载 rarfile：未安装时只影响 rar 分支（zip 导入不受牵连）。"""
+    try:
+        import rarfile
+    except ImportError as e:  # pragma: no cover — requirements 已声明，防手工裁剪环境
+        raise RarUnsupported(
+            "服务端未安装 rarfile 组件（pip install rarfile），无法导入 RAR 项目包"
+        ) from e
+    return rarfile
+
+
+def _windows_rar_tools() -> list[tuple[str, Path]]:
+    """Windows 常见安装路径 → (rarfile 工具变量名, 可执行文件)；非 Windows 返回空。"""
+    if os.name != "nt":
+        return []
+    pf = os.environ.get("ProgramFiles") or r"C:\Program Files"
+    pf86 = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
+    out: list[tuple[str, Path]] = []
+    for base in (Path(pf), Path(pf86)):
+        out.append(("UNRAR_TOOL", base / "WinRAR" / "UnRAR.exe"))
+        out.append(("SEVENZIP_TOOL", base / "7-Zip" / "7z.exe"))
+    return out
+
+
+def _ensure_rar_tool() -> None:
+    """确认 rarfile 有可用解压后端，否则抛 RarUnsupported（fail-fast）。
+
+    探测顺序：`BID_EVAL_UNRAR_TOOL` 显式指定 → PATH（unrar/unar/7z/bsdtar，
+    rarfile 自带顺序）→ Windows 常见安装路径（WinRAR/7-Zip）。成功结果由
+    rarfile 缓存，重复调用零开销。
+    """
+    rf = _rarfile_mod()
+    env_tool = os.environ.get("BID_EVAL_UNRAR_TOOL")
+    if env_tool:
+        rf.UNRAR_TOOL = env_tool
+    try:
+        rf.tool_setup()
+        return
+    except rf.RarCannotExec:
+        pass
+    for var, exe in _windows_rar_tools():
+        if not exe.exists():
+            continue
+        setattr(rf, var, str(exe))
+        try:
+            rf.tool_setup(force=True)
+            return
+        except rf.RarCannotExec:
+            continue
+    raise RarUnsupported(
+        "服务端缺少 RAR 解压组件（需 unrar/unar/7z/bsdtar 之一），"
+        "请安装后重试或改用 zip 项目包"
+    )
 
 
 @dataclass(frozen=True)
@@ -298,28 +377,71 @@ def plan_from_names(names: Iterable[str]) -> BundlePlan:
 
 
 def peek_zip(zip_path: Path) -> BundlePlan:
-    """同步预检：只读中央目录判结构，不做解压。失败抛 ImportBundleError 子类。"""
+    """同步预检：只读归档目录判结构，不做解压。zip/rar 同口径（魔数分派）。
+
+    失败抛 ImportBundleError 子类；RAR 还会 fail-fast 确认解压组件就位
+    （防「预检过了、建了项目、解压 job 才报缺组件」的脏数据）。
+    """
     max_zip = config.import_max_zip_mb() * 1024 * 1024
     if zip_path.stat().st_size > max_zip:
         raise ZipTooLarge(
             f"项目包超出大小限制（{config.import_max_zip_mb()} MB）",
             detail={"limit_mb": config.import_max_zip_mb()},
         )
+    if _is_rar(zip_path):
+        return _peek_rar(zip_path)
     try:
         zf = zipfile.ZipFile(zip_path)
     except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError) as e:
-        raise ImportBundleError(f"项目包不是有效的 zip 文件：{e}") from e
+        raise ImportBundleError(f"项目包不是有效的 zip/rar 文件：{e}") from e
     with zf:
         infos = zf.infolist()
         _check_limits(infos)
         return plan_from_names([_decoded(i) for i in infos])
 
 
+def _peek_rar(rar_path: Path) -> BundlePlan:
+    """RAR 预检：头解析是 rarfile 纯 Python（不 spawn 工具），但组件就位须先确认。"""
+    rf = _rarfile_mod()
+    _ensure_rar_tool()
+    try:
+        with rf.RarFile(rar_path) as archive:
+            # 头加密（-hp）时 infolist 静默为空——先判 needs_password 给出可操作提示
+            if archive.needs_password():
+                raise RarUnsupported("加密的 RAR 项目包暂不支持，请解密后重新打包上传")
+            infos = archive.infolist()
+    except rf.Error as e:
+        raise _rar_error(e) from e
+    _check_limits(infos)
+    # rarfile 自行解码文件名（实测 WinRAR 默认与 -en ANSI 打包中文名均正确）
+    return plan_from_names([_norm(i.filename) for i in infos])
+
+
+def _rar_error(e: Exception) -> ImportBundleError:
+    """rarfile 异常 → 稳定业务错误码（message 面向用户可操作）。"""
+    rf = _rarfile_mod()
+    if isinstance(e, (rf.PasswordRequired, rf.RarWrongPassword)):
+        return RarUnsupported("加密的 RAR 项目包暂不支持，请解密后重新打包上传")
+    if isinstance(e, rf.NeedFirstVolume):
+        return RarUnsupported("分卷 RAR 项目包暂不支持，请合并为单个 .rar 后上传")
+    if isinstance(e, rf.RarCannotExec):
+        return RarUnsupported(
+            "服务端缺少 RAR 解压组件（需 unrar/unar/7z/bsdtar 之一），请改用 zip 项目包"
+        )
+    if isinstance(e, (rf.NotRarFile, rf.BadRarFile)):
+        return ImportBundleError(f"项目包不是有效的 zip/rar 文件：{e}")
+    # bsdtar 等后端对加密档案只报通用错，按文案兜底识别
+    msg = str(e).lower()
+    if "password" in msg or "encrypt" in msg:
+        return RarUnsupported("加密的 RAR 项目包暂不支持，请解密后重新打包上传")
+    return ImportBundleError(f"项目包无法读取（rar）：{e}")
+
+
 def _decoded(info: zipfile.ZipInfo) -> str:
     return _norm(decode_entry_name(info))
 
 
-def _check_limits(infos: list[zipfile.ZipInfo]) -> None:
+def _check_limits(infos: list) -> None:  # zipfile.ZipInfo | rarfile.RarInfo（都暴露 file_size）
     max_entries = config.import_max_entries()
     if len(infos) > max_entries:
         raise ZipTooLarge(
@@ -339,12 +461,14 @@ def _check_limits(infos: list[zipfile.ZipInfo]) -> None:
 
 
 def extract_bundle(zip_path: Path, dest_root: Path) -> BundleLayout:
-    """安全解压 zip 到 dest_root 并返回规范化布局（含包装根剥除结果）。"""
+    """安全解压项目包（zip/rar，魔数分派）到 dest_root 并返回规范化布局。"""
     dest_root.mkdir(parents=True, exist_ok=True)
+    if _is_rar(zip_path):
+        return _extract_rar(zip_path, dest_root)
     try:
         zf = zipfile.ZipFile(zip_path)
     except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError) as e:
-        raise ImportBundleError(f"项目包不是有效的 zip 文件：{e}") from e
+        raise ImportBundleError(f"项目包不是有效的 zip/rar 文件：{e}") from e
     with zf:
         infos = zf.infolist()
         _check_limits(infos)
@@ -382,7 +506,70 @@ def extract_bundle(zip_path: Path, dest_root: Path) -> BundleLayout:
                         )
                     dst.write(chunk)
 
-    # 路径拼接统一走 zip 内前缀（tender_root/bid_root 已含包装根段）
+    return _layout_from_plan(plan, dest_root, warnings)
+
+
+def _extract_rar(rar_path: Path, dest_root: Path) -> BundleLayout:
+    """安全解压 RAR 到 dest_root：与 zip 分支同口径（限额/zip-slip/布局组装）。
+
+    逐条目流式拷贝（不经 rarfile.extractall——它不做 zip-slip 过滤）；
+    条目读取需外部解压后端，缺组件时 RarCannotExec → RarUnsupported。
+    """
+    rf = _rarfile_mod()
+    _ensure_rar_tool()
+    try:
+        archive = rf.RarFile(rar_path)
+    except rf.Error as e:
+        raise _rar_error(e) from e
+    with archive:
+        try:
+            if archive.needs_password():
+                raise RarUnsupported("加密的 RAR 项目包暂不支持，请解密后重新打包上传")
+            infos = archive.infolist()
+        except rf.Error as e:
+            raise _rar_error(e) from e
+        _check_limits(infos)
+        plan = plan_from_names([_norm(i.filename) for i in infos])
+        warnings = list(plan.warnings)
+        limit = config.import_max_uncompressed_mb() * 1024 * 1024
+        written = 0
+        for info in infos:
+            name = _norm(info.filename)
+            parts = _entry_parts(name)
+            if parts is None:
+                continue  # 不安全条目，预检已警告
+            # RAR 条目类型：目录/符号链接/普通文件；其余（fifo 等）跳过并警告
+            if info.is_dir():
+                dest_root.joinpath(*parts.parts).mkdir(parents=True, exist_ok=True)
+                continue
+            if info.is_symlink() or not info.is_file():
+                warnings.append(f"已跳过特殊文件：{name}")
+                continue
+            target = dest_root.joinpath(*parts.parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with archive.open(info) as src, open(target, "wb") as dst:
+                    while True:
+                        chunk = src.read(_CHUNK)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > limit:
+                            raise ZipTooLarge(
+                                f"项目包解压后体积超限（{config.import_max_uncompressed_mb()} MB）",
+                                detail={
+                                    "limit_mb": config.import_max_uncompressed_mb(),
+                                },
+                            )
+                        dst.write(chunk)
+            except rf.Error as e:
+                raise _rar_error(e) from e
+
+    return _layout_from_plan(plan, dest_root, warnings)
+
+
+def _layout_from_plan(plan: BundlePlan, dest_root: Path, warnings: list[str]) -> BundleLayout:
+    """由结构计划拼装落地布局（zip/rar 共享尾部；路径统一走包内前缀）。"""
     root = dest_root.joinpath(*PurePosixPath(plan.tender_root).parts[:-1])
     tender_files = [
         TenderFile(

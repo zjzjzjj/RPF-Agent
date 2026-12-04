@@ -105,7 +105,7 @@ export function useHealth() {
   });
 }
 
-/** 项目包（zip）重新导入：覆盖输入数据（项目已有评分运行为后端 409）。
+/** 项目包（zip/rar）重新导入：覆盖输入数据（项目已有评分运行为后端 409）。
  * onProgress 上报上传字节进度（大项目包上传耗时数分钟，必须可见）。 */
 export function useImportBundle() {
   const qc = useQueryClient();

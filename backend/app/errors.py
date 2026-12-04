@@ -89,7 +89,7 @@ class DataClassDenied(AppError):
     default_message = "数据分级策略拒绝了本次模型调用（涉密数据只能发往本地端点）"
 
 
-# ---- 项目包（zip）导入：稳定错误码，前端可分支 ----
+# ---- 项目包（zip/rar）导入：稳定错误码，前端可分支 ----
 
 
 class ImportBundleError(AppError):
@@ -98,6 +98,13 @@ class ImportBundleError(AppError):
     code = "ZIP_INVALID"
     http_status = 422
     default_message = "项目包无法读取"
+
+
+class RarUnsupported(ImportBundleError):
+    """RAR 特有失败：缺解压组件 / 加密 / 分卷——message 写明具体原因。"""
+
+    code = "RAR_UNSUPPORTED"
+    default_message = "RAR 项目包无法处理"
 
 
 class ZipTooLarge(ImportBundleError):

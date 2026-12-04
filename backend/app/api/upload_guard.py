@@ -1,6 +1,6 @@
 """上传限额预检：Content-Length 超限在收 body 之前就拒绝。
 
-背景：项目包（zip）上传曾整包接收后才检查大小——3.5GB 的真实标书包
+背景：项目包（zip/rar）上传曾整包接收后才检查大小——3.5GB 的真实标书包
 让用户对着无进度的页面等十几分钟，最后只换来一个 413 toast。
 本模块在 HTTP 中间件层看一眼 Content-Length，超限立即回错误信封，
 浏览器几秒内收到响应；multipart 开销（boundary/表单字段）留 SLACK_BYTES 余量，
