@@ -17,7 +17,7 @@ import logging
 import shutil
 from pathlib import Path
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select, update
 
 from app.db.models import (
     Bidder,
@@ -25,8 +25,13 @@ from app.db.models import (
     Document,
     EvaluationRun,
     EvidenceCitation,
+    OverrideRecord,
+    ReviewRecord,
+    RulePackage,
+    ScoreRecord,
 )
 from app.db.session import session_scope
+from app.errors import Conflict
 from app.ingest.zip_intake import CompanyBundle, TenderFile, extract_bundle
 from app.jobs.handlers import register
 from app.jobs.queue import JobContext
@@ -56,19 +61,62 @@ def _pick_main_pdf(files: tuple[Path, ...]) -> Path | None:
 
 
 def _purge_project_inputs(project_id: str) -> dict:
-    """重新导入前清空旧输入（投标人走 delete_bidder 依赖序；招标侧文档直接清）。"""
+    """重新导入前清空旧输入（投标人走 delete_bidder 依赖序；招标侧文档直接清）。
+
+    两道防线（2026-12-04 测试2 job 1261/1262 实证「FOREIGN KEY constraint failed」）：
+    ① **先预检后动手**：任一投标人已有评分记录 → 先抛 Conflict，一删不删——
+      逐个 delete_bidder 中途抛错会留下半清状态（投标人已删、文档还在）；
+    ② **来源引用解除**：`rule_packages.source_document_id` / `override_records.document_id`
+      对 documents 的外键无级联，直接删文档必撞 FK → 删前先解除引用并按 sha256
+      记账，新文档入库后 `_relink_source_links` 同内容重指（provenance 不动）、
+      内容不同置空留痕（不把旧来源谎指到新文件）。
+    返回 {"counts": ..., "detached": {"packages": [{id, sha256}], "overrides": [...]}}。
+    """
     counts: dict[str, int] = {}
+    with session_scope() as s:
+        n_scored = s.execute(
+            select(func.count(ScoreRecord.id))
+            .join(Bidder, ScoreRecord.bidder_id == Bidder.id)
+            .where(Bidder.project_id == project_id)
+        ).scalar_one()
+        if n_scored:
+            raise Conflict(
+                f"项目已有 {n_scored} 条评分记录，重新导入会破坏历史口径；"
+                "请先删除相关评分运行，或删除整个项目"
+            )
     bidder_ids = [b.id for b in bidder_service.list_bidders(project_id)]
     for bid in bidder_ids:
         counts.update(bidder_service.delete_bidder(bid, actor="auto"))
     files_to_remove: list[Path] = []
+    detached: dict[str, list[dict]] = {"packages": [], "overrides": []}
     with session_scope() as s:
         doc_rows = s.execute(
-            select(Document.id, Document.stored_path).where(Document.project_id == project_id)
+            select(Document.id, Document.stored_path, Document.sha256)
+            .where(Document.project_id == project_id)
         ).all()
         doc_ids = [r[0] for r in doc_rows]
+        sha_by_id = {r[0]: r[2] for r in doc_rows}
         files_to_remove = [Path(r[1]) for r in doc_rows if r[1]]
         if doc_ids:
+            # ② 来源引用解除（FK 无级联：规则包/覆盖审计的 provenance 指针）
+            for pkg_id, doc_id in s.execute(
+                select(RulePackage.id, RulePackage.source_document_id)
+                .where(RulePackage.source_document_id.in_(doc_ids))
+            ).all():
+                detached["packages"].append({"id": pkg_id, "sha256": sha_by_id.get(doc_id)})
+                s.execute(
+                    update(RulePackage).where(RulePackage.id == pkg_id)
+                    .values(source_document_id=None)
+                )
+            for oid, doc_id in s.execute(
+                select(OverrideRecord.id, OverrideRecord.document_id)
+                .where(OverrideRecord.document_id.in_(doc_ids))
+            ).all():
+                detached["overrides"].append({"id": oid, "sha256": sha_by_id.get(doc_id)})
+                s.execute(
+                    update(OverrideRecord).where(OverrideRecord.id == oid)
+                    .values(document_id=None)
+                )
             s.execute(delete(EvidenceCitation).where(EvidenceCitation.document_id.in_(doc_ids)))
             s.execute(delete(BidderDocument).where(BidderDocument.document_id.in_(doc_ids)))
             counts["documents"] = int(
@@ -80,7 +128,34 @@ def _purge_project_inputs(project_id: str) -> dict:
         except OSError as exc:
             log.warning("删除旧上传件失败：%s（%s）", f, exc)
     counts["bidders"] = len(bidder_ids)
-    return counts
+    return {"counts": counts, "detached": detached}
+
+
+def _relink_source_links(project_id: str, detached: dict, actor: str) -> None:
+    """新文档入库后重指来源引用：同内容（sha256 相同）→ 重指新文档；
+    内容不同 → 保持置空并留痕（请重编译规则包）。"""
+    want = {d["sha256"] for d in detached.get("packages", []) + detached.get("overrides", [])
+            if d.get("sha256")}
+    with session_scope() as s:
+        sha_to_doc = dict(s.execute(
+            select(Document.sha256, Document.id)
+            .where(Document.project_id == project_id, Document.sha256.in_(want))
+        ).all()) if want else {}
+        for d in detached.get("packages", []):
+            new_id = sha_to_doc.get(d["sha256"])
+            s.execute(update(RulePackage).where(RulePackage.id == d["id"])
+                      .values(source_document_id=new_id))
+            s.add(ReviewRecord(
+                subject_type="package", subject_id=str(d["id"]), action="edit",
+                actor=actor,
+                reason=("重新导入：来源文档重指为新入库同内容文档"
+                        if new_id else
+                        "重新导入：原来源文档已删除且新包内容不同，来源置空（请重编译规则包）"),
+            ))
+        for d in detached.get("overrides", []):
+            new_id = sha_to_doc.get(d["sha256"])
+            s.execute(update(OverrideRecord).where(OverrideRecord.id == d["id"])
+                      .values(document_id=new_id))
 
 
 @register("import_bundle")
@@ -95,10 +170,12 @@ def import_bundle(ctx: JobContext, payload: dict) -> dict:
     layout = extract_bundle(zip_path, work)
     warnings = list(layout.warnings)
 
+    detached: dict = {}
     if mode == "reimport":
         ctx.advance(message="清理旧数据")
         purge = _purge_project_inputs(project_id)
-        log.info("重新导入清空旧输入：%s", purge)
+        detached = purge.get("detached") or {}
+        log.info("重新导入清空旧输入：%s", purge.get("counts"))
 
     # ---- 招标侧入库（首个=主招标文件；其余=补遗） ----
     tender_docs: list[dict] = []
@@ -166,6 +243,10 @@ def import_bundle(ctx: JobContext, payload: dict) -> dict:
                 "warnings": extraction.warnings,
             }
         )
+
+    # 来源引用重指（同 sha256 重指新文档、不同置空留痕；② 的后半程）
+    if detached:
+        _relink_source_links(project_id, detached, actor)
 
     # 数据已复制进 uploads，解压暂存可清
     shutil.rmtree(work, ignore_errors=True)

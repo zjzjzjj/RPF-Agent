@@ -189,3 +189,143 @@ def test_import_gbk_zip(client, app_env, samples_dir, monkeypatch) -> None:  # n
             zf.writestr(mojibake(name), data)
     res = _import(client, buf.getvalue())
     assert res["job"]["result_json"]["counts"] == {"bidders": 1, "priced": 1, "unpriced": 0}
+
+
+# ---------------------------------------------------------------------------
+# 重新导入 × 来源引用（2026-12-04 测试2 job 1261/1262 FOREIGN KEY 实证回归）
+# ---------------------------------------------------------------------------
+
+def test_reimport_relinks_rule_package_source(client, app_env, samples_dir) -> None:  # noqa: ANN001
+    """重新导入同内容包：不撞 rule_packages.source_document_id 外键；
+    来源重指新招标文件（sha256 相同），ReviewRecord 留痕。"""
+    from sqlalchemy import select
+
+    from app.db.models import Document, ReviewRecord, RulePackage
+    from app.db.session import session_scope
+
+    content = _make_zip_bytes(
+        {"某项目(招标文件).pdf": _sample_tender(samples_dir)},
+        {"公司甲": {"开标一览表.xlsx": _xlsx_bytes(PRICE_ROWS)}},
+    )
+    res = _import(client, content)
+    pid = res["project_id"]
+    with session_scope() as s:
+        old_doc_id, old_sha = s.execute(
+            select(Document.id, Document.sha256).where(
+                Document.project_id == pid, Document.kind == "tender")
+        ).one()
+        pkg = RulePackage(project_id=pid, version=1, status="draft",
+                          origin="document", source_document_id=old_doc_id,
+                          created_by="tester")
+        s.add(pkg)
+        s.flush()
+        pkg_id = pkg.id
+
+    resp = client.post(
+        f"/api/projects/{pid}/import-bundle",
+        files={"file": ("项目包.zip", content, "application/zip")},
+    )
+    assert resp.status_code == 202, resp.text
+    job = wait_job(client, resp.json()["job_id"])
+    assert job["status"] == "succeeded", job
+
+    with session_scope() as s:
+        pkg = s.get(RulePackage, pkg_id)
+        assert pkg.source_document_id is not None
+        new_doc = s.get(Document, pkg.source_document_id)
+        assert new_doc.kind == "tender"
+        assert new_doc.sha256 == old_sha  # 同内容才重指（provenance 不动）
+        # 不断言 id 变化：SQLite 空表后 rowid 复用，新文档可能拿到与旧文档相同的 id
+        recs = s.execute(
+            select(ReviewRecord).where(ReviewRecord.subject_id == str(pkg_id))
+        ).scalars().all()
+        assert any("重指" in (r.reason or "") for r in recs)
+
+
+def test_reimport_detaches_source_when_tender_differs(client, app_env, samples_dir) -> None:  # noqa: ANN001
+    """重新导入换了一份不同内容的招标文件：来源置空留痕（不把旧来源谎指到新文件）。"""
+    from sqlalchemy import select
+
+    from app.db.models import Document, ReviewRecord, RulePackage
+    from app.db.session import session_scope
+
+    content = _make_zip_bytes(
+        {"某项目(招标文件).pdf": _sample_tender(samples_dir)},
+        {"公司甲": {"开标一览表.xlsx": _xlsx_bytes(PRICE_ROWS)}},
+    )
+    res = _import(client, content)
+    pid = res["project_id"]
+    with session_scope() as s:
+        old_doc_id = s.execute(
+            select(Document.id).where(Document.project_id == pid, Document.kind == "tender")
+        ).scalar_one()
+        pkg = RulePackage(project_id=pid, version=1, status="draft",
+                          origin="document", source_document_id=old_doc_id,
+                          created_by="tester")
+        s.add(pkg)
+        s.flush()
+        pkg_id = pkg.id
+
+    other = _make_zip_bytes(
+        {"某项目(招标文件).pdf": _sample_tender(samples_dir) + b"\n%reimport-different"},
+        {"公司甲": {"开标一览表.xlsx": _xlsx_bytes(PRICE_ROWS)}},
+    )
+    resp = client.post(
+        f"/api/projects/{pid}/import-bundle",
+        files={"file": ("项目包.zip", other, "application/zip")},
+    )
+    assert resp.status_code == 202, resp.text
+    job = wait_job(client, resp.json()["job_id"])
+    assert job["status"] == "succeeded", job
+
+    with session_scope() as s:
+        pkg = s.get(RulePackage, pkg_id)
+        assert pkg.source_document_id is None  # 不谎指：内容不同不重指
+        recs = s.execute(
+            select(ReviewRecord).where(ReviewRecord.subject_id == str(pkg_id))
+        ).scalars().all()
+        assert any("置空" in (r.reason or "") for r in recs)
+
+
+def test_purge_conflicts_before_deleting_when_scored(app_env) -> None:  # noqa: ANN001
+    """预检防线：有评分记录时重新导入一删不删（不留半清状态）。"""
+    import pytest
+    from sqlalchemy import select
+
+    from app.db.models import (
+        Bidder, Criterion, Document, EvaluationRun, RulePackage, ScoreRecord,
+    )
+    from app.db.session import session_scope
+    from app.errors import Conflict
+    from app.services import bundle_import_service
+
+    with session_scope() as s:
+        from app.db.models import Project
+        p = Project(id="PRJ-PURGE-GUARD", name="purge-guard")
+        s.add(p)
+        pkg = RulePackage(project_id="PRJ-PURGE-GUARD", version=1, status="frozen")
+        s.add(pkg)
+        s.flush()
+        crit = Criterion(package_id=pkg.id, code="c1", category="technical",
+                         name="项", score_type="subjective", max_score=1)
+        s.add(crit)
+        bidder = Bidder(project_id="PRJ-PURGE-GUARD", name="甲")
+        s.add(bidder)
+        s.flush()
+        s.add(Document(project_id="PRJ-PURGE-GUARD", kind="bid", bidder_id=bidder.id,
+                       original_filename="b.pdf", stored_path="b.pdf",
+                       sha256="1" * 64, parse_status="parsed"))
+        run = EvaluationRun(project_id="PRJ-PURGE-GUARD", package_id=pkg.id,
+                            package_version=1)
+        s.add(run)
+        s.flush()
+        s.add(ScoreRecord(run_id=run.id, bidder_id=bidder.id, criterion_id=crit.id))
+
+    with pytest.raises(Conflict):
+        bundle_import_service._purge_project_inputs("PRJ-PURGE-GUARD")
+
+    with session_scope() as s:
+        assert s.execute(select(Bidder).where(
+            Bidder.project_id == "PRJ-PURGE-GUARD")).scalars().all()
+        assert s.execute(select(Document).where(
+            Document.project_id == "PRJ-PURGE-GUARD")).scalars().all()
