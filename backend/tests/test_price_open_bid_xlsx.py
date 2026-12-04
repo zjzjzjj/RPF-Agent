@@ -118,9 +118,11 @@ def test_price_sheet_anchor_rows(tmp_path: Path) -> None:
     p = _wb(tmp_path / "分项报价表——厦门海晟融创信息技术有限公司.xlsx", {"表1": rows})
     ex, _ = parse_price_sheet_xlsx(p)
     assert ex is not None
-    assert ex.bid_price == Decimal("1796700")
-    assert ex.tax_basis == "含税"
+    # 同级不含税优先于含税（2026-12-04 修改：旧版含税优先）
+    assert ex.bid_price == Decimal("1695000")
+    assert ex.tax_basis == "不含税"
     assert ex.tax_rate == Decimal("0.06")
+    assert ex.cross_check["incl_vat"] == Decimal("1796700.00")
     assert ex.basis == "anchor_row"
 
 
@@ -137,6 +139,58 @@ def test_price_sheet_excl_only(tmp_path: Path) -> None:
     assert ex.cross_check["incl_vat"] == Decimal("1130")
 
 
+def test_price_sheet_total_over_yearly(tmp_path: Path) -> None:
+    """合计总价优先于年度价（run240 根因：年度价遮蔽总价行）。"""
+    rows = [
+        ["年度服务投标价（不含增值税,人民币元）", None, 805000],
+        ["增值税税率", None, 0.06],
+        ["年度服务投标价（含增值税,人民币元）", None, 853300],
+        ["三年投标总价（不含增值税,人民币元）", None, 2415000],
+    ]
+    p = _wb(tmp_path / "投标分项报价表.xlsx", {"表1": rows})
+    ex, _ = parse_price_sheet_xlsx(p)
+    assert ex is not None
+    assert ex.bid_price == Decimal("2415000")
+    assert ex.tax_basis == "不含税"
+
+
+def test_price_sheet_total_nian_pattern(tmp_path: Path) -> None:
+    """N年投标总价 变体（二年/5年 等不限三年）。"""
+    for label in ("二年投标总价（不含税,人民币元）", "5年总价（不含税）", "投标总价（不含税）"):
+        rows = [
+            ["年度服务投标价（含税,人民币元）", None, 999],
+            [label, None, 3000000],
+        ]
+        p = _wb(tmp_path / "投标分项报价表.xlsx", {"表1": rows})
+        ex, _ = parse_price_sheet_xlsx(p)
+        assert ex is not None, f"failed for {label}"
+        assert ex.bid_price == Decimal("3000000"), f"failed for {label}"
+        assert ex.tax_basis == "不含税"
+
+
+def test_price_sheet_total_last_wins(tmp_path: Path) -> None:
+    """多个总价行取最后出现的（总价在表底部 = 最终汇总）。"""
+    rows = [
+        ["投标总价（不含税）", None, 100],  # 小计
+        ["投标总价（不含税）", None, 999],  # 最终总价
+    ]
+    p = _wb(tmp_path / "投标分项报价表.xlsx", {"表1": rows})
+    ex, _ = parse_price_sheet_xlsx(p)
+    assert ex is not None
+    assert ex.bid_price == Decimal("999")
+
+
+def test_price_sheet_false_positive_excluded(tmp_path: Path) -> None:
+    """'合计之和，请保留两位小数' 等注释行不得当锚点。"""
+    rows = [
+        ["投标价（不含增值税,人民币元）", None, 1000, "合计之和，请保留两位小数"],
+    ]
+    p = _wb(tmp_path / "投标分项报价表.xlsx", {"表1": rows})
+    ex, _ = parse_price_sheet_xlsx(p)
+    assert ex is not None
+    assert ex.bid_price == Decimal("1000")
+
+
 def test_corrupt_xlsx_not_crash(tmp_path: Path) -> None:
     bad = tmp_path / "开标一览表.xlsx"
     bad.write_bytes(b"garbage not a workbook")
@@ -145,12 +199,12 @@ def test_corrupt_xlsx_not_crash(tmp_path: Path) -> None:
     assert warns and "无法读取" in warns[0]
 
 
-def test_xls_skipped_with_warning(tmp_path: Path) -> None:
-    (tmp_path / "开标分项.xls").write_bytes(b"\xd0\xcf\x11\xe0 fake biff")
-    out = extract_company_price([tmp_path / "开标分项.xls"], "公司甲")
+def test_xls_corrupt_not_crash(tmp_path: Path) -> None:
+    """损坏的 .xls 不应 crash——xlrd 解析失败 → missing + 告警。"""
+    (tmp_path / "分项报价表.xls").write_bytes(b"\xd0\xcf\x11\xe0 fake biff")
+    out = extract_company_price([tmp_path / "分项报价表.xls"], "公司甲")
     assert out.bid_price is None
     assert derive_status(out) == "missing"
-    assert any(".xls 已跳过" in w for w in out.warnings)
 
 
 def test_extractor_priority_xlsx_over_pdf(tmp_path: Path) -> None:

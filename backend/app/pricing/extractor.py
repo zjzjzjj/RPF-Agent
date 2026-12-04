@@ -25,16 +25,18 @@ log = logging.getLogger("bid_eval.pricing")
 _OPEN_BID_XLSX_KEYS = ("开标一览表", "报价一览表", "开标一览")
 _PRICE_SHEET_KEYS = ("分项报价表", "投标报价表", "报价表", "分项报价")
 _OPEN_BID_PDF_KEYS = ("开标一览表", "开标一览", "报价一览表")
-_XLS_SUFFIX = ".xls"
+
+
+_EXCEL_SUFFIXES = (".xlsx", ".xls")
 
 
 def _is_open_bid_xlsx(name: str) -> bool:
-    return name.lower().endswith(".xlsx") and any(k in name for k in _OPEN_BID_XLSX_KEYS)
+    return name.lower().endswith(_EXCEL_SUFFIXES) and any(k in name for k in _OPEN_BID_XLSX_KEYS)
 
 
 def _is_price_sheet(name: str) -> bool:
     return (
-        name.lower().endswith(".xlsx")
+        name.lower().endswith(_EXCEL_SUFFIXES)
         and not _is_open_bid_xlsx(name)
         and any(k in name for k in _PRICE_SHEET_KEYS)
     )
@@ -65,13 +67,7 @@ def extract_company_price(
         )
         return ex
 
-    # ---- .xls 老格式：跳过+告警（不引 xlrd） ----
-    for f in files:
-        if f.name.lower().endswith(_XLS_SUFFIX) and any(
-            k in f.name for k in _OPEN_BID_XLSX_KEYS + _PRICE_SHEET_KEYS + ("开标", "报价")
-        ):
-            warnings.append(f"老格式 .xls 已跳过（请另存为 .xlsx）：{f.name}")
-
+    # ---- .xls 老格式：走 xlrd 解析通道（与 .xlsx 同逻辑） ----
     results: list[PriceExtraction] = []
 
     # ---- 通道 1：开标一览表 xlsx ----

@@ -240,71 +240,134 @@ def _parse_rows(rows: list[tuple], h_idx: int, meta: dict, path: Path) -> PriceE
 # ---------------------------------------------------------------------------
 _RE_ANCHOR_TAX = re.compile(r"增值税?税率|^税率$")
 
+# 合计总价锚点（不限合同年限）："投标总价"/"N年投标总价"/"合同总价" 等
+_RE_TOTAL_ANCHOR = re.compile(
+    r"投标总价|投标总报价|总报价|投标价合计"
+    r"|[一二三四五六七八九十\d]+年(?:投标)?总价"
+    r"|合同(?:期)?总价|服务(?:期)?总价"
+)
+
+# 常见假阳性排除："合计之和，请保留两位小数" 等注释行
+_RE_ANCHOR_FALSE_POS = re.compile(r"之和|保留|小数|请|备注|说明")
+
 
 def _anchor_kind(text: str) -> str | None:
+    """识别报价汇总行 → ''total_excl''|''total_incl''|''excl''|''incl''|None。
+
+    优先级由调用方按 total > excl > incl 消费；税基判定先查"不含"再查"含"。
+    """
     t = re.sub(r"\s+", "", text)
-    if "投标价" in t and "含增值税" in t:
-        return "excl" if "不含增值税" in t else "incl"
-    if "投标价合计" in t:
-        return "excl" if "不含增值税" in t else "incl"
+    if _RE_ANCHOR_FALSE_POS.search(t):
+        return None
+    # 税基判定："不含增值税"/"不含税" → excl；"含增值税"/"含税" → incl
+    is_excl = "不含增值税" in t or "不含税" in t
+    is_incl = (not is_excl) and ("含增值税" in t or "含税" in t)
+    tax = "excl" if is_excl else ("incl" if is_incl else "excl")  # 无标注默认不含税
+
+    # 总价级别
+    if _RE_TOTAL_ANCHOR.search(t):
+        return f"total_{tax}"
+    # 年度/单价级别
+    if ("投标价" in t or "投标报价" in t) and ("含增值税" in t or "含税" in t or "不含" in t):
+        return tax
     return None
 
 
-def parse_price_sheet_xlsx(path: Path) -> tuple[PriceExtraction | None, list[str]]:
-    """分项报价表 .xlsx 汇总行兜底：锚点 `投标价（含/不含增值税,人民币元）`。
+def _read_rows_xlsx(path: Path) -> list[list[str]]:
+    """openpyxl 读取 .xlsx → rows[list[str]]。"""
+    from openpyxl import load_workbook
+    wb = load_workbook(path, read_only=True, data_only=True)
+    try:
+        result: list[list[str]] = []
+        for ws in wb.worksheets:
+            result.extend(
+                [("" if c is None else str(c).strip()) for c in r]
+                for r in ws.iter_rows(values_only=True)
+            )
+        return result
+    finally:
+        wb.close()
 
+
+def _read_rows_xls(path: Path) -> list[list[str]]:
+    """xlrd 读取 .xls → rows[list[str]]（与 openpyxl 版同构）。"""
+    import xlrd
+    wb = xlrd.open_workbook(str(path))
+    result: list[list[str]] = []
+    for ws in wb.sheets():
+        for ri in range(ws.nrows):
+            row = []
+            for ci in range(ws.ncols):
+                v = ws.cell_value(ri, ci)
+                row.append("" if v is None else str(v).strip())
+            result.append(row)
+    return result
+
+
+def parse_price_sheet_xlsx(path: Path) -> tuple[PriceExtraction | None, list[str]]:
+    """分项报价表汇总行兜底：锚点 `投标价（含/不含增值税,人民币元）` 等。
+
+    支持 .xlsx（openpyxl）与 .xls（xlrd）。
     锚点行同行取数；同行无数值时取下一行首个数值（真实表金额常折行）。
+
+    选价优先级：total_excl > total_incl > excl > incl。
+    同类锚点 first-wins（年度行）；总价行 last-wins（总价在表底部，取最终汇总）。
     """
     warnings: list[str] = []
+
+    # ---- 读表（openpyxl / xlrd 双分支） ----
+    is_xls = path.name.lower().endswith(".xls") and not path.name.lower().endswith(".xlsx")
     try:
-        from openpyxl import load_workbook
-    except ImportError:
-        return None, ["openpyxl 未安装，跳过 Excel 抽价通道"]
-    try:
-        wb = load_workbook(path, read_only=True, data_only=True)
+        if is_xls:
+            rows = _read_rows_xls(path)
+        else:
+            rows = _read_rows_xlsx(path)
+    except ImportError as exc:
+        return None, [f"缺少解析库（{exc}），跳过报价表通道"]
     except Exception as exc:
         return None, [f"分项报价表无法读取：{path.name}：{exc}"]
 
     ex = PriceExtraction(source="price_sheet_xlsx", source_file=path.name)
-    found_incl: Decimal | None = None
-    found_excl: Decimal | None = None
-    try:
-        for ws in wb.worksheets:
-            rows = [[("" if c is None else str(c).strip()) for c in r] for r in ws.iter_rows(values_only=True)]
-            for ri, texts in enumerate(rows):
-                for i, t in enumerate(texts):
-                    if not t:
-                        continue
-                    kind = _anchor_kind(t)
-                    if kind is not None:
-                        val = _next_num(texts[i + 1:])
-                        if val is None and ri + 1 < len(rows):
-                            val = _next_num(rows[ri + 1])
-                        if val is None:
-                            continue
-                        if kind == "incl" and found_incl is None:
-                            found_incl = val
-                        elif kind == "excl" and found_excl is None:
-                            found_excl = val
-                        if ex.unit is None and "万套" in t:
-                            ex.unit = "元/万套"
-                        elif ex.unit is None and "元" in t:
-                            ex.unit = "元"
-                    elif _RE_ANCHOR_TAX.match(re.sub(r"\s+", "", t)) and ex.tax_rate is None:
-                        ex.tax_rate = _next_rate(texts[i + 1:])
-    finally:
-        wb.close()
+    found: dict[str, Decimal | None] = {
+        "total_excl": None, "total_incl": None, "excl": None, "incl": None,
+    }
+    is_total = {"total_excl", "total_incl"}
 
-    if found_incl is None and found_excl is None:
+    for ri, texts in enumerate(rows):
+        for i, t in enumerate(texts):
+            if not t:
+                continue
+            kind = _anchor_kind(t)
+            if kind is not None:
+                val = _next_num(texts[i + 1:])
+                if val is None and ri + 1 < len(rows):
+                    val = _next_num(rows[ri + 1])
+                if val is None:
+                    continue
+                if kind in is_total:
+                    # 总价行取最后出现的（总价在表底部 = 最终汇总）
+                    found[kind] = val
+                elif found[kind] is None:
+                    # 年度行取首次出现的
+                    found[kind] = val
+                if ex.unit is None and "万套" in t:
+                    ex.unit = "元/万套"
+                elif ex.unit is None and "元" in t:
+                    ex.unit = "元"
+            elif _RE_ANCHOR_TAX.match(re.sub(r"\s+", "", t)) and ex.tax_rate is None:
+                ex.tax_rate = _next_rate(texts[i + 1:])
+
+    # ---- 按优先级选价：total_excl > total_incl > excl > incl ----
+    for kind in ("total_excl", "total_incl", "excl", "incl"):
+        if found[kind] is not None:
+            ex.bid_price = found[kind]
+            ex.tax_basis = "不含税" if kind.endswith("excl") else "含税"
+            if ex.tax_basis == "不含税" and ex.tax_rate is not None:
+                ex.cross_check["incl_vat"] = found[kind] * (1 + ex.tax_rate)
+            break
+
+    if ex.bid_price is None:
         return None, warnings
-    if found_incl is not None:
-        ex.bid_price = found_incl
-        ex.tax_basis = "含税"
-    else:
-        ex.bid_price = found_excl
-        ex.tax_basis = "不含税"
-        if ex.tax_rate is not None:
-            ex.cross_check["incl_vat"] = found_excl * (1 + ex.tax_rate)
     ex.basis = "anchor_row"
     return ex, warnings
 
