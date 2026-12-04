@@ -195,6 +195,31 @@ def scoring_skeleton_enabled() -> bool:
     return os.environ.get("BID_EVAL_SCORING_SKELETON", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
+def fuzzy_cover_enabled() -> bool:
+    """对账覆盖判定的模糊容错（默认开）。
+
+    LLM 抽取常把细则行文本轻度改写（如插入短语），精确子串覆盖判定失配 →
+    该行被误判「未覆盖」→ 缺口补齐重复生成同分条目（Σ≠100，2026-12-04 测试2
+    实证 104≠100）。开启后对失配行做匹配块覆盖率兜底，**仅抑制缺口补齐生成**，
+    不驱动改分/改类型/删条目。置 0 回退旧行为（精确匹配）。
+    """
+    return os.environ.get("BID_EVAL_FUZZY_COVER", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def fuzzy_cover_min() -> float:
+    """模糊覆盖判定的匹配块覆盖率阈值（默认 0.85，钳制 [0.5, 0.99]）。
+
+    行评分正文被条目文本按序覆盖的比例（difflib 匹配块、单块 ≥4 字）。
+    实测同一行轻度改写 ≈1.0、跨行误配峰值 0.33；0.85 留足安全边际。
+    """
+    raw = os.environ.get("BID_EVAL_FUZZY_COVER_MIN", "0.85")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 0.85
+    return min(0.99, max(0.5, value))
+
+
 # ---------------------------------------------------------------------------
 # 解析
 # ---------------------------------------------------------------------------

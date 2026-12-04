@@ -949,6 +949,7 @@ def normalize_package(package_id: int, actor: str = "auto") -> dict[str, int]:
         "veto_consequence_filled": 0,
         "match_scored_fixed": 0,
         "weight_rows_retired": 0,
+        "duplicates_pruned": 0,
     }
     summary_names = {
         "资格审查不通过",
@@ -1337,6 +1338,27 @@ def normalize_package(package_id: int, actor: str = "auto") -> dict[str, int]:
                 s.add(c)
                 record(c, "自动修复：否决项缺少否决后果，按原文默认补「否决投标」")
                 stats["veto_consequence_filled"] += 1
+
+        # ⑥b 同分近重复条目裁剪（2026-12-04 测试2 Σ=104≠100 根因的存量自愈）：
+        # LLM 改写行文本致覆盖判定失配 → 缺口补齐与 LLM 条目同指评分表同一行、
+        # 同满分双条目。保守判定（同分+同类别+页距±1+内容近重复），保 LLM 条目
+        # （名称语义化）退役生成条目（名称=组名+行文前缀拼接形态），同侧保先出；
+        # ReviewRecord 留痕，幂等（retired 不在 active）。低于阈值不裁，留待
+        # TOTAL_SCORE 阻断——「绝不静默删条目」只放行可证明的同分重复。
+        from app.rules.reconcile import find_near_duplicate_pairs, merge_missing_fields
+
+        retired_now: set[int] = set()
+        for kept_i, drop_i in find_near_duplicate_pairs(active):
+            if kept_i in retired_now or drop_i in retired_now:
+                continue  # 链式对（A-B、B-C）只裁一次，防误裁级联
+            kept, dropped = active[kept_i], active[drop_i]
+            merge_missing_fields(kept, dropped)
+            dropped.status = "retired"
+            s.add(dropped)
+            s.add(kept)
+            record(dropped, f"自动裁剪：与「{kept.name}」同分近重复（同覆盖评分表同一行且满分重复），保留名称语义化条目")
+            stats["duplicates_pruned"] += 1
+            retired_now.add(drop_i)
 
     # ⑦ 描述补全（独立会话；复用编译期的节点续行逻辑）
     compiler.enrich_descriptions_from_nodes(package_id)

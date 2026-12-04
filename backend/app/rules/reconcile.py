@@ -97,6 +97,297 @@ def _covers(crit_text_n: str, row: SkeletonRow) -> bool:
     return False
 
 
+# 模糊覆盖判定的最小正文长度（归一化字数）：短行不模糊，防同组样板句误配。
+_FUZZY_COVER_MIN_BODY = 16
+# 匹配块单块下限：过滤"、的得分类"等散字噪声块。
+_FUZZY_COVER_MIN_BLOCK = 4
+# 近重复条目（无骨架行上下文）的双向块覆盖阈值：高于跨行实测峰值 0.33 一个
+# 安全带；两文本互相被对方覆盖 ≥0.9 才判重复。
+_NEAR_DUPLICATE_MIN = 0.9
+
+
+def _block_coverage(needle_n: str, hay_n: str) -> float:
+    """needle 被 hay 按序覆盖的比例（difflib 匹配块、单块 ≥4 字）。"""
+    from difflib import SequenceMatcher
+
+    if not needle_n or not hay_n:
+        return 0.0
+    sm = SequenceMatcher(None, needle_n, hay_n, autojunk=False)
+    matched = sum(b.size for b in sm.get_matching_blocks() if b.size >= _FUZZY_COVER_MIN_BLOCK)
+    return matched / len(needle_n)
+
+
+def _pair_coverage(a_n: str, b_n: str) -> float:
+    """双向匹配块覆盖率的较小值（互相被对方覆盖的程度）。"""
+    return min(_block_coverage(a_n, b_n), _block_coverage(b_n, a_n))
+
+
+def _fuzzy_covers(crit_text_n: str, row: SkeletonRow) -> bool:
+    """模糊覆盖兜底（2026-12-04 测试2 Σ=104≠100 根因）：LLM 常把细则行文本轻度
+    改写（插入短语等），`_covers` 精确子串失配 → 行被误判「未覆盖」→ 缺口补齐
+    重复生成同分条目。这里用 difflib 匹配块覆盖率（单块 ≥4 字的块求和 /
+    行评分正文长度）兜底：实测同一行轻度改写 ≈1.0、跨行误配峰值 0.33。
+
+    **只用于「抑制缺口补齐生成」**，不驱动改分/改类型/删条目（fuzzy_only 双层
+    口径，见 reconcile_with_skeleton）——模糊命中不改数据，与「绝不静默删条目
+    或猜分值」（本模块设计约束）兼容；证据链路禁模糊（auto_review 硬约束）
+    不受影响，quote 核验仍走逐字。
+    """
+    if not crit_text_n or not config.fuzzy_cover_enabled():
+        return False
+    body = _row_scoring_body(row)
+    if len(body) < _FUZZY_COVER_MIN_BODY:
+        return False
+    return _block_coverage(body, crit_text_n) >= config.fuzzy_cover_min()
+
+
+# ---------------------------------------------------------------------------
+# 同分重复条目判定（编译期裁剪 + normalize_package 存量自愈共用，防口径漂移）
+# ---------------------------------------------------------------------------
+
+def _item_name(item: Any) -> str:
+    return str(getattr(item, "name", "") or "")
+
+
+def _item_desc_n(item: Any) -> str:
+    return _norm(str(getattr(item, "description", "") or ""))
+
+
+def _item_quote(item: Any) -> Any:
+    # ExtractedCriterion.quote / ORM Criterion.source_quote 统一取值。
+    return getattr(item, "quote", None) or getattr(item, "source_quote", None)
+
+
+def _item_text_n(item: Any) -> str:
+    return _norm(f"{_item_name(item)}\n{getattr(item, 'description', '') or ''}"
+                 f"\n{_item_quote(item) or ''}\n{getattr(item, 'required_evidence', '') or ''}")
+
+
+def _item_content_n(item: Any) -> str:
+    """近重复比对的内容面：description+quote+required_evidence（不含 name）。
+
+    名称在生成条目与 LLM 条目之间**必然**不同（「组名+行文前缀」vs 语义化命名），
+    计入相似度会稀释内容匹配——比对只看内容面。
+    """
+    return _norm(f"{getattr(item, 'description', '') or ''}"
+                 f"\n{_item_quote(item) or ''}\n{getattr(item, 'required_evidence', '') or ''}")
+
+
+def _item_max(item: Any) -> Decimal:
+    v = getattr(item, "max_score", None)
+    try:
+        return Decimal(str(v)) if v is not None else Decimal(0)
+    except Exception:  # noqa: BLE001
+        return Decimal(0)
+
+
+def _is_scoring_item(item: Any) -> bool:
+    return (not getattr(item, "is_veto", False)
+            and getattr(item, "score_type", None) in SCORING_TYPES
+            and _item_max(item) > 0)
+
+
+def _looks_generated(item: Any) -> bool:
+    """缺口补齐生成条目的名称形态判别（无权威标记时的兜底）：
+    `_generate_for_row` 的 name = 组名/子项名 + 行文首句 hint → 名称的**后缀**
+    （≥12 归一化字）是描述的前缀。LLM 语义化名称（如「运维需求与重难点分析」）
+    不是描述前缀，不命中。"""
+    name_n = _norm(_item_name(item))
+    desc_n = _item_desc_n(item)
+    if len(name_n) < 16 or not desc_n:
+        return False
+    for k in range(len(name_n) - 11):
+        if desc_n.startswith(name_n[k:]):
+            return True
+    return False
+
+
+def merge_missing_fields(kept: Any, dropped: Any) -> None:
+    """裁剪/退役时把退役条目的缺失字段并入保留条目（不改已有值）。"""
+    if not getattr(kept, "description", None) and getattr(dropped, "description", None):
+        kept.description = dropped.description
+    if not _item_quote(kept) and _item_quote(dropped):
+        if hasattr(kept, "quote"):
+            kept.quote = _item_quote(dropped)
+        else:
+            kept.source_quote = _item_quote(dropped)
+    if not getattr(kept, "required_evidence", None) and getattr(dropped, "required_evidence", None):
+        kept.required_evidence = dropped.required_evidence
+
+
+def _is_near_duplicate_content(a: Any, b: Any) -> bool:
+    """两条的内容近重复判定（描述面优先，描述缺失退内容面）。
+
+    判据二选一：
+    1. 双向块覆盖的较小值 ≥ _NEAR_DUPLICATE_MIN（互相高度包含 = 同一条目的
+       改写/截断形态）；
+    2. 较短者（≥16 归一化字）的文本整体是另一条的子串（截断型重复）。
+    短文本（<16 字）只走判据 1——「X得1分」这类短句是一行的**一部分**，
+    整体含于另一条不构成重复（片段/子句形态）。
+    """
+    da, db = _item_desc_n(a), _item_desc_n(b)
+    if not da or not db:
+        da, db = _item_content_n(a), _item_content_n(b)
+    if not da or not db:
+        return False
+    return _near_duplicate_kind_n(da, db) is not None
+
+
+def _near_duplicate_kind_n(da: str, db: str) -> str | None:
+    """归一化文本的近重复形态：None | "symmetric" | "a_in_b" | "b_in_a"。"""
+    if not da or not db:
+        return None
+    if _pair_coverage(da, db) >= _NEAR_DUPLICATE_MIN:
+        return "symmetric"
+    if len(da) < len(db):
+        return "a_in_b" if (len(da) >= _FRAGMENT_LONG_LEN and da in db) else None
+    if len(db) < len(da):
+        return "b_in_a" if (len(db) >= _FRAGMENT_LONG_LEN and db in da) else None
+    return None
+
+
+def _pick_keeper(items: list[Any], i: int, j: int,
+                 is_gen: Any) -> tuple[int, int]:
+    """(kept, dropped) 保留侧选择（同行裁剪与近重复兜底共用，防口径漂移）。
+
+    - 截断型（一方 ≥16 归一化字整体含于另一方）保**内容更全**的一方：截断条目
+      的描述/引文只是原文一部分，作评分依据会系统性失真——完整性优先于命名
+      美观（低覆盖片段 vs 整行生成项实证，2026-12-04）；
+    - 对称改写（内容等价）保非生成条目（名称语义化，用户拍板 2026-12-04）、
+      同侧保先出。
+    """
+    da, db = _item_desc_n(items[i]), _item_desc_n(items[j])
+    if not da or not db:
+        da, db = _item_content_n(items[i]), _item_content_n(items[j])
+    kind = _near_duplicate_kind_n(da, db)
+    if kind == "b_in_a":
+        return i, j  # i 含 j：i 更全
+    if kind == "a_in_b":
+        return j, i  # j 含 i：j 更全
+    if is_gen(i) and not is_gen(j):
+        return j, i
+    if is_gen(j) and not is_gen(i):
+        return i, j
+    return (i, j) if i < j else (j, i)  # 同侧保先出（与传参顺序无关）
+
+
+def find_same_row_duplicates(
+    items: list[Any],
+    rows: list[SkeletonRow],
+    covered_by: dict[int, list[int]],
+    fuzzy_by: dict[int, list[int]] | None = None,
+    generated: set[int] | None = None,
+) -> list[tuple[list[int], list[int], int]]:
+    """同一骨架行集被 ≥2 条「整集满分声明」条目覆盖 → 可证明重复，返回裁剪计划。
+
+    返回 [(kept_idx_list, [dropped_idx...], row_index)]：
+    - 候选＝覆盖行集非空且 max_score == 行集满分合计 的计分条目（「我独占这套行
+      的全部分值」声明）——子项拆分（2+2 拆 4 分行）、片段（1+1+1）max ≠ 行集
+      合计，天然不进候选，不裁（分值不等的多条仍由 multi_covered_rows 披露）；
+    - 同行集内多条同分满分声明都指向同一行集的同一段分值 → 至少一条冗余
+      （骨架权威：这套行只值这么多），保 1 条裁其余（用户拍板 2026-12-04
+      「同一行被 ≥2 条计分条目覆盖时裁剪留痕」）；
+    - 保留：对称改写保非生成条目（名称语义化）优先于缺口生成条目、同侧保
+      先出；截断型保内容更全一方（_pick_keeper 统一口径）。
+    """
+    fuzzy_by = fuzzy_by or {}
+
+    def _is_gen(ci: int) -> bool:
+        if generated is not None:
+            return ci in generated
+        return _looks_generated(items[ci])
+
+    rows_of: dict[int, set[int]] = {}
+    for ri in range(len(rows)):
+        for ci in dict.fromkeys(list(covered_by.get(ri, [])) + list(fuzzy_by.get(ri, []))):
+            rows_of.setdefault(ci, set()).add(ri)
+
+    groups: dict[frozenset, list[int]] = {}
+    for ci, rs in rows_of.items():
+        if not rs or not _is_scoring_item(items[ci]):
+            continue
+        rs_total = sum((rows[ri2].max_score or Decimal(0)) for ri2 in rs)
+        if _item_max(items[ci]) != rs_total:
+            continue  # 子项拆分/部分声明：不是整集满分重复，不裁
+        groups.setdefault(frozenset(rs), []).append(ci)
+
+    plan: list[tuple[list[int], list[int], int]] = []
+    for rs, group in groups.items():
+        if len(group) < 2:
+            continue
+        ordered = sorted(group, key=lambda ci: (_is_gen(ci), ci))
+        kept: list[int] = []
+        dropped: list[int] = []
+        for ci in ordered:
+            # 只裁「可证明冗余」：与已保条目内容近重复（同一句被抽两次）。
+            # 内容差异大的是同行不同侧面的合法并存（无法从骨架判权威）→ 保留，
+            # 由 multi_covered_rows 披露 + TOTAL_SCORE 阻断人工处理。
+            dup = next((k for k in kept
+                        if _is_near_duplicate_content(items[ci], items[k])), None)
+            if dup is None:
+                kept.append(ci)
+                continue
+            keep_i, drop_i = _pick_keeper(items, ci, dup, _is_gen)
+            if keep_i == ci:
+                kept.remove(dup)
+                dropped.append(dup)
+                kept.append(ci)
+            else:
+                dropped.append(ci)
+        if dropped:
+            plan.append((kept, dropped, next(iter(rs))))
+    return plan
+
+
+def find_near_duplicate_pairs(
+    items: list[Any],
+    generated: set[int] | None = None,
+) -> list[tuple[int, int]]:
+    """无骨架行上下文的保守近重复判定（normalize_package 存量自愈 + 编译期安全网）。
+
+    同分计分条目两两：同 category、页距 ±1（两侧都有页码时），且内容近重复
+    （双向块覆盖 ≥ _NEAR_DUPLICATE_MIN 或截断型整体含于对方）→ 判重复，
+    返回 (kept_idx, dropped_idx)：对称改写保非生成条目（LLM，名称语义化，
+    用户拍板 2026-12-04）、截断型保内容更全一方、同侧保先出（_pick_keeper
+    统一口径）。低于阈值不裁——保守，宁可留待 TOTAL_SCORE 阻断。
+    """
+
+    def _is_gen(i: int) -> bool:
+        if generated is not None:
+            return i in generated
+        return _looks_generated(items[i])
+
+    def _page_of(item: Any) -> int | None:
+        v = getattr(item, "source_page", None)
+        if v is None:
+            v = getattr(item, "page_hint", None)
+        try:
+            return int(v) if v is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    out: list[tuple[int, int]] = []
+    for i in range(len(items)):
+        a = items[i]
+        if not _is_scoring_item(a):
+            continue
+        for j in range(i + 1, len(items)):
+            b = items[j]
+            if not _is_scoring_item(b):
+                continue
+            if _item_max(a) != _item_max(b):
+                continue
+            if getattr(a, "category", None) != getattr(b, "category", None):
+                continue
+            pa, pb = _page_of(a), _page_of(b)
+            if pa is not None and pb is not None and abs(pa - pb) > 1:
+                continue
+            if not _is_near_duplicate_content(a, b):
+                continue
+            out.append(_pick_keeper(items, i, j, _is_gen))
+    return out
+
+
 def _crit_text(c: ExtractedCriterion) -> str:
     return _norm(f"{c.name}\n{c.description or ''}\n{c.quote or ''}\n{c.required_evidence or ''}")
 
@@ -502,9 +793,13 @@ def _reconcile_fragments(
     dropped_idx: set[int],
     index: "_PageIndex | None",
     report: dict[str, Any],
+    fuzzy_covered: dict[int, list[int]] | None = None,
 ) -> None:
     """片段覆盖 pass：只原地登记 covered_by，其余只写 report（不改分值/不删条目）。"""
     def scoring_covered(ri: int) -> bool:
+        if fuzzy_covered and any(
+                criteria[ci].score_type in SCORING_TYPES for ci in fuzzy_covered.get(ri, [])):
+            return True  # 模糊命中行已抑制生成，片段不重复登记
         return any(criteria[ci].score_type in SCORING_TYPES for ci in covered_by[ri])
 
     bodies = {ri: _row_scoring_body(row) for ri, row in enumerate(rows)}
@@ -659,7 +954,8 @@ def reconcile_with_skeleton(
               "overcoverage_pruned": [], "objective_as_subjective": [],
               "fragment_covered": [], "fragment_unmatched": [],
               "fragment_ambiguous": [], "fragment_shadowed": [],
-              "multi_covered_rows": []}
+              "multi_covered_rows": [],
+              "fuzzy_covered": [], "duplicate_pruned": []}
 
     submission_date = extract_tender_submission_date(pages or [])
     allocations = reconcile_explicit_count_allocations(
@@ -673,12 +969,20 @@ def reconcile_with_skeleton(
     texts = [(c, _crit_text(c)) for c in criteria]
     # 行 → 覆盖它的 criteria（前缀/子串命中）
     covered_by: dict[int, list[int]] = {i: [] for i in range(len(skeleton.rows))}
+    # 模糊覆盖（双层口径）：精确失配但正文高度相似 → 只登记此处、仅抑制缺口补齐
+    # 生成，不进 covered_by（不驱动改分/改类型/裁条目）。
+    fuzzy_only: dict[int, list[int]] = {i: [] for i in range(len(skeleton.rows))}
     for ci, (_c, tn) in enumerate(texts):
         if ci in allocated_criteria:
             continue
         for ri, row in enumerate(skeleton.rows):
             if _covers(tn, row):
                 covered_by[ri].append(ci)
+            elif _fuzzy_covers(tn, row):
+                fuzzy_only[ri].append(ci)
+                report["fuzzy_covered"].append(
+                    {"name": criteria[ci].name, "row": _row_label(row),
+                     "score": float(criteria[ci].max_score) if criteria[ci].max_score is not None else None})
 
     # 父项粒度：name 含组名 且 分值==组分值 → 整组覆盖
     for ci, (c, tn) in enumerate(texts):
@@ -827,6 +1131,8 @@ def reconcile_with_skeleton(
 
     # 缺口补齐（match/veto 覆盖不计分——重写后仍无计分覆盖的行才算缺口）
     def _scoring_covered(ri: int) -> bool:
+        if any(criteria[ci].score_type in SCORING_TYPES for ci in fuzzy_only.get(ri, [])):
+            return True  # 模糊命中计分条目：抑制生成，但不驱动任何改写（双层口径）
         return any(criteria[ci].score_type in SCORING_TYPES for ci in covered_by[ri])
 
     # 片段覆盖对账（必须在生成循环之前：片段已足额闭合的行不再生成整行父项）
@@ -835,6 +1141,7 @@ def reconcile_with_skeleton(
         covered_by=covered_by, scoring_idx=scoring_idx,
         rows_of=rows_of, dropped_idx=dropped_idx,
         index=index, report=report,
+        fuzzy_covered=fuzzy_only,
     )
 
     row_gen: dict[int, ExtractedCriterion] = {}
@@ -888,8 +1195,59 @@ def reconcile_with_skeleton(
                  "max_score": float(c.max_score or 0)}
             )
 
+    # 落库前近重复裁剪（安全网，2026-12-04 测试2 Σ=104≠100 根因）：
+    # ① 同行同分重复（行证明）：同一骨架行被 ≥2 条同分计分条目覆盖（LLM 自抽
+    #    重复/模糊与精确各命中等形态）→ 可证明冗余，保 LLM 条目（名称语义化）
+    #    退役生成条目、同侧保先出；report["duplicate_pruned"] 留痕。
+    #    分值不等的多条不裁（可能是合法子项拆分，仍由 multi_covered_rows 披露）。
+    # ② 近重复兜底（生成条目 vs 孤儿 LLM 条目、chunk 边界自抽重复）：内容近重复
+    #    且同分/同类别/同页 ±1 → 裁；**行集豁免**——两条都有行映射且行集不同
+    #    （同文不同行的合法条目）不裁。低于阈值不裁，留待 TOTAL_SCORE 阻断。
+    if config.fuzzy_cover_enabled():
+        for kept_list, dropped_list, ri in find_same_row_duplicates(
+                criteria, skeleton.rows, covered_by, fuzzy_only):
+            kept = criteria[kept_list[0]]
+            for di in dropped_list:
+                if di in dropped_idx:
+                    continue
+                merge_missing_fields(kept, criteria[di])
+                dropped_idx.add(di)
+                report["duplicate_pruned"].append({
+                    "kept": kept.name, "dropped": criteria[di].name,
+                    "row": _row_label(skeleton.rows[ri]),
+                    "max_score": float(criteria[di].max_score or 0)})
+
     out = [c for i, c in enumerate(criteria) if i not in dropped_idx]
-    out += [row_gen[ri] for ri in sorted(row_gen)]
+    out_rows: list[set[int]] = []
+    for i in range(len(criteria)):
+        if i in dropped_idx:
+            continue
+        out_rows.append({ri for ri, lst in covered_by.items() if i in lst}
+                        | {ri for ri, lst in fuzzy_only.items() if i in lst})
+    n_crit_out = len(out)
+    for ri in sorted(row_gen):
+        out.append(row_gen[ri])
+        out_rows.append({ri})  # 生成条目 = 对应行
+
+    if config.fuzzy_cover_enabled():
+        # 近重复兜底（孤儿 LLM 条目互重、生成条目 vs 孤儿 LLM 条目、chunk 边界
+        # 自抽重复）：内容近重复且同分/同类别/同页 ±1 → 裁。**行映射豁免**——
+        # 两条都有非空行集（各自对应骨架行，含同文不同行的合法条目）→ 归
+        # find_same_row_duplicates 的行内贪心（Σ≤行集满分即保）统一裁决，
+        # 本兜底不碰。低于阈值不裁，留待 TOTAL_SCORE 阻断。
+        gen_positions = set(range(n_crit_out, len(out)))
+        keep = [True] * len(out)
+        for kept_i, drop_i in find_near_duplicate_pairs(out, generated=gen_positions):
+            if not keep[kept_i] or not keep[drop_i]:
+                continue
+            if out_rows[kept_i] and out_rows[drop_i]:
+                continue  # 双行映射：由行内同分裁决处理（见 find_same_row_duplicates）
+            merge_missing_fields(out[kept_i], out[drop_i])
+            keep[drop_i] = False
+            report["duplicate_pruned"].append({
+                "kept": out[kept_i].name, "dropped": out[drop_i].name,
+                "row": "", "max_score": float(out[drop_i].max_score or 0)})
+        out = [c for k, c in enumerate(out) if keep[k]]
 
     # 表外报价段（「商务报价部分」等复合组名用包含判定，不只看行首）
     for entry in skeleton.ledger:

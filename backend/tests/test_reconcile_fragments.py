@@ -5,7 +5,9 @@
 骨架第 0 行「投标人实力 0-3 分（ISO27001/ISO20000/ISO9000 每证 1 分）」被抽成
 三条 1 分子项；`_covers` 要求 40 字符切片命中，三条引文都太短 → 判未覆盖 →
 缺口补齐又生成 3 分父项 → Σ=103。修复只在片段集合恰好闭合行满分时登记覆盖；
-其余情形只披露、不改数（fail-closed）。
+其余情形登记缺口由整行生成兜底，**可证明的同分重复**（同一句被抽两次、
+片段与整行生成项同满分双计）按 2026-12-04 用户拍板裁剪留痕；无法判权威的
+（分值不等的子项拆分等）不改数，留待 TOTAL_SCORE 阻断。
 """
 from __future__ import annotations
 
@@ -294,7 +296,12 @@ def test_yitihua_fragment_sum_mismatch_reported() -> None:
 
 
 def test_yitihua_fragment_low_coverage_reported() -> None:
-    """单条 max=3 只引用首分句（覆盖 34%）→ low_coverage，不登记。"""
+    """单条 max=3 只引用首分句（覆盖 34%）→ low_coverage，不登记。
+
+    2026-12-04 拍板后：该片段与其整行生成项同满分（3+3）双计同一行 → 可证明
+    重复，截断型保内容更全的整行生成项、裁片段留痕（Σ 闭合 100，不再靠
+    TOTAL_SCORE 阻断）。
+    """
     sk, pages = _yitihua_skeleton_and_pages()
     crits = _yitihua_full_criteria(sk, fragment_count=0)
     crits.append(ExtractedCriterion(
@@ -307,11 +314,19 @@ def test_yitihua_fragment_low_coverage_reported() -> None:
     assert report["fragment_unmatched"]
     assert report["fragment_unmatched"][0]["reason"] == "low_coverage"
     assert report["generated"]
-    assert _scored_total(out) == Decimal("103")
+    assert _scored_total(out) == Decimal("100")
+    pruned = report["duplicate_pruned"]
+    assert len(pruned) == 1
+    assert pruned[0]["dropped"] == "投标人实力"  # 低覆盖片段被裁
+    assert pruned[0]["kept"] in report["generated"]  # 保留的是整行生成条目
 
 
 def test_yitihua_duplicate_fragment_probe_reported() -> None:
-    """重复主引文（同句 1+1 + 另一句 1 凑 3）→ duplicate_probe，不登记。"""
+    """重复主引文（同句 1+1 + 另一句 1 凑 3）→ duplicate_probe，不登记。
+
+    同句被抽两次的副本是可证明的自重复（2026-12-04 拍板）→ 裁一保一留痕；
+    不同分句（1+1）是合法子项并存，不裁。
+    """
     sk, pages = _yitihua_skeleton_and_pages()
     crits = _yitihua_full_criteria(sk, fragment_count=0)
     for name, quote in ((ISO_NAMES[0], ISO_QUOTES[0]),
@@ -326,7 +341,10 @@ def test_yitihua_duplicate_fragment_probe_reported() -> None:
     assert report["fragment_unmatched"]
     assert report["fragment_unmatched"][0]["reason"] == "duplicate_probe"
     assert report["generated"]
-    assert _scored_total(out) == Decimal("103")
+    pruned = report["duplicate_pruned"]
+    assert len(pruned) == 1  # 只裁同句副本，另一分句保留
+    assert pruned[0]["dropped"] == ISO_NAMES[0]
+    assert _scored_total(out) == Decimal("102")
 
 
 def test_yitihua_fragment_ambiguous_across_rows() -> None:
@@ -355,8 +373,13 @@ def test_yitihua_fragment_ambiguous_across_rows() -> None:
     assert _scored_total(out) == Decimal("3")
 
 
-def test_yitihua_multi_covered_row_reported_only() -> None:
-    """同一行被两条整行 criterion 覆盖 → 只披露，不自动删（无法从骨架判权威）。"""
+def test_yitihua_multi_covered_row_pruned_with_trace() -> None:
+    """同一行被两条同分整行 criterion 覆盖 → 2026-12-04 拍板：裁剪留痕。
+
+    骨架权威：这一行只值 3 分，两条同满分声明必有一条冗余（内容逐字相同 =
+    同句被抽两次）→ 保先出裁后出；multi_covered_rows 披露保留（人工可审计）。
+    分值不等/内容差异大的多条仍只披露不裁（见下个用例），留待 TOTAL_SCORE。
+    """
     row = SkeletonRow(group="单项", group_total=None, sub_idx=None,
                       subjectivity="objective", max_score=Decimal("3"),
                       text="具有三项证书，每项得1分。", page_no=1)
@@ -372,8 +395,12 @@ def test_yitihua_multi_covered_row_reported_only() -> None:
 
     assert len(report["multi_covered_rows"]) == 1
     assert len(report["multi_covered_rows"][0]["criteria"]) == 2
-    assert len(out) == 2
-    assert _scored_total(out) == Decimal("6")
+    pruned = report["duplicate_pruned"]
+    assert len(pruned) == 1
+    assert pruned[0]["kept"] == "单项0"
+    assert pruned[0]["dropped"] == "单项1"
+    assert len(out) == 1
+    assert _scored_total(out) == Decimal("3")
 
 
 def test_union_coverage_merges_overlaps() -> None:
