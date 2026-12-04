@@ -552,27 +552,24 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
         if required_materials:
             missing_kinds, unverified_kinds = _missing_required_materials(
                 record, required_materials, or_group)
-            # 材料政策（2026-12-02 用户口径：证明核验只是辅助，业绩描述即给分）：
-            # 细则「以上资料未提供的不得分」按**文档级供给**执行——案例缺的材料
-            # 类型若全篇一份都没提供才剔除（先进数通 c50 全篇无发票实证保留）；
-            # 材料在文档里有、只是没绑定到本案例行 → 计入并标注（测试8 焦耳/
-            # 执锐/厦门）。叙述式业绩（source=narrative）纯按描述计分，材料只标注。
+            # 材料政策（2026-12-04 回归修复 run240）：
+            # 恢复 69bbf2c 的**逐案例严格闸门**——细则「未提供的不得分」按案例级
+            # 三件套核验执行。0388012 的"文档级供给"过于宽松（叙述式豁免致先进数通
+            # c50 虚高、文档级假阳性致诚道 c50 超计）且对扫描件假阴性（致成 c50 全丢）。
+            # 叙述式业绩（source=narrative）同样执行材料闸门（先进数通人工 0 分实证）。
             labels = {"contract": "合同", "invoice": "发票",
                       "acceptance": "验收证明", "owner_proof": "业主证明"}
             gap_kinds = [k for k in sorted(required_materials)
                          if k in missing_kinds or k in unverified_kinds]
-            absent_wide = [k for k in gap_kinds if not doc_presence.get(k)]
-            if (config.strict_material_proof_enabled() and absent_wide
-                    and record.source != "narrative"):
+            if config.strict_material_proof_enabled() and gap_kinds:
                 gaps = "/".join(
                     labels[k] + ("未核实" if k in unverified_kinds else "")
-                    for k in absent_wide
+                    for k in gap_kinds
                 )
                 rejected.append(
-                    f"{record.name}（证明材料不全：{gaps}，全篇未提供，按细则不计入）")
+                    f"{record.name}（证明材料不全：{gaps}，按细则不计入）")
                 incomplete_dropped += 1
                 continue
-            # 其余缺口只作材料完整度标注，不剔除（宽口径 R1 / 2026-12-02）。
             missing = [labels[k] for k in missing_kinds]
             unverified = [labels[k] for k in unverified_kinds]
             if missing:

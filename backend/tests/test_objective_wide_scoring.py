@@ -174,8 +174,10 @@ def test_doc_material_presence_accepts_invoice_heading_forms():
     assert presence["invoice"] is True
 
 
-def test_narrative_claims_count_without_bound_materials():
-    # 宽口径（2026-12-02 用户口径）：描述即给分，证明核验只是辅助
+def test_narrative_claims_material_gate_applies():
+    # run240 修复（2026-12-04）：叙述式业绩同样执行材料证明闸门。
+    # 先进数通人工 c50=0「仅提供合同，未提供发票，未提供验收材料」实证——
+    # 叙述式豁免导致 0388012 后虚高到 6，本测试锚定恢复后的逐案例严格闸门。
     inventory = MaterialInventory(
         bidder_id=1,
         pages=[_NARRATIVE_PAGE],
@@ -185,8 +187,8 @@ def test_narrative_claims_count_without_bound_materials():
         performance_section_found=True,
     )
     result = _score_contracts(_c21(), inventory)
-    assert result.score == Decimal(3)  # 3 条叙述各 1 分
-    assert result.zero_reason is None
+    assert result.score == Decimal(0)  # 叙述式案例缺材料 → 不计入
+    assert result.zero_reason == "rule_zero"
 
 
 def test_type_gate_zero_is_rule_zero():

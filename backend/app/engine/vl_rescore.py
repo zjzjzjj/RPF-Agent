@@ -193,12 +193,11 @@ def _rescore_cert(criterion: dict, inventory: MaterialInventory,
 
         iso_certs = [c for c in facts.certificates if not _is_cmmi(c)]
         cmmi_certs = [c for c in facts.certificates if _is_cmmi(c)]
-        # 细则：CMMI 只需有效期内的证书复印件（1 分）；ISO 三体系另需平台
-        # 查询结果截图。旧实现把 CMMI 一并套 ISO 截图闸门——龙即/先进数通
-        # 明明有 CMMI 证书却被清零（人工评分 c51=4/1 实证）。
+        # 细则：CMMI 只需有效期内的证书复印件（1 分）；ISO 三体系的平台查询
+        # 结果截图是辅助证明——人工评分实证（诚道 c51=3"仅提供认证证书，未提供
+        # 网站查询截图"仍得分）：证书复印件即计分，CNCA 截图缺失只记疑问不否决。
         kept_iso = [c for c in iso_certs
-                    if backing.get(normalize_cert(str(c))) is True
-                    and (normalize_cert(str(c)) in queried or query_pages_present)]
+                    if backing.get(normalize_cert(str(c))) is not False]
         kept_cmmi = [c for c in cmmi_certs if backing.get(normalize_cert(str(c))) is not False]
         missing_queries = (not query_pages_present
                            and any(normalize_cert(str(cert)) not in queried
