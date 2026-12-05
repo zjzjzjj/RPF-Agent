@@ -76,6 +76,10 @@ class PersonRecord:
     # 云平台专项项（测试4 c16）只认证书专项小节或人员表内的证书，不认公司简介。
     cert_proofs: dict[str, str] = field(default_factory=dict)
     years: Decimal | None = None
+    # 年限来源（table/text/leader_form/resume/graduation/vl）——严格口径下
+    # 只有负责人表单/简历/社保等人员专属材料才能证明"五年及以上工作经验"，
+    # 团队表/毕业时间推算不够（测试1 先进数通 c19 人工 0 实证）。
+    years_source: str = ""
     experience: str = ""
     experience_pages: list[int] = field(default_factory=list)
     social_security: bool | None = None
@@ -1326,6 +1330,7 @@ def _persons_from_tables(pages: list[dict], pdf_path: str | None) -> list[Person
                                 person.project_rows.append(row)
                     if years is not None and person.years is None:
                         person.years = years
+                        person.years_source = person.years_source or "table"
                     refs = sorted({int(m.group(1)) for m in _RE_PAGE_REF.finditer(str(row))})
                     for ref in refs:
                         if ref not in person.experience_pages:
@@ -1569,6 +1574,7 @@ def _persons_from_pages(pages: list[dict]) -> list[PersonRecord]:
                     value = int(candidate.group(1))
                     if 0 < value <= 40:
                         person.years = Decimal(value)
+                        person.years_source = person.years_source or "text"
                         break
             refs = sorted({int(m.group(1)) for m in _RE_PAGE_REF.finditer(window)})
             for ref in refs:
@@ -1603,6 +1609,7 @@ def _overlay_personnel_years(persons: list[PersonRecord], pages: list[dict]) -> 
             years = reference_year - graduation_year
             if 5 <= years <= 55:
                 person.years = Decimal(years)
+                person.years_source = person.years_source or "graduation"
                 if page.get("page_no") is not None and int(page["page_no"]) not in person.experience_pages:
                     person.experience_pages.append(int(page["page_no"]))
             break
@@ -1621,6 +1628,7 @@ def _overlay_personnel_years(persons: list[PersonRecord], pages: list[dict]) -> 
             match = _RE_YEARS.search(window)
             if match and 0 < int(match.group(1)) <= 40:
                 person.years = Decimal(int(match.group(1)))
+                person.years_source = person.years_source or "role_text"
 
 
 
@@ -1992,6 +2000,7 @@ def _overlay_resume_experience(persons: list[PersonRecord], pages: list[dict]) -
                                   section)
                 if years and 0 < int(years.group(1)) <= 40:
                     person.years = Decimal(int(years.group(1)))
+                    person.years_source = person.years_source or "resume"
             if not person.title:
                 title = re.search(r"(?:技术职称|职称)\s*[：:]?\s*"
                                   r"(高级工程师|中级工程师|工程师|助理工程师|高级|中级)", section)
@@ -2659,6 +2668,7 @@ def build_inventory(bidder_id: int, pages: list[dict]) -> MaterialInventory:
                 existing.cert_proofs.setdefault(cert, source)
             if existing.years is None and leader.years is not None:
                 existing.years = leader.years
+                existing.years_source = leader.years_source or existing.years_source
             # 2026-11-30 run215：表解析失败时 _persons_from_pages 会先建同名
             # 人员（只有姓名、没有项目经历行），旧实现只补 title/role，负责人
             # 表单里的业绩行被丢掉 → c58 无案例落 0（致成 run215 实证）。

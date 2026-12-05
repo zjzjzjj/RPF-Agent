@@ -58,7 +58,9 @@ def test_split_experience_rows_filters_noise() -> None:
 def _inventory_with_rows(rows: list[dict], extra_text: str = "") -> MaterialInventory:
     person = PersonRecord(name="邵逸超", role="运维人员", pages=[179], document_id=66,
                           project_rows=rows)
-    pages = [{"document_id": 66, "page_no": 179, "text": "项目团队人员情况表"},
+    pages = [{"document_id": 66, "page_no": 179,
+              "text": "项目团队人员情况表 姓名 邵逸超 性别 男 年龄 40 职称 工程师 "
+                      "本项目中职责 项目经理 项目经历 建行分行基础设施资源整合工作现场技术支持服务"},
              {"document_id": 66, "page_no": 217, "text": extra_text}]
     return MaterialInventory(bidder_id=1, pages=pages,
                              full_text="", facts=BidFacts(text=""),
@@ -104,7 +106,10 @@ def test_person_table_rows_without_name_proof_are_zero() -> None:
              "quote": "建行分行基础设施资源整合工作现场技术支持服务",
              "page_no": 179, "document_id": 66}]
     result = _rescore_person_cases(
-        criterion, _inventory_with_rows(rows, "项目团队人员情况表 邵逸超"), criterion["params"])
+        criterion, _inventory_with_rows(
+            rows, "项目团队人员情况表 姓名 邵逸超 性别 男 年龄 40 职称 工程师 "
+                  "本项目中职责 项目经理 项目经历 建行分行基础设施资源整合工作现场技术支持服务"),
+        criterion["params"])
     assert result is not None
     assert result.score == Decimal("0")
     assert "反映人员姓名" in result.detail
@@ -152,7 +157,8 @@ def test_leader_five_year_gate_requires_proof() -> None:
     # 只有表单声明、无证明 → 0 分（诚道/先进数通人工评分口径）
     inventory_no_proof = MaterialInventory(
         bidder_id=1, pages=[{"document_id": 66, "page_no": 175,
-                             "text": "项目负责人情况表 姓名 邵逸超 毕业时间 2010.06"}],
+                             "text": "项目负责人情况表 姓名 邵逸超 性别 男 年龄 40 职称 工程师 "
+                                     "毕业时间 2010.06 项目经历 建行分行基础设施资源整合工作现场技术支持服务"}],
         full_text="", facts=BidFacts(text=""), contracts=[],
         persons=[PersonRecord(name="邵逸超", role="项目负责人", years=Decimal("22"),
                               pages=[175], document_id=66,

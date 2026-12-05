@@ -113,8 +113,9 @@ def test_leader_without_social_or_proof_stays_zero():
     assert result.zero_reason == "rule_zero"
 
 
-def test_member_table_rows_with_social_score():
+def test_member_table_rows_with_social_score(monkeypatch):
     """用友形态：团队情况表项目经历 + 社保 → 4 分（不要求合同体现姓名）。"""
+    monkeypatch.setenv("BID_EVAL_PERSON_EVIDENCE_POLICY", "table_social")
     rows = [{"name": "江苏中烟财务管控平台标段一", "page_no": 73},
             {"name": "江苏中烟财务管控平台标段二", "page_no": 73}]
     pages = [

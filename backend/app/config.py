@@ -1115,9 +1115,10 @@ def company_evidence_policy() -> str:
 def person_evidence_policy() -> str:
     """人员业绩证据口径（2026-12-05 用户拍板）。
 
-    - table_social（默认）：人员情况表/简历 + 社保即可认定年限与案例，不要求
-      合同体现姓名；未核验（扫描/未知）计分并标注。
-    - strict：旧五年闸/成员姓名闸（无证明即 0），保留给严格锚回退。
+    - strict（默认）：五年证明/成员姓名证明须经材料核验；扫描/不可读页先交
+      视觉/OCR 恢复链核验，核验不到再按 0（全局严格 + 视觉先核验）。
+    - table_social：人员情况表/简历 + 社保即可认定年限与案例，不要求合同
+      体现姓名；未核验（扫描/未知）计分并标注（旧口径，回退用）。
     - wide：人员级完全宽口径（描述即计分）。
 
     兼容旧开关：FIVE_YEAR_GATE/MEMBER_CASE_PROOF_GATE 任一显式 0 → wide；
@@ -1134,7 +1135,7 @@ def person_evidence_policy() -> str:
         return "wide"
     if all(g in ("1", "true", "yes", "on") for g in gates):
         return "strict"
-    return "table_social"
+    return "strict"
 
 
 def vl_fallback_max_pages_per_segment() -> int:

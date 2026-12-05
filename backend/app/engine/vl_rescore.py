@@ -511,7 +511,19 @@ def _has_five_year_proof(name: str, pages: list[dict], person=None,
         if years is not None and social is not False:
             try:
                 if float(years) >= 5:
-                    return True
+                    # 严格口径：团队表/毕业时间推算的年限不是"五年工作经验
+                    # 证明"（测试1 先进数通郑峪嘉 xls 30 年 → 人工 0）；只有
+                    # 负责人表单/简历/社保/视觉事实才认。
+                    source = str(getattr(person, "years_source", "") or "")
+                    # social 只有逐人/单位社保材料读出来的 True 才算证明；
+                    # _person_social_state 的“同页出现姓名+社保字样”兜底
+                    # 会被负责人表单脚注（"需提供社保证明"）整页触发。
+                    verified_social = (getattr(person, "social_security", None) is True
+                                       or (getattr(person, "social_months", None) or 0) >= 60)
+                    if (config.person_evidence_policy() != "strict"
+                            or source in ("leader_form", "resume", "vl")
+                            or verified_social):
+                        return True
             except (TypeError, ValueError):
                 pass
     now_year = date.today().year
@@ -555,9 +567,15 @@ def _has_five_year_proof(name: str, pages: list[dict], person=None,
         if re.search(r"项目负责人情况表|简历|人员情况表", text):
             ranges = re.findall(
                 r"((?:19|20)\d{2})\s*(?:[年.\-/]\s*\d{1,2}\s*月?)?\s*"
-                r"[-—–~至]\s*(?:至今|(?:19|20)\d{2})", text)
-            if ranges and min(int(year) for year in ranges) <= now_year - 5:
-                return True
+                r"[-—–~至]\s*(至今|(?:19|20)\d{2})", text)
+            if ranges and min(int(start) for start, _end in ranges) <= now_year - 5:
+                if config.person_evidence_policy() != "strict":
+                    return True
+                # 严格口径：历史项目区间须延续到近 8 年，才认当前仍具备
+                # 五年经验（先进 2007-2013 不认；用友 2018-2023 认）。
+                if any(end == "至今" or int(end) >= now_year - 8
+                       for _start, end in ranges):
+                    return True
     return False
 
 
@@ -590,7 +608,7 @@ def _member_project_evidence(person_name: str, project: str,
     by_no = {int(p.get("page_no") or 0): str(p.get("text") or "") for p in pages}
     proof_mark = re.compile(
         r"业主证明|用户证明|使用证明|项目经验证明|案例证明|人员清单|附件[一二三]|"
-        r"服务人员组成|项目人员|人员名单")
+        r"服务人员组成|项目人员|人员名单|业绩证明|服务证明|项目证明")
     project_re = re.compile("|".join(re.escape(frag) for frag in frags))
 
     def _compact(value: str) -> str:
@@ -621,6 +639,44 @@ def _member_project_evidence(person_name: str, project: str,
                 if person in window:
                     return number
     return None
+
+
+def _has_unreadable_evidence(inventory: MaterialInventory,
+                             cases: list[dict] | None = None) -> bool:
+    """格内是否存在机器读不了的候选证据页（严格口径下先送视觉/OCR 核验）。
+
+    只影响“是否值得继续核验”，不直接给分：有不可读页 → 严格闸暂缓出 0，
+    交恢复链；恢复链核验不到再按 0 收口。
+    """
+    candidates: set[int] = set()
+    for case in cases or []:
+        for key in ("page_hint", "table_page", "proof_page"):
+            try:
+                if case.get(key):
+                    candidates.add(int(case[key]))
+            except (TypeError, ValueError):
+                continue
+        for page in case.get("pages") or []:
+            try:
+                candidates.add(int(page))
+            except (TypeError, ValueError):
+                continue
+    for page in inventory.pages or []:
+        number = int(page.get("page_no") or 0)
+        if candidates and number not in candidates:
+            continue
+        if (page.get("unreadable") or page.get("requires_vision")
+                or page.get("scan_unverified") or page.get("supplemented")):
+            return True
+        text = re.sub(r"[\s\d第页、。．.,，]", "", str(page.get("text") or ""))
+        source = str(page.get("source") or "text")
+        if len(text) < 20 and source in ("text", "", "ocr", "ocr_img"):
+            # 文本层只剩页码/页眉的整页扫描件；OCR 文本同样过短也视为未识别。
+            if not candidates or number in candidates:
+                return True
+        if source in ("ocr", "ocr_img") and len(text) < 20:
+            return True
+    return False
 
 
 def _rescore_person_cases(criterion: dict, inventory: MaterialInventory,
@@ -756,6 +812,12 @@ def _rescore_person_cases(criterion: dict, inventory: MaterialInventory,
                 c for c in cases
                 if states.get("".join(str(c.get("person_name") or "").split())) is True
             ]
+            if cases and not kept:
+                # 严格口径：五年证明读不到不等于没有——有扫描/不可读候选页
+                # 时交视觉/OCR 核验，核验不到再按 0 收口。
+                if _has_unreadable_evidence(inventory, cases):
+                    return None
+                return _wrap(criterion, _leader_zero())
         else:
             kept = [
                 c for c in cases
@@ -766,8 +828,8 @@ def _rescore_person_cases(criterion: dict, inventory: MaterialInventory,
                 if states.get(key) is None or key not in states:
                     note = str(c.get("material_note") or "")
                     c["material_note"] = (note + "；" if note else "") + "五年证明未核验"
-        if cases and not kept:
-            return _wrap(criterion, _leader_zero())
+            if cases and not kept:
+                return _wrap(criterion, _leader_zero())
         cases = kept
     # 2026-11-30 run214（对齐人工评分）：团队成员案例须有反映姓名的业绩证明
     # （合同人员清单/业主证明/项目经验证明）。仅人员表「项目经历」描述、
@@ -778,6 +840,7 @@ def _rescore_person_cases(criterion: dict, inventory: MaterialInventory,
             and getattr(inventory, "personnel_table_found", False)
             and policy != "wide"):
         kept_cases = []
+        dropped_unverified: list[dict] = []
         for case in cases:
             if case.get("case_source") != "person_table":
                 kept_cases.append(case)
@@ -791,6 +854,7 @@ def _rescore_person_cases(criterion: dict, inventory: MaterialInventory,
                 kept_cases.append(case)
                 continue
             if policy == "strict":
+                dropped_unverified.append(case)
                 continue
             person = _case_person(case)
             social = _person_social_state(person, inventory) if person is not None else None
@@ -806,13 +870,29 @@ def _rescore_person_cases(criterion: dict, inventory: MaterialInventory,
             case["material_note"] = (prev + "；" if prev else "") + note
             kept_cases.append(case)
         cases = kept_cases
+        if policy == "strict" and dropped_unverified and _has_unreadable_evidence(
+                inventory, []):
+            # 严格口径 + 视觉先核验：姓名证明页可能是扫描件，先交恢复链，
+            # 核验不到再按 0 收口（测试3 c28 人工 4/4/2/4 实证）。
+            return None
         if not cases:
+            if policy == "strict":
+                if _has_unreadable_evidence(inventory, []):
+                    return None  # 先视觉/OCR 核验，核不到再 0
+                from app.engine.objective import CountResult
+
+                return _wrap(criterion, CountResult(
+                    Decimal(0),
+                    "项目团队成员未提供能够反映人员姓名的类似项目业绩证明"
+                    "（合同人员清单/业主证明/项目经验证明），细则计分条件未满足，按 0 分计入",
+                    False, zero_reason="rule_zero",
+                ))
             all_confirmed_absent = bool(inventory.persons) and all(
                 _person_social_state(person, inventory) is False
                 for person in inventory.persons
             )
             # 业绩证明存在却反映不了本人员姓名 = 确认不匹配，仍按细则 0
-            if policy == "strict" or all_confirmed_absent or person_proof_exists:
+            if all_confirmed_absent or person_proof_exists:
                 from app.engine.objective import CountResult
 
                 zero = CountResult(

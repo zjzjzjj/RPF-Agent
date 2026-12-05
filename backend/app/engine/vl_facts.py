@@ -336,6 +336,7 @@ def _merge_person(persons: list[PersonRecord], fact: dict, ev_pages: list[int]) 
         target.role = role
     if target.years is None:
         target.years = years
+        target.years_source = target.years_source or "vl"
     if (months is not None and not target.social_months_from_register
             and (target.social_months is None or months > target.social_months)):
         target.social_months = months

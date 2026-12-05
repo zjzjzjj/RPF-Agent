@@ -755,6 +755,13 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
             labels = {"contract": "合同", "invoice": "发票",
                       "acceptance": "验收证明", "owner_proof": "业主证明"}
             _policy = config.company_evidence_policy()
+            # 细则原文写明「不提供或提供证明材料不全的不得分」时，按逐案例严格
+            # 三件套执行（测试1 c11：先进仅合同→0、诚道缺件→4；2026-12-05
+            # 用户拍板严格口径）。未核验扫描块仍转原页视觉/OCR 恢复，不静默 0。
+            if _policy == "table_document" and re.search(
+                    r"不提供或提供证明材料不全的不得分|提供证明材料不全的不得分",
+                    text):
+                _policy = "case"
             if _policy != "wide" and (missing_kinds or unverified_kinds):
                 # 缺口两态（2026-12-05 P0-B/C）：
                 # - 确认缺 = 可读确认缺（missing）∪ 可读块上的未证实缺口
