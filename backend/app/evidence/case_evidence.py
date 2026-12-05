@@ -245,6 +245,13 @@ def _has_case_table_header(pages: list[PageRec], center: int, window: int) -> bo
 
 
 def _find_case_table_header_page(pages: list[PageRec]) -> int | None:
+    # 严格优先：业绩表的正式表头带“序号”“项目名称”“金额”（2026-12-05 测试4
+    # 邮电 p38 详细评审索引表被通用三元组误判为表头页，真正表在 p58）。
+    for p in pages:
+        t = re.sub(r"\s+", "", p.text or "")
+        if (_is_case_header_text(t) and "序号" in t and "项目名称" in t
+                and ("合同金额" in t or "中标金额" in t or "金额" in t)):
+            return p.page_no
     for p in pages:
         t = p.text or ""
         if _is_case_header_text(t) and ("业绩" in t or "案例" in t):
@@ -721,6 +728,19 @@ def parse_case_table_at_section(
     scoring_service 与 ingest_service 共用此入口（保留函数签名，便于将来有
     真实命中的结构性修法时再接）。
     """
+    # 2026-12-05 测试4 邮电 c17：索引页把 2.8 业绩案例指向 32-78 页，但真正
+    # 的业绩表在 p58（索引区间内后段）。旧实现只扫 section.start 起 4-8 页，
+    # 抽到的是评审索引表噪声行。首窗无表头时，在 section 全区间找表头页再解析。
+    header = _find_case_table_header_page(
+        [p for p in pages if section.start <= int(p.page_no) <= section.end])
+    if header is not None and header != section.start:
+        rows = parse_case_table(pdf_path, header, section.end, scan_pages)
+        if rows:
+            return rows
+    if not _has_case_table_header(pages, section.start, scan_pages):
+        if header is not None:
+            rows = parse_case_table(pdf_path, header, section.end, scan_pages)
+            return rows or _case_rows_from_text(pages, header, section.end, scan_pages)
     rows = parse_case_table(pdf_path, section.start, section.end, scan_pages)
     return rows or _case_rows_from_text(pages, section.start, section.end, scan_pages)
 
