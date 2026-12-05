@@ -1726,12 +1726,21 @@ def _material_recovery_pages(criterion: dict, pages: list[dict], fallback: dict,
         if len(keys) == 1:
             add(keys[0])
 
-    # 2026-11-30 恢复链：absence 防线点名的扫描页是第一因果页，排最前
-    # （此前该字段无任何消费者，c58/c59 恢复页从未真正读到它们）。
+    # 扫描页两分（2026-12-05 run247 送错页实证 + 2026-11-30 c58/c59 第一因果页）：
+    # 格点名的少量扫描（≤12，absence 防线/待恢复案例块）排最前；reading_incomplete
+    # 的**全册扫描洪流**殿后——否则认证格被送合同发票页、人员格被送企业年报页，
+    # VL 详实推理但全部 vl_no_facts。
+    flood_refs: list[tuple] = []
+    scan_refs: list[tuple] = []
     for field in ("unverified_scan_pages", "unreadable_pages"):
         for ref in fallback.get(field) or []:
             if isinstance(ref, dict):
-                add((ref.get("document_id"), ref.get("page_no")))
+                scan_refs.append((ref.get("document_id"), ref.get("page_no")))
+    if len(scan_refs) <= 12:
+        for ref in scan_refs:
+            add(ref)
+    else:
+        flood_refs.extend(scan_refs)
 
     rule = "\n".join(str(criterion.get(key) or "") for key in
                      ("name", "description", "quote", "source_quote", "required_evidence"))
@@ -1839,11 +1848,22 @@ def _material_recovery_pages(criterion: dict, pages: list[dict], fallback: dict,
                 if key is not None:
                     add(key)
 
-    for ref in fallback.get("candidate_pages") or []:
-        if isinstance(ref, dict):
+    cand_refs = [ref for ref in fallback.get("candidate_pages") or [] if isinstance(ref, dict)]
+    if len(cand_refs) <= 16:
+        for ref in cand_refs:
             add((ref.get("document_id"), ref.get("page_no")))
+    else:
+        # reading_incomplete 形态的 candidate_pages=全册扫描（run247 实证），
+        # 大候选集按洪流殿后，不得挤占格专属候选。
+        flood_refs.extend((ref.get("document_id"), ref.get("page_no")) for ref in cand_refs)
     for number in fallback.get("material_pages") or []:
         add_number(number)
+
+    # 待恢复案例块（P0-B/C）是本格第一因果页，提前。
+    for record in fallback.get("pending_records") or []:
+        if isinstance(record, dict):
+            for number in record.get("pages") or []:
+                add_number(int(number))
 
     records = [r for r in fallback.get("unverified_records") or [] if isinstance(r, dict)]
     names = [normalize_no_ws(str(r.get("name") or "")) for r in records]
@@ -1898,6 +1918,8 @@ def _material_recovery_pages(criterion: dict, pages: list[dict], fallback: dict,
                 for numbers in (record.materials or {}).values():
                     for number in numbers or []:
                         add_number(number)
+    for ref in flood_refs:
+        add(ref)
     for page in sorted(by_key.values(), key=rank):
         add((page["document_id"], page["page_no"]))
     return list(priority.values())
