@@ -803,8 +803,25 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
                                     continue
                     record_doc = _doc_material_presence(
                         inventory, exclude_pages=others_bound)
+                    # 支撑材料必须**绑定到本案**：细则要求合同+发票/验收/业主证明时，
+                    # 只有合同页、发票/验收/业主证明全未绑定 → 本案材料不完整（测试1
+                    # c11 先进数通 6/人工0：发票/验收存在于其他案例，不构成本案供给）。
+                    support_kinds = [k for k in ("invoice", "acceptance", "owner_proof")
+                                     if k in required_materials]
+                    if support_kinds:
+                        bound_support = any(
+                            (record.materials or {}).get(k) for k in support_kinds)
+                        state_support = any(
+                            (record.materials_state or {}).get(k) is True
+                            for k in support_kinds)
+                        if not (bound_support or state_support or scan_block):
+                            gaps = "/".join(labels[k] for k in support_kinds)
+                            rejected.append(
+                                f"{record.name}（本案未绑定{gaps}，按细则不计入）")
+                            incomplete_dropped += 1
+                            continue
                     for kind in sorted(set(missing_kinds) | set(unverified_kinds)):
-                        if record_doc.get(kind):
+                        if record_doc.get(kind) and kind not in support_kinds:
                             supplied_doc.append(kind)
                         elif kind in unverified_kinds and scan_block:
                             unverified_scan.append(kind)
