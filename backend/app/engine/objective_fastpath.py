@@ -1709,7 +1709,11 @@ def _person_in_scope(person: PersonRecord, scope: str) -> bool:
 def _person_has_cert(person: PersonRecord, target_key: str) -> bool:
     if not target_key:
         return False
-    for cert in getattr(person, "certs", []) or []:
+    values = list(getattr(person, "certs", []) or [])
+    title = getattr(person, "title", "") or ""
+    if title:
+        values.append(title)
+    for cert in values:
         cert_key = _norm_material_text(cert)
         if cert_key and (target_key in cert_key or cert_key in target_key):
             return True
@@ -1744,8 +1748,13 @@ def _resident_person_score(criterion: dict, inventory: MaterialInventory) -> Fas
     for person in inventory.persons:
         if not re.search(r"驻[厂场]", str(person.role or "")):
             continue
+        cloud_values = list(person.certs or [])
+        if person.title:
+            cloud_values.append(person.title)
+        if person.experience:
+            cloud_values.append(person.experience)
         cloud = any(_cert_family_match(str(cert), "cloud")
-                    for cert in (person.certs or []))
+                    for cert in cloud_values)
         if not cloud:
             reasons.append(f"{person.name}:无云平台认证")
             continue

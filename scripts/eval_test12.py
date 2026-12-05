@@ -269,7 +269,7 @@ def compare(test_no: int, run_id: int, tag: str) -> dict:
 
 
 def render_md(results) -> str:
-    lines = ["# 测试1/测试2 逐格差距表", ""]
+    lines = ["# 测试1-4 逐格差距表", ""]
     for res in results:
         o, s = res["objective"], res["subjective"]
         lines += [f"## {res['test']} run{res['run_id']}（{res['tag']}）",
@@ -304,13 +304,18 @@ def render_md(results) -> str:
 def main():
     global BASE
     parser = argparse.ArgumentParser()
-    parser.add_argument("--runs", default="240,241", help="测试1,测试2 的 run id，逗号分隔")
+    parser.add_argument("--runs", default="240,241", help="run id，逗号分隔（与 --tests 对应）")
+    parser.add_argument("--tests", default="", help="与 --runs 对应的测试编号，如 1,4；缺省 1..N")
     parser.add_argument("--tag", default="pre", help="输出文件标签（pre/post/…）")
     parser.add_argument("--base", default=BASE)
     args = parser.parse_args()
     BASE = args.base
     run_ids = [int(x) for x in args.runs.split(",")]
-    results = [compare(i + 1, rid, args.tag) for i, rid in enumerate(run_ids)]
+    tests = ([int(x) for x in args.tests.split(",")] if args.tests
+             else list(range(1, len(run_ids) + 1)))
+    if len(tests) != len(run_ids):
+        raise SystemExit("--tests 与 --runs 数量必须一致")
+    results = [compare(t, rid, args.tag) for t, rid in zip(tests, run_ids)]
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     stem = "_".join(f"run{r}" for r in run_ids)
     (OUT_DIR / f"{stem}_{args.tag}_gap.json").write_text(

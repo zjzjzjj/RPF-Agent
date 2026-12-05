@@ -962,6 +962,12 @@ _CERT_TOKENS = (
     "中控系统维修工程师", "调音台维修工程师", "音箱维修工程师",
     "功放维修工程师", "数字音频处理器维修工程师", "灯光系统维修工程师",
     "高级音响调音员", "音响调音员", "注册二级建造师", "二级建造师",
+    # 2026-12-05 测试4：云平台/PMP/软考/职称证书常登记在人员表上岗证书列，
+    # 旧白名单只认弱电/音响维修类 → c16/c24/c27 全 0。
+    "PMP", "信息系统项目管理师", "系统分析师", "系统架构设计师",
+    "软件设计师", "软件评测师", "ITIL", "ITSS", "CISP",
+    "阿里云", "华为云", "腾讯云", "天翼云", "ACP", "HCIP", "HCIE",
+    "云计算", "云平台", "信息安全", "数据库", "网络工程师",
 )
 _ROLE_KEYWORDS = (
     "驻场", "维保负责人", "总负责人", "项目负责人", "项目顾问", "培训师",
@@ -1072,7 +1078,8 @@ def _table_certs(raw: str) -> list[str]:
     # Preserve generic certificates that are not in the fixed token list.
     for piece in re.split(r"[、，,；;]", text):
         piece = re.sub(r"[（(]\s*[Pp]?\d[\d\-~～]*\s*[)）]", "", piece).strip()
-        if len(piece) >= 3 and piece not in out and "工程师" in piece:
+        if (len(piece) >= 3 and piece not in out
+                and re.search(r"工程师|认证|证书|PMP|云|软考|ITSS|ITIL", piece)):
             out.append(piece)
     return out
 
