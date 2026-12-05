@@ -441,6 +441,28 @@ def _product_type_state(record, rule_text: str) -> bool | None:
     return False
 
 
+def _demote_cross_case_bindings(records: list) -> None:
+    """材料绑定落在**其他案例块内** = 归因错位（VL 合成/绑定串页）——解除并降级未核实。
+
+    run243 集服 c16 实证：VL 合成案例「通信联合调度系统无线维护项目合同」把
+    东航/乌鲁木齐案例块内的页绑成自己的发票/验收 → 材料"齐全"虚计 3 分（人工 0）。
+    绑定在本案例块内或块外游离页（材料附件区）的照常作数。
+    """
+    blocks = [(r, {int(n or 0) for n in r.pages or []}) for r in records]
+    for rec in records:
+        own = {int(n or 0) for n in rec.pages or []}
+        for kind in ("contract", "invoice", "acceptance", "owner_proof"):
+            nums = [int(n or 0) for n in rec.materials.get(kind) or []]
+            if not nums:
+                continue
+            kept = [n for n in nums if not any(
+                n in blk and n not in own for _r, blk in blocks if _r is not rec)]
+            if len(kept) != len(nums):
+                rec.materials[kind] = kept
+                if not kept and (rec.materials_state or {}).get(kind) is True:
+                    rec.materials_state[kind] = None
+
+
 def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathResult:
     text = _rule_text(criterion)
     maximum = _max(criterion) or Decimal(0)
@@ -508,6 +530,7 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
     date_dropped = type_dropped = incomplete_dropped = 0
     date_unsure = type_unsure = seal_unverified = 0
     doc_presence = _doc_material_presence(inventory)
+    _demote_cross_case_bindings(inventory.contracts)
     # 宽口径（2026-12-01 用户拍板 R1/R2）：合同记录本身（名称/金额/页码，来自
     # 业绩表行/合同块）即「描述」——缺件/未核实只作材料完整度标注，不再剔除；
     # 只有日期窗外/明确非同类（规则结论）才剔除。细则「未提供的不得分」按

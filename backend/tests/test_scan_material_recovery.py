@@ -229,3 +229,37 @@ def test_rule_quote_windows_are_not_commitments():
     assert _rule_quote_noise("（2）承诺额外增加一名驻场人员的（驻场地点由招标人确定），得2分；见投标文件（）页")
     assert not _rule_quote_noise("驻场人员增加 根据用户需求，额外派遣专业技术人员驻场")
     assert not _rule_quote_noise("第一节额外驻场服务（一）驻场人员增加")
+
+
+def test_cross_case_material_bindings_are_demoted():
+    """VL 合成案例把别的案例块内的页绑成自己的材料 → 解除并降级未核实
+    （run243 集服 c16 幽灵案例虚计 3 分实证）；块内/游离页绑定照常作数。"""
+    from app.engine.objective_fastpath import _demote_cross_case_bindings
+
+    victim = ContractRecord(name="东航2022", amount_yuan=Decimal(1650000),
+                            source="table", pages=[28, 29, 30])
+    phantom = ContractRecord(
+        name="VL合成案例", amount_yuan=Decimal("5455100.00"), source="vl",
+        pages=[28],
+        materials={"invoice": [30], "acceptance": [99]},
+        materials_state={"invoice": True, "acceptance": True},
+    )
+    _demote_cross_case_bindings([victim, phantom])
+    assert phantom.materials["invoice"] == []          # 30 在东航块内 → 解除
+    assert phantom.materials_state["invoice"] is None
+    assert phantom.materials["acceptance"] == [99]     # 游离页（材料附件区）→ 保留
+    assert phantom.materials_state["acceptance"] is True
+
+
+def test_pending_outcome_carries_no_citations():
+    """待恢复格的候选页走 fallback 载荷，不得进 outcome.evidence（引文通道）——
+    页引用误入会在引文逐字核验处 raise LLMError（run242 全部待恢复格 0 分实证）。"""
+    from app.services.automatic_scoring_service import _material_review_pending
+
+    crit = {"code": "c11", "name": "投标人业绩", "score_type": "count",
+            "max_score": "6", "description": "", "params": {}}
+    pages = [{"document_id": 1, "page_no": 62, "source": "text", "text": "62"}]
+    outcome = _material_review_pending(crit, pages, "材料未核实",
+                                       subtotal=Decimal(4), recovery_pending=True)
+    assert outcome.evidence == []
+    assert outcome.raw["fallback"]["value"] == "4"

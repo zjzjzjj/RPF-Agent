@@ -3132,17 +3132,22 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
                 pending_page_set = sorted({int(p) for r in result.facts["pending_records"]
                                            for p in r.get("pages") or []})
                 wanted = set(pending_page_set)
-                evidence = [{"document_id": p.get("document_id"), "page_no": p.get("page_no")}
-                            for p in pages if int(p.get("page_no") or 0) in wanted]
                 outcome = _material_review_pending(
                     criterion, pages, str(result.detail or ""),
                     subtotal=result.score if result.score and result.score > 0 else None,
-                    facts=result.facts, evidence=evidence,
+                    facts=result.facts,
                     recovery_pending=True,
                 )
                 fb = outcome.raw["fallback"]
                 fb["reason_code"] = "material_unverified"
                 fb["pending_records"] = result.facts["pending_records"]
+                # 恢复候选页走 fallback 载荷（outcome.evidence 是**引文**通道——
+                # 页引用误入会在引文逐字核验处 raise LLMError，run242 全部待恢复
+                # 格死于「引文未通过逐页原文核验」实证）。
+                refs = [{"document_id": p.get("document_id"), "page_no": p.get("page_no")}
+                        for p in pages if int(p.get("page_no") or 0) in wanted]
+                if refs:
+                    fb["candidate_pages"] = refs
                 return outcome
             # Once a deterministic plan exists, always settle from the
             # inventory.  Falling back to the full-document LLM count path here
