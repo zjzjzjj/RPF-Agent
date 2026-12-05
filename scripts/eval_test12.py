@@ -192,13 +192,17 @@ def compare(test_no: int, run_id: int, tag: str) -> dict:
         })
 
     def bucket(kind):
-        rs = [r for r in rows if r["kind"] == kind and r["verdict"] in ("pass", "fail", "band_flip")]
+        verdicts = ("pass", "fail", "band_flip", "info")
+        rs = [r for r in rows if r["kind"] == kind and r["verdict"] in verdicts]
         return {
             "cells": len(rs),
             "pass": sum(r["verdict"] == "pass" for r in rs),
             "fail": sum(r["verdict"] == "fail" for r in rs),
             "band_flip": sum(r["verdict"] == "band_flip" for r in rs),
-            "mae": round(statistics.mean(abs(r["delta"]) for r in rs), 3) if rs else None,
+            "info": sum(r["verdict"] == "info" for r in rs),
+            "mae": round(statistics.mean(abs(r["delta"]) for r in rs
+                                         if r["delta"] is not None), 3)
+                   if any(r["delta"] is not None for r in rs) else None,
         }
 
     return {
