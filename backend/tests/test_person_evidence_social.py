@@ -157,7 +157,10 @@ def test_person_cert_plus_experience_tier():
         "项目负责人具有项目经理PMP证书或工程师职称证书，且具有2个及以上信息系统"
         "项目实施经验，得1分；项目负责人具有项目经理PMP证书或工程师职称证书，"
         "且具有4个及以上信息系统项目实施经验，得2分。",
-        {"engine": "count_tier", "field": "performance", "person_scope": "leader",
+        # 冻结包 v1 形态：field=certificates（旧编译），build_objective_plan
+        # 依据“经验案例”重路由为 field=performance；score_objective 必须使用
+        # plan.params 而不是 criterion.params。
+        {"engine": "count_tier", "field": "certificates", "person_scope": "leader",
          "tiers": [{"min_count": 2, "score": "1"},
                    {"min_count": 4, "score": "2"}]},
     )

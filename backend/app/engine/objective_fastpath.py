@@ -1803,8 +1803,9 @@ def _resident_person_score(criterion: dict, inventory: MaterialInventory) -> Fas
     )
 
 
-def _person_cert_score(criterion: dict, inventory: MaterialInventory) -> FastPathResult:
-    params = dict(criterion.get("params") or {})
+def _person_cert_score(criterion: dict, inventory: MaterialInventory,
+                       params: dict | None = None) -> FastPathResult:
+    params = dict(params or criterion.get("params") or {})
     scope = str(params.get("person_scope") or "")
     maximum = _max(criterion) or Decimal(0)
     per_item = _decimal(params.get("per_item")) or Decimal(0)
@@ -1961,7 +1962,7 @@ def score_objective(criterion: dict, inventory: MaterialInventory) -> FastPathRe
     if plan.kind == "response_commitment":
         return _response_commitment_score(criterion, inventory)
     if plan.kind == "person_certs":
-        return _person_cert_score(criterion, inventory)
+        return _person_cert_score(criterion, inventory, plan.params)
     if plan.kind == "resident_person_tier":
         return _resident_person_score(criterion, inventory)
     if plan.kind == "cert_count_tier":
