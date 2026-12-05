@@ -145,12 +145,27 @@ def _fuzzy_covers(crit_text_n: str, row: SkeletonRow) -> bool:
 # 同分重复条目判定（编译期裁剪 + normalize_package 存量自愈共用，防口径漂移）
 # ---------------------------------------------------------------------------
 
+# 【证明材料】段起首（骨架计分正文剥离 + 近重复比对共用）：同组评分子项常
+# 共用一大段完全相同的证明材料样板文，它不承载"评的是不是同一行"的信息；
+# 计入相似度会淹没计分正文的差异，把同分同页的兄弟行误判为重复——测试3
+# 「项目负责人业绩」/「项目团队业绩」共 4 分 ×2 实证（2026-12-05，Σ=96）。
+_RE_MATERIAL_HEAD = re.compile(r"【\s*证明材料\s*】")
+
+
+def _strip_material_block(text: str) -> str:
+    """去掉【证明材料】起至文末的附件要求段（无该标记原样返回）。"""
+    raw = text or ""
+    m = _RE_MATERIAL_HEAD.search(raw)
+    return raw[: m.start()] if m else raw
+
+
 def _item_name(item: Any) -> str:
     return str(getattr(item, "name", "") or "")
 
 
 def _item_desc_n(item: Any) -> str:
-    return _norm(str(getattr(item, "description", "") or ""))
+    """description 的比对面：剥离【证明材料】样板段后再归一化。"""
+    return _norm(_strip_material_block(str(getattr(item, "description", "") or "")))
 
 
 def _item_quote(item: Any) -> Any:
@@ -167,10 +182,12 @@ def _item_content_n(item: Any) -> str:
     """近重复比对的内容面：description+quote+required_evidence（不含 name）。
 
     名称在生成条目与 LLM 条目之间**必然**不同（「组名+行文前缀」vs 语义化命名），
-    计入相似度会稀释内容匹配——比对只看内容面。
+    计入相似度会稀释内容匹配——比对只看内容面。description/required_evidence
+    里的【证明材料】样板段先剥离（同组兄弟行共用，不构成重复证据）。
     """
-    return _norm(f"{getattr(item, 'description', '') or ''}"
-                 f"\n{_item_quote(item) or ''}\n{getattr(item, 'required_evidence', '') or ''}")
+    desc = _strip_material_block(str(getattr(item, "description", "") or ""))
+    evidence = _strip_material_block(str(getattr(item, "required_evidence", "") or ""))
+    return _norm(f"{desc}\n{_item_quote(item) or ''}\n{evidence}")
 
 
 def _item_max(item: Any) -> Decimal:
@@ -215,7 +232,7 @@ def merge_missing_fields(kept: Any, dropped: Any) -> None:
         kept.required_evidence = dropped.required_evidence
 
 
-def _is_near_duplicate_content(a: Any, b: Any) -> bool:
+def _is_near_duplicate_content(a: Any, b: Any, *, quote_gate: bool = False) -> bool:
     """两条的内容近重复判定（描述面优先，描述缺失退内容面）。
 
     判据二选一：
@@ -224,7 +241,18 @@ def _is_near_duplicate_content(a: Any, b: Any) -> bool:
     2. 较短者（≥16 归一化字）的文本整体是另一条的子串（截断型重复）。
     短文本（<16 字）只走判据 1——「X得1分」这类短句是一行的**一部分**，
     整体含于另一条不构成重复（片段/子句形态）。
+
+    quote_gate：无行上下文（find_near_duplicate_pairs）时启用——两条都有
+    ≥16 字引文时，引文之间也必须构成近重复；引文是评分表行的逐字原文，
+    不同行必然引文不同（测试3 c27/c28 引文相似度仅 0.52）。有行上下文
+    （同行重复裁剪）时行证明已更强，不启用，防不同引文片段误放走。
     """
+    if quote_gate:
+        qa = _norm(str(_item_quote(a) or ""))
+        qb = _norm(str(_item_quote(b) or ""))
+        if qa and qb and min(len(qa), len(qb)) >= _FRAGMENT_LONG_LEN:
+            if _near_duplicate_kind_n(qa, qb) is None:
+                return False
     da, db = _item_desc_n(a), _item_desc_n(b)
     if not da or not db:
         da, db = _item_content_n(a), _item_content_n(b)
@@ -382,7 +410,7 @@ def find_near_duplicate_pairs(
             pa, pb = _page_of(a), _page_of(b)
             if pa is not None and pb is not None and abs(pa - pb) > 1:
                 continue
-            if not _is_near_duplicate_content(a, b):
+            if not _is_near_duplicate_content(a, b, quote_gate=True):
                 continue
             out.append(_pick_keeper(items, i, j, _is_gen))
     return out
@@ -600,7 +628,6 @@ def _generate_for_price(entry: LedgerEntry, pages_by_no: dict[int, str],
 # 同一行计两次（103≠100）。这里只在**片段集合恰好闭合该行满分**时把片段登记
 # 为覆盖；其余情况（分值不符/覆盖不足/重复引文/跨行歧义）一律只披露不改数，
 # 由 TOTAL_SCORE 阻断人工处理——绝不静默删条目或猜分值。
-_RE_MATERIAL_HEAD = re.compile(r"【\s*证明材料\s*】")
 _RE_SCORE_ANCHOR = re.compile(r"得\s*\d|扣\s*\d|计\s*\d|满分|不得分")
 _FRAGMENT_MIN_LEN = 8            # 归一化引文下限（与 _row_cores 的 8 字符同口径）
 _FRAGMENT_LONG_LEN = 16          # 超过此长度不再要求计分锚点

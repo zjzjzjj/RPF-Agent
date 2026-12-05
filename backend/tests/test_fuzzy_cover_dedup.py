@@ -23,6 +23,7 @@ from app.db.models import Criterion, Document, ReviewRecord, RulePackage
 from app.db.session import session_scope
 from app.rules.model import ExtractedCriterion
 from app.rules.reconcile import (
+    find_near_duplicate_pairs,
     find_same_row_duplicates,
     reconcile_with_skeleton,
 )
@@ -47,6 +48,36 @@ REAL_C32_DESC = (
     "结合需求提供 完整详细的运维方案得 0-2 分；有分析重难点工作的方 案及解决措施，"
     "且措施具有合理可行得 0-2 分。未提供 的不得分。"
 )
+
+# 测试3（二维码平台 2025-2028）真实兄弟行：同分/同页/同类别，计分正文不同，
+# 仅【证明材料】样板段逐字相同——被 0.9 阈值误判为近重复（2026-12-05 Σ=96）。
+REAL_T3_LEADER_NAME = "项目负责人业绩"
+REAL_T3_LEADER_DESC = (
+    "项目负责人具有五年及以上工作经验且作为项目负责人具有类似系统运维项目的实施/服务经验的，"
+    "每提供一个案例得2分，最高得4分。"
+    "【证明材料】1）须提供类似项目的实施/服务经验的业绩证明文件复印件并加盖投标人公章,"
+    "项目负责人须同时提供具有五年及以上工作经验的证明材料；"
+    "2）业绩证明文件须能够反映项目负责人/项目团队人员姓名，若无法反映，则同时提供业主证明文件。"
+    "3）应为投标人单位员工，提供投标人为其缴纳的近六个月的社保缴纳证明（复印件加盖公章），"
+    "否则该项不得分。4）以上提供的证明材料需能体现相关评审因素，"
+    "不提供或者不能提供有效证明的，不得分。"
+)
+REAL_T3_LEADER_QUOTE = (
+    "项目负责人具有五年及以上工作经验且作为项目负责人具有类似系统运维项目的实施/服务经验的，"
+    "每提供一个案例得2 分，最高得4 分。"
+)
+REAL_T3_TEAM_NAME = "项目团队业绩"
+REAL_T3_TEAM_DESC = (
+    "项目团队成员（除项目负责人外）有类似系统项目实施/服务经验的，每提供一个案例得2分，"
+    "最高4分。"
+    "【证明材料】1）须提供类似项目的实施/服务经验的业绩证明文件复印件并加盖投标人公章,"
+    "项目负责人须同时提供具有五年及以上工作经验的证明材料；"
+    "2）业绩证明文件须能够反映项目负责人/项目团队人员姓名，若无法反映，则同时提供业主证明文件。"
+    "3）应为投标人单位员工，提供投标人为其缴纳的近六个月的社保缴纳证明（复印件加盖公章），"
+    "否则该项不得分。4）以上提供的证明材料需能体现相关评审因素，"
+    "不提供或者不能提供有效证明的，不得分。"
+)
+REAL_T3_TEAM_QUOTE = "项目团队成员（除项目负责人外）有类似系统项目实施/服务经验的，每提供一个案例得2 分，最高4 分。"
 
 
 def _skeleton_and_pages():
@@ -211,6 +242,12 @@ def seeded_duplicate(client):  # noqa: ANN001
                         is_veto=False,
                         source_quote="对招标人运维需求、运维服务的重点、难点进行科学、合理、准确地分析描述",
                         origin="document", status="verified", sort_order=2))
+        # 其余满分成份（Σ=104 的真实形态）：裁剪只在超满分时补救
+        s.add(Criterion(package_id=pkg.id, code="c99", category="commercial",
+                        name="其他商务评分", description="其他商务评分合计。",
+                        max_score=Decimal("96"), score_type="subjective",
+                        is_veto=False, source_quote=None,
+                        origin="document", status="verified", sort_order=99))
         s.flush()
         return pid, pkg.id
 
@@ -240,7 +277,7 @@ def test_normalize_prunes_real_duplicate_pair(seeded_duplicate) -> None:  # noqa
         ).scalars().all()
         assert any(r.reason.startswith("自动裁剪：与") for r in recs)
 
-    # Σ 归位 + 幂等
+    # Σ 归位（104 → 100）+ 幂等
     with session_scope() as s:
         total = s.execute(
             select(Criterion.max_score).where(
@@ -248,6 +285,73 @@ def test_normalize_prunes_real_duplicate_pair(seeded_duplicate) -> None:  # noqa
                 Criterion.score_type.in_(("formula", "count", "subjective")),
                 Criterion.is_veto.is_(False))
         ).scalars().all()
-        assert sum(total) == Decimal("4")
+        assert sum(total) == Decimal("100")
     stats2 = rule_service.normalize_package(pkg_id, actor="tester")
     assert stats2["duplicates_pruned"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 测试3 兄弟行误裁回归（2026-12-05 Σ=96）：同分同页 + 仅【证明材料】样板相同
+# ---------------------------------------------------------------------------
+
+def test_shared_material_block_not_near_duplicate() -> None:
+    """无行上下文近重复：证明材料的公共样板段不构成重复证据（引文亦不同）。"""
+    a = ExtractedCriterion(
+        name=REAL_T3_LEADER_NAME, category="technical", score_type="count",
+        max_score=Decimal("4"), description=REAL_T3_LEADER_DESC,
+        quote=REAL_T3_LEADER_QUOTE, page_hint=94)
+    b = ExtractedCriterion(
+        name=REAL_T3_TEAM_NAME, category="technical", score_type="count",
+        max_score=Decimal("4"), description=REAL_T3_TEAM_DESC,
+        quote=REAL_T3_TEAM_QUOTE, page_hint=94)
+    assert find_near_duplicate_pairs([a, b]) == []
+
+    # 反证：去掉【证明材料】后两条计分正文相似度确实低于阈值，
+    # 误裁来自样板文稀释（不是阈值本身放得太宽）
+    from app.rules.reconcile import _pair_coverage, _item_desc_n
+    assert _pair_coverage(_item_desc_n(a), _item_desc_n(b)) < 0.9
+
+
+def test_normalize_keeps_sibling_rows_reaching_full_score(client) -> None:  # noqa: ANN001
+    """满分硬闸：Σ=100 时近重复裁剪一律不动（测试3 c27/c28 误裁 96 回归锚）。"""
+    pid = client.post("/api/projects", json={"name": "sibling-rows"}).json()["id"]
+    with session_scope() as s:
+        doc = Document(project_id=pid, kind="tender", original_filename="t.pdf",
+                       stored_path="t.pdf", sha256="2" * 64, parse_status="parsed")
+        s.add(doc)
+        s.flush()
+        pkg = RulePackage(project_id=pid, version=1, status="draft",
+                          origin="document", source_document_id=doc.id,
+                          created_by="tester")
+        s.add(pkg)
+        s.flush()
+        s.add(Criterion(package_id=pkg.id, code="c27", category="technical",
+                        name=REAL_T3_LEADER_NAME, description=REAL_T3_LEADER_DESC,
+                        max_score=Decimal("4"), score_type="count", is_veto=False,
+                        source_quote=REAL_T3_LEADER_QUOTE, source_page=94,
+                        origin="document", status="verified", sort_order=1))
+        s.add(Criterion(package_id=pkg.id, code="c28", category="technical",
+                        name=REAL_T3_TEAM_NAME, description=REAL_T3_TEAM_DESC,
+                        max_score=Decimal("4"), score_type="count", is_veto=False,
+                        source_quote=REAL_T3_TEAM_QUOTE, source_page=94,
+                        origin="document", status="verified", sort_order=2))
+        s.add(Criterion(package_id=pkg.id, code="c99", category="commercial",
+                        name="其他商务评分", description="其他商务评分合计。",
+                        max_score=Decimal("92"), score_type="subjective",
+                        is_veto=False, source_quote=None,
+                        origin="document", status="verified", sort_order=99))
+        s.flush()
+        pkg_id = pkg.id
+
+    stats = rule_service.normalize_package(pkg_id, actor="tester")
+    assert stats["duplicates_pruned"] == 0
+    c28 = _crit_by_code(pkg_id, "c28")
+    assert c28.status != "retired"
+    with session_scope() as s:
+        total = s.execute(
+            select(Criterion.max_score).where(
+                Criterion.package_id == pkg_id, Criterion.status != "retired",
+                Criterion.score_type.in_(("formula", "count", "subjective")),
+                Criterion.is_veto.is_(False))
+        ).scalars().all()
+        assert sum(total) == Decimal("100")

@@ -1345,13 +1345,39 @@ def normalize_package(package_id: int, actor: str = "auto") -> dict[str, int]:
         # （名称语义化）退役生成条目（名称=组名+行文前缀拼接形态），同侧保先出；
         # ReviewRecord 留痕，幂等（retired 不在 active）。低于阈值不裁，留待
         # TOTAL_SCORE 阻断——「绝不静默删条目」只放行可证明的同分重复。
-        from app.rules.reconcile import find_near_duplicate_pairs, merge_missing_fields
+        #
+        # 满分硬闸（2026-12-05 测试3 Σ=96 实证）：裁剪**只作为超满分重复的
+        # 补救**——本轮裁剪后合计不得低于满分（100）。条目集已闭合（=100）时
+        # 再删任何一条都会制造缺口（测试3 c27/c28 误裁 100→96）；确有真重复
+        # 但裁掉即破满分的包，保留双条目并交给 TOTAL_SCORE 阻断人工。
+        from app.rules.reconcile import (
+            SCORING_TYPES,
+            find_near_duplicate_pairs,
+            merge_missing_fields,
+        )
+
+        _PACKAGE_TOTAL = Decimal("100")
+
+        def _active_scoring_total() -> Decimal:
+            total = Decimal(0)
+            for c in active:
+                if c.status == "retired" or getattr(c, "is_veto", False):
+                    continue
+                if getattr(c, "score_type", None) not in SCORING_TYPES:
+                    continue
+                if c.max_score is not None:
+                    total += Decimal(str(c.max_score))
+            return total
 
         retired_now: set[int] = set()
+        scoring_total = _active_scoring_total()
         for kept_i, drop_i in find_near_duplicate_pairs(active):
             if kept_i in retired_now or drop_i in retired_now:
                 continue  # 链式对（A-B、B-C）只裁一次，防误裁级联
             kept, dropped = active[kept_i], active[drop_i]
+            drop_score = Decimal(str(dropped.max_score)) if dropped.max_score is not None else Decimal(0)
+            if scoring_total - drop_score < _PACKAGE_TOTAL:
+                continue  # 再裁必破满分——留待人工，不制造缺口
             merge_missing_fields(kept, dropped)
             dropped.status = "retired"
             s.add(dropped)
@@ -1359,6 +1385,8 @@ def normalize_package(package_id: int, actor: str = "auto") -> dict[str, int]:
             record(dropped, f"自动裁剪：与「{kept.name}」同分近重复（同覆盖评分表同一行且满分重复），保留名称语义化条目")
             stats["duplicates_pruned"] += 1
             retired_now.add(drop_i)
+            if dropped.max_score is not None:
+                scoring_total -= Decimal(str(dropped.max_score))
 
     # ⑦ 描述补全（独立会话；复用编译期的节点续行逻辑）
     compiler.enrich_descriptions_from_nodes(package_id)
