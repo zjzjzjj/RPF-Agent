@@ -1058,7 +1058,8 @@ def _cert_family_match(name: str, family: str) -> bool:
     text = str(name or "")
     if family == "cloud":
         return bool(re.search(
-            r"云平台|阿里云|华为云|腾讯云|天翼云|移动云|ACP|ACA|HCIP|HCIE|"
+            r"云平台|阿里云|华为云|腾讯云|天翼云|移动云|ACP|ACA|ACE|HCIP|HCIE|HCIA|HCNA|HCCDP|"
+            r"Apsara\s*Clouder|华为云认证|华为认证|天翼云高级开发工程师|"
             r"AWS|Azure|云计算", text, re.I))
     if family == "ITSS":
         return bool(re.search(r"ITSS|信息技术服务标准", text, re.I))

@@ -549,6 +549,15 @@ def _has_five_year_proof(name: str, pages: list[dict], person=None,
             # 情况表/简历的“十多年/十余年/从事…12年”自述 + 社保非确认缺
             if re.search(r"简历|情况表|工作经历|项目经历|从事", text):
                 return True
+        # 负责人表单/简历列出「起始年-结束年」项目区间，且起始年距今 ≥5 年：
+        # 用友吴丽君 p73（毕业 2009，项目 2018.07-2023.05）人工认定五年经验；
+        # 只看区间，不拿出生/毕业年单独充数。
+        if re.search(r"项目负责人情况表|简历|人员情况表", text):
+            ranges = re.findall(
+                r"((?:19|20)\d{2})\s*(?:[年.\-/]\s*\d{1,2}\s*月?)?\s*"
+                r"[-—–~至]\s*(?:至今|(?:19|20)\d{2})", text)
+            if ranges and min(int(year) for year in ranges) <= now_year - 5:
+                return True
     return False
 
 

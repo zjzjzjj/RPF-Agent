@@ -72,6 +72,9 @@ class PersonRecord:
     role: str = ""
     title: str = ""
     certs: list[str] = field(default_factory=list)
+    # 证书证据来源（table/leader_form/cert_index:<页>/declaration:<页>/index:<页>）——
+    # 云平台专项项（测试4 c16）只认证书专项小节或人员表内的证书，不认公司简介。
+    cert_proofs: dict[str, str] = field(default_factory=dict)
     years: Decimal | None = None
     experience: str = ""
     experience_pages: list[int] = field(default_factory=list)
@@ -82,6 +85,9 @@ class PersonRecord:
     # 2026-11-30：人员表「项目经历」行级案例（宽口径描述证据）与溯源文档。
     document_id: int | None = None
     project_rows: list[dict] = field(default_factory=list)
+    # 是否出现在「项目团队人员情况表」中（负责人表单/简历单独出现的不算）。
+    # 测试4 c24 邮电范雪庆只有负责人表单、不在团队表，人工 0 分。
+    in_personnel_table: bool = False
 
 
 @dataclass
@@ -301,6 +307,17 @@ def _contract_name_overlap(left: str, right: str) -> bool:
     if a in b or b in a:
         return True
     return difflib.SequenceMatcher(None, a, b).ratio() >= 0.6
+
+
+def _shared_name_fragment(left: str, right: str, min_len: int = 8) -> bool:
+    """两个合同名是否共享 ≥min_len 个连续字符（宽表折行碎名的同案判定）。"""
+    a = re.sub(r"[^一-龥A-Za-z0-9]", "", left or "")
+    b = re.sub(r"[^一-龥A-Za-z0-9]", "", right or "")
+    if not a or not b:
+        return False
+    match = difflib.SequenceMatcher(None, a, b).find_longest_match(
+        0, len(a), 0, len(b))
+    return match.size >= min_len
 
 
 # 叙述式业绩清单（2026-12-02 测试8 厦门 p50「近三年来完成或正在履行的重大合同情况」）：
@@ -968,6 +985,24 @@ _CERT_TOKENS = (
     "软件设计师", "软件评测师", "ITIL", "ITSS", "CISP",
     "阿里云", "华为云", "腾讯云", "天翼云", "ACP", "HCIP", "HCIE",
     "云计算", "云平台", "信息安全", "数据库", "网络工程师",
+    # 2026-12-05 P0：厂商云认证缩写与培训证书（咏数 HCCDP×4 → 测试4 c16）。
+    "HCCDP", "HCIA", "HCNA", "Apsara Clouder", "阿里云Apsara",
+    "ACE", "ACA", "天翼云高级开发工程师", "华为云认证", "华为认证",
+    "高级软件工程师",
+)
+_CERT_PIECE_RE = re.compile(
+    r"工程师|认证|证书|PMP|软考|ITSS|ITIL|CISP|云|"
+    r"HC[A-Z]{2,4}|ACP|ACE|ACA|Apsara|项目管理师|分析师|架构设计师|"
+    r"设计师|评测师|网络工程师|数据库"
+)
+# 证书单元格里的页码指针（"PMP-99-"、"（P143）"、"P（120）"）不是证书名。
+_RE_CERT_TRAILING_REF = re.compile(r"(?:[（(]\s*[Pp]?\d[\d\-~～—–]*\s*[)）]|[-—–~～]\s*\d{1,4}\s*[-—–~～]?)\s*$")
+_RE_CERT_LEADING_REF = re.compile(r"^\s*[（(]\s*[Pp]?\d[\d\-~～—–]*\s*[)）]")
+_BAD_PERSON_NAME_PARTS = (
+    "情况表", "项目团队", "负责人表", "简历", "页码", "序号", "性别",
+    "年龄", "职称", "学历", "专业", "证书", "业绩", "经历", "姓名",
+    "经理的", "人员表", "情况", "负责", "项目", "团队", "经理", "投标",
+    "公司", "单位", "公章", "签字", "承诺",
 )
 _ROLE_KEYWORDS = (
     "驻场", "维保负责人", "总负责人", "项目负责人", "项目顾问", "培训师",
@@ -985,12 +1020,34 @@ def _person_title(window: str) -> str:
     return ""
 
 
+def _dedupe_certs(certs: list[str]) -> list[str]:
+    """证书名去重：包含关系只保留更具体的一个（信息安全 vs 信息安全保障人员证）。"""
+    out: list[str] = []
+    for cert in certs:
+        key = re.sub(r"\s+", "", str(cert or "")).lower()
+        if not key:
+            continue
+        drop = False
+        for index, existing in enumerate(out):
+            other = re.sub(r"\s+", "", existing).lower()
+            if key == other or key in other:
+                drop = True
+                break
+            if other in key:
+                out[index] = str(cert).strip()
+                drop = True
+                break
+        if not drop:
+            out.append(str(cert).strip())
+    return out
+
+
 def _person_certs(window: str) -> list[str]:
     out: list[str] = []
     for token in _CERT_TOKENS:
         if token in window and token not in out:
             out.append(token)
-    return out
+    return _dedupe_certs(out)
 
 
 def _person_role(window: str, name: str) -> str:
@@ -1014,6 +1071,15 @@ _BAD_PERSON_NAMES = {
     # 旧正则把列头「页码」当成负责人姓名，凭空造出 c58 案例）。
     "页码", "业绩", "经历", "证书", "备注", "金额", "期限", "盖章",
 }
+def _valid_person_name(name: str) -> bool:
+    name = str(name or "").strip()
+    if not re.fullmatch(r"[一-龥]{2,4}", name):
+        return False
+    if name in _BAD_PERSON_NAMES:
+        return False
+    return not any(part in name for part in _BAD_PERSON_NAME_PARTS)
+
+
 _RE_LEADER_NAME = re.compile(r"姓名[：:\s]*([一-龥]{2,4})")
 # 负责人表单常把姓名打印在「业绩及承担的主要工作情况」之前（先进数通 p183
 # 实证：赵丁戊 业绩及承担的主要工作情况，曾担任项目经理的 姓名 页码 ...）。
@@ -1067,6 +1133,15 @@ def _table_title(raw: str) -> str:
     return ""
 
 
+def _clean_cert_piece(raw: str) -> str:
+    piece = _clean_cell(raw)
+    piece = _RE_CERT_TRAILING_REF.sub("", piece)
+    piece = _RE_CERT_LEADING_REF.sub("", piece)
+    piece = re.sub(r"^[（(]\s*[Pp]?\d[\d\-~～—–]*\s*[)）]", "", piece)
+    piece = re.sub(r"\s*(?:页码|详见|见)\s*$", "", piece)
+    return piece.strip(" 、，,；;：:/")
+
+
 def _table_certs(raw: str) -> list[str]:
     text = _clean_cell(raw)
     if not text or text in ("无", "/", "-"):
@@ -1076,12 +1151,13 @@ def _table_certs(raw: str) -> list[str]:
         if token in text and token not in out:
             out.append(token)
     # Preserve generic certificates that are not in the fixed token list.
-    for piece in re.split(r"[、，,；;]", text):
-        piece = re.sub(r"[（(]\s*[Pp]?\d[\d\-~～]*\s*[)）]", "", piece).strip()
-        if (len(piece) >= 3 and piece not in out
-                and re.search(r"工程师|认证|证书|PMP|云|软考|ITSS|ITIL", piece)):
+    for piece in re.split(r"[、，,；;/\n]", text):
+        piece = _clean_cert_piece(piece)
+        if (len(piece) >= 2 and piece not in out
+                and _CERT_PIECE_RE.search(piece)
+                and not re.fullmatch(r"[Pp]?\d+", piece)):
             out.append(piece)
-    return out
+    return _dedupe_certs(out)
 
 
 def _split_experience_rows(raw: str, page_no: int, document_id: int | None) -> list[dict]:
@@ -1096,8 +1172,13 @@ def _split_experience_rows(raw: str, page_no: int, document_id: int | None) -> l
     # 2026-11-30 run214：PyMuPDF 单元格按版面列宽软换行（同一项目名被拆成
     # 「2022年公安交通集 / 成指挥平台使用项 / 目」），旧实现按换行切分把
     # 一个项目拆成 3 个碎片案例。只在显式序号或分号处切分，纯换行拼接。
+    # 2026-12-05 P0：表格单元格内序号常与项目名同一行（"1、上海烟草…2、重庆…"），
+    # 行内序号也要切。
+    inline_markers = list(re.finditer(r"(?<![\d.])(\d{1,2})\s*[、.．]\s*", text))
     if re.search(r"(?:^|\n)\s*\d{1,2}\s*[、.]", text):
         pieces = re.split(r"(?:^|\n)\s*(?=\d{1,2}\s*[、.])", text)
+    elif len(inline_markers) >= 2:
+        pieces = re.split(r"(?<![\d.])(?=\d{1,2}\s*[、.．]\s*)", text)
     elif re.search(r"[；;]", text):
         pieces = re.split(r"[；;]+", text)
     else:
@@ -1113,6 +1194,9 @@ def _split_experience_rows(raw: str, page_no: int, document_id: int | None) -> l
         if not name or name in ("无", "/", "-", "—"):
             continue
         if any(word in name for word in header_words) and len(name) <= 12:
+            continue
+        if re.search(r"见简历|详见|简历-|项目团队情况|拟派项目负责人|投标文件|评分|评审",
+                     name):
             continue
         if len(name) < 4:
             continue
@@ -1160,18 +1244,23 @@ def _persons_from_tables(pages: list[dict], pdf_path: str | None) -> list[Person
             # Only scan explicit team-table pages plus their continuation pages.
             # A generic "姓名+职称" prefilter matched dozens of credit reports/
             # resumes and made find_tables dominate the run's wall clock.
-            starts_table = "项目团队人员情况表" in text or "人员情况表" in text
+            # 2026-12-05 P0：部分标书表格无「项目团队人员情况表」标题（用友
+            # p73 直接以列头开始）→ 用表头特征兜底；含脚注的续页也含数据行，
+            # 不能整页跳过（恒朴 p99 诸葛亮家威/史鲸锋等 6 人曾整页丢失）。
+            starts_table = (
+                "项目团队人员情况表" in text or "人员情况表" in text
+                or _is_personnel_table_page(text)
+            )
             if starts_table:
                 header = None
             continuation = (
                 header is not None and number <= carry_until
                 and not _RE_TABLE_SECTION_BREAK.match(text.lstrip())
-                and not _RE_TABLE_FOOTNOTE.search(text)
             )
             if not (starts_table or continuation):
                 continue
             scanned += 1
-            if scanned > 16:
+            if scanned > 24:
                 break
             try:
                 tables = document[number - 1].find_tables()
@@ -1189,7 +1278,7 @@ def _persons_from_tables(pages: list[dict], pdf_path: str | None) -> list[Person
                         continue
                     header = page_header
                     name = _clean_cell(row[page_header["name"]] if page_header["name"] < len(row) else "")
-                    if not name or name in _BAD_PERSON_NAMES or not re.fullmatch(r"[一-龥]{2,6}", name):
+                    if not _valid_person_name(name):
                         continue
                     title = _table_title(row[page_header["title"]] if page_header.get("title") is not None
                                          and page_header["title"] < len(row) else "")
@@ -1211,10 +1300,14 @@ def _persons_from_tables(pages: list[dict], pdf_path: str | None) -> list[Person
                     doc_id = int(doc_id) if doc_id else None
                     person = records.get(name)
                     if person is None:
-                        person = PersonRecord(name=name, pages=[number], document_id=doc_id)
+                        person = PersonRecord(name=name, pages=[number],
+                                              document_id=doc_id,
+                                              in_personnel_table=True)
                         records[name] = person
-                    elif person.document_id is None and doc_id is not None:
-                        person.document_id = doc_id
+                    else:
+                        person.in_personnel_table = True
+                        if person.document_id is None and doc_id is not None:
+                            person.document_id = doc_id
                     if title and not person.title:
                         person.title = title
                     for cert in certs:
@@ -1241,7 +1334,11 @@ def _persons_from_tables(pages: list[dict], pdf_path: str | None) -> list[Person
             if header is not None:
                 # The team table routinely spans 2-3 pages; keep reading its
                 # continuation rows (龙即 p212 杨兰兰/王晓飞 were lost before).
-                carry_until = number + 3
+                # 公众 p317-324 宽表（项目经历列很长）跨 8 页，旧 +3 只读到前 3 人。
+                carry_until = number + 10
+                if _RE_TABLE_FOOTNOTE.search(text):
+                    # 脚注页就是表尾：本页行已解析，停止向后吞页。
+                    header = None
     finally:
         document.close()
     return list(records.values())
@@ -1270,13 +1367,20 @@ def _persons_from_leader_forms(pages: list[dict]) -> list[PersonRecord]:
         if "项目负责人情况表" not in text and "负责人情况表" not in text:
             continue
         number = int(page.get("page_no") or 0)
-        name_match = _RE_LEADER_NAME.search(text)
-        name = name_match.group(1) if name_match else None
-        if name in _BAD_PERSON_NAMES or not name:
-            # 姓名前置形态（先进数通 p183）；只认紧邻表头的那一个 2-4 字姓名。
-            before = _RE_LEADER_NAME_BEFORE.search(text)
-            name = before.group(1) if before else None
-        if not name or name in _BAD_PERSON_NAMES:
+        # 姓名三种版式：姓名后置（"姓名 李晨阳"）、姓名前置（"姜维 姓名 页码"）、
+        # 姓名与表头隔一列（"吴丽君 页码 姓名"）。所有候选都必须通过标签黑名单，
+        # 旧实现在云锦 p115 把「人情况表」、用友 p73 把「经理的项」当成姓名。
+        candidates = [
+            match.group(1) for match in _RE_LEADER_NAME.finditer(text)
+        ] + [
+            match.group(1) for match in re.finditer(
+                r"([一-龥]{2,4})\s+(?:页码\s+)?姓名", text)
+        ] + [
+            match.group(1) for match in _RE_LEADER_NAME_BEFORE.finditer(text)
+        ]
+        name = next((candidate for candidate in candidates
+                     if _valid_person_name(candidate)), None)
+        if not name:
             continue
         title = ""
         title_match = re.search(r"职称\s*[：:]?\s*([^\n]{1,16})", text)
@@ -1284,11 +1388,25 @@ def _persons_from_leader_forms(pages: list[dict]) -> list[PersonRecord]:
             title = _table_title(title_match.group(1))
         if not title:
             compact = re.sub(r"\s+", "", text)
-            for token in ("高级工程师", "高级工程", "中级", "助理工程师"):
+            for token in ("高级工程师", "中级工程师", "工程师", "助理工程师"):
                 if token in compact:
                     title = _table_title(token)
                     break
-        person = PersonRecord(name=name, role="项目负责人", title=title, pages=[number],
+        if not title:
+            # 表格列被按视觉行交错输出时「高级工程 / 职称 / 师」不连续
+            # （西川 p48）：看「高级工…师」短窗口，不要求逐字相邻。
+            if re.search(r"高级工[\s\S]{0,16}?师", text):
+                title = "高级工程师"
+            elif re.search(r"中级工[\s\S]{0,16}?师", text):
+                title = "工程师"
+            elif re.search(r"助理工[\s\S]{0,16}?师", text):
+                title = "助理工程师"
+        # 负责人表单是单人页：本页点名的证书/职称类词都归属该负责人
+        # （云锦 p115 阿里云Apsara Clouder；公众 p316 信息系统项目管理师/PMP；
+        #  派克 p81 其他资质情况 PMP证书）。
+        certs = _person_certs(text)
+        person = PersonRecord(name=name, role="项目负责人", title=title,
+                              certs=certs, pages=[number],
                               document_id=int(page.get("document_id") or 0) or None)
         from app import config as _config
         if _config.person_table_rows_enabled():
@@ -1312,49 +1430,103 @@ _RE_RIGHT_COL_NOISE = re.compile(
     r"[^\n]{0,30}|\bPMP\b|\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|\b\d{2,3}\b")
 
 
-def _leader_form_project_rows(text: str, page_no: int, document_id: int | None) -> list[dict]:
-    """负责人情况表「业绩及承担的主要工作情况」列 → 项目行级案例（2026-11-30）。
+_RE_PROJECT_SUFFIX = re.compile(
+    r"项目|系统|平台|服务|合同|工程|建设|运维|维护|升级|改造|采购|实施|开发"
+)
+_RE_LEADER_JUNK = re.compile(
+    r"业绩及承担|项目负责人情况表|项目团队情况|拟派项目负责人|投标文件|评分|评审|"
+    r"招投标|招标编号|保密承诺|简历|身份证|毕业证|资质证书编号|上岗证书"
+)
+_RE_DATE_RANGE_PROJECT = re.compile(
+    r"(?:19|20)\d{2}\s*(?:[年.\-/]\s*\d{1,2}\s*月?)?\s*[-—–~至]\s*"
+    r"(?:至今|(?:19|20)?\d{2}\s*(?:[年.\-/]\s*\d{1,2}\s*月?)?)"
+    r"\s*[/／、,，:]?\s*([^/／。；\n]{6,80}?"
+    r"(?:项目|系统|平台|服务|合同|工程|建设|运维|升级|改造|采购))"
+)
 
-    只认高置信形态：引号项目名、年份区间+项目名；去重后最多 4 行。
+
+def _clean_leader_project_name(raw: str) -> str:
+    name = re.sub(r"\s+", " ", str(raw or "")).strip(" \t\r\n、，,。：:;；“”\"'")
+    name = re.sub(r"^\s*(?:[（(]?\d{1,2}[）)、.．]\s*)", "", name)
+    name = re.sub(r"\s*(?:担任|作为|任)\s*(?:项目)?(?:经理|负责人|项目经理)?.*$", "", name)
+    name = re.sub(r"\s*专业技术资格证书.*$", "", name)
+    name = re.sub(r"\s*[（(]\s*(?:19|20)\d{2}.*$", "", name)
+    name = re.sub(r"\s*(?:页码|备注|注[：:]).*$", "", name)
+    name = name.strip(" \t、，,。：:;；")
+    return name[:120]
+
+
+def _leader_form_project_rows(text: str, page_no: int, document_id: int | None) -> list[dict]:
+    """负责人情况表「业绩及承担的主要工作情况」列 → 项目行级案例。
+
+    覆盖四种实证版式：
+    1) 行内序号 1./2.（恒朴 p98 李晨阳 9 项）；
+    2) 换行序号 1、/2、（航天 p114）；
+    3) 日期区间 + 「/项目名/角色」（云锦 p115）与「2018.07-2019.12 项目名」
+       （用友 p73）；
+    4) 「近两年相关业绩证明：2025年…服务；2024年…服务」（派克 p81）。
     """
     rows: list[dict] = []
     seen: set[str] = set()
 
-    def push(name: str) -> None:
-        name = re.sub(r"\s+", " ", str(name or "")).strip(" \t、，,。：:")
-        if len(re.sub(r"\s", "", name)) < 4:
+    def push(raw: str) -> None:
+        name = _clean_leader_project_name(raw)
+        compact = re.sub(r"\s", "", name)
+        if len(compact) < 4 or not _RE_PROJECT_SUFFIX.search(compact):
             return
-        norm = re.sub(r"[\s（）()：:\-—、，,。.]+", "", name)
-        if norm in seen:
+        if _RE_LEADER_JUNK.search(compact):
+            return
+        norm = re.sub(r"[\s（）()：:\-—、，,。.]+", "", compact)
+        if not norm or norm in seen:
             return
         seen.add(norm)
-        rows.append({"name": name[:120], "quote": name[:300], "page_no": page_no,
+        rows.append({"name": name, "quote": name[:300], "page_no": page_no,
                      "document_id": document_id})
 
-    for pattern in (_RE_LEADER_ROW_QUOTED, _RE_LEADER_ROW_ASCII, _RE_LEADER_ROW_YEARS):
+    # 引号项目名/「担任…项目负责人」是最高置信形态，优先保留在首位
+    # （run212 致成 c58 回归锚）。
+    for pattern in (_RE_LEADER_ROW_QUOTED, _RE_LEADER_ROW_ASCII):
         for match in pattern.finditer(text):
             push(match.group(1))
-            if len(rows) >= 4:
+            if len(rows) >= 8:
                 return rows
-    # 负责人表单的业绩列常是「1、项目名（2019...）/ 2、项目名（2020...）」
-    # 列表（龙即 p178 实证）；姓名列与右侧列在文本流里逐行交错，按序号切段
-    # 后清洗右侧列噪声，再在第一个括号/注记处截断。
-    item_starts = [m.end() for m in re.finditer(r"(?m)^\s*\d{1,2}\s*[、.]\s*", text)]
-    for index, start in enumerate(item_starts):
-        end = item_starts[index + 1] if index + 1 < len(item_starts) else min(len(text), start + 320)
-        chunk = text[start:end]
-        chunk = re.split(r"[（(]|注[：:]", chunk)[0]
-        cleaned = _RE_RIGHT_COL_NOISE.sub(" ", chunk)
-        cleaned = re.sub(r"\s+", "", cleaned).strip("“”\"、，,。：:-— ")
-        push(cleaned)
-        if len(rows) >= 4:
-            return rows
     for match in _RE_LEADER_ROW_DANREN.finditer(text):
         cleaned = _RE_RIGHT_COL_NOISE.sub(" ", match.group(1))
-        cleaned = re.sub(r"\s+", "", cleaned).strip("“”\"、，,。：:-— ")
         push(cleaned)
-        if len(rows) >= 4:
+        if len(rows) >= 8:
             return rows
+
+    # 3) 日期区间形态（文本流里角色/项目名以 / 分隔）。
+    for match in _RE_DATE_RANGE_PROJECT.finditer(text):
+        push(match.group(1))
+        if len(rows) >= 8:
+            return rows
+
+    # 1)/2) 序号切段：允许行内序号（表格单元格内换行丢失）。
+    markers = [m for m in re.finditer(r"(?:^|[\n\s])(\d{1,2})\s*[、.．]\s*", text)]
+    if len(markers) >= 2:
+        for index, marker in enumerate(markers):
+            start = marker.end()
+            end = markers[index + 1].start() if index + 1 < len(markers) else min(
+                len(text), start + 260)
+            chunk = text[start:end]
+            chunk = re.split(r"注[：:]|投标人[：:]|日期[：:]", chunk)[0]
+            chunk = _RE_RIGHT_COL_NOISE.sub(" ", chunk)
+            push(chunk.split("；")[0].split(";")[0])
+            if len(rows) >= 8:
+                return rows
+
+    # 4) 「业绩证明：…；…；…」无序号列表。
+    for match in re.finditer(
+            r"(?:业绩证明|业绩及承担的主要工作情况|主要工作情况)[:：]?\s*([^注]{10,500})",
+            text):
+        for piece in re.split(r"[；;]|(?=(?:19|20)\d{2}\s*年)", match.group(1)):
+            push(piece)
+    for pattern in (_RE_LEADER_ROW_YEARS,):
+        for match in pattern.finditer(text):
+            push(match.group(1))
+            if len(rows) >= 8:
+                return rows
     return rows
 
 
@@ -1701,26 +1873,322 @@ def _person_case_records_from_pages(
     return records
 
 
+_RE_RESUME_MARKER = re.compile(
+    r"(?:^|\n)\s*(?:\d+(?:[.\-]\d+)*\.?\s*)?(?:姓名\s*)?([一-龥]{2,4})\s*[：:]?\s*(?=\n|$)"
+)
+_RE_NAME_FIELD = re.compile(r"姓名\s*[:：]?\s*([一-龥]{2,4})")
+_RE_EXPERIENCE_HEADING = re.compile(
+    r"(?:主要项目经历|项目经历|主要经历|工作经历|个人简历|业绩证明|近两年相关业绩证明)"
+)
+_RE_PROJECT_ITEM_START = re.compile(
+    r"(?:^|\n)\s*(?:\d{1,2}\s*[、.．]|[（(]\s*\d{1,2}\s*[)）])\s*"
+)
+
+
+def _person_markers(text: str) -> list[tuple[str, int, int]]:
+    """简历/业绩证明页的人员锚点（姓名后置字段、姓名标题行、Name：小节）。"""
+    markers: list[tuple[str, int, int]] = []
+    for match in _RE_NAME_FIELD.finditer(text):
+        name = match.group(1)
+        if _valid_person_name(name):
+            markers.append((name, match.start(), match.end()))
+    for match in _RE_RESUME_MARKER.finditer(text):
+        name = match.group(1)
+        if _valid_person_name(name):
+            markers.append((name, match.start(), match.end()))
+    # 去重并按出现位置排序；同名只留最早锚点。
+    seen: set[str] = set()
+    out: list[tuple[str, int, int]] = []
+    for name, start, end in sorted(markers, key=lambda item: item[1]):
+        if name in seen:
+            continue
+        seen.add(name)
+        out.append((name, start, end))
+    return out
+
+
+def _clean_resume_project_item(raw: str) -> str:
+    name = _clean_leader_project_name(raw)
+    name = re.sub(r"^(?:参加了|参与|负责|承担|完成|从事)[^，。；]{0,8}", "", name)
+    name = re.sub(r"[（(]\s*(?:19|20)\d{2}[^）)]*[)）]\s*$", "", name)
+    name = re.sub(r"\s*(?:担任|作为|任)[^，。；]{0,20}$", "", name)
+    return name.strip(" \t、，,。：:;；")
+
+
+def _resume_project_items(section: str) -> list[str]:
+    heading = _RE_EXPERIENCE_HEADING.search(section)
+    body = section[heading.end():] if heading else section
+    body = re.split(r"\n\s*(?:注[：:]|投标人[：:]|日\s*期[：:])", body)[0]
+    markers = list(_RE_PROJECT_ITEM_START.finditer(body))
+    items: list[str] = []
+    if len(markers) >= 2:
+        for index, marker in enumerate(markers):
+            start = marker.end()
+            end = markers[index + 1].start() if index + 1 < len(markers) else len(body)
+            items.append(body[start:end])
+    elif len(markers) == 1:
+        items.append(body[markers[0].end():])
+    elif "；" in body or ";" in body:
+        items.extend(re.split(r"[；;]", body))
+    else:
+        # 散文式经历（中科 p120）：无序号时只认「项目/系统/平台」短句，
+        # 长段落整段跳过，避免把工作职责段落当成案例。
+        return []
+    out: list[str] = []
+    for item in items:
+        clean = _clean_resume_project_item(item)
+        clean = re.sub(r"\s+", "", clean)
+        if 4 <= len(clean) <= 90 and _RE_PROJECT_SUFFIX.search(clean):
+            out.append(clean)
+    return out
+
+
+def _match_person_by_name(by_name: dict[str, PersonRecord], name: str) -> PersonRecord | None:
+    person = by_name.get(name)
+    if person is not None:
+        return person
+    # OCR/输入差异只容忍同长度、单字不同（恒朴人员表「史鲸锋」vs 简历
+    # 「史鲸峰」），不做更宽的模糊匹配。
+    for existing_name, candidate in by_name.items():
+        if len(existing_name) != len(name):
+            continue
+        if sum(left != right for left, right in zip(existing_name, name)) == 1:
+            return candidate
+    return None
+
+
+def _overlay_resume_experience(persons: list[PersonRecord], pages: list[dict]) -> None:
+    """简历/业绩证明小节 → 人员项目经历行（2026-12-05 P0）。
+
+    恒朴 p100-104 简历「主要项目经历：1.…」；派克 p93-97「熊峰：2024年…
+    运维服务证明」；咏数 p98+ 简历表。只补充 project_rows，不改其它事实。
+    """
+    from app import config as _config
+    if not _config.person_table_rows_enabled():
+        return
+    by_name = {"".join(person.name.split()): person for person in persons}
+    ordered = sorted(pages, key=lambda page: int(page.get("page_no") or 0))
+    for index, page in enumerate(ordered):
+        text = str(page.get("text") or "")
+        markers = _person_markers(text)
+        if not markers:
+            continue
+        number = int(page.get("page_no") or 0)
+        doc_id = int(page.get("document_id") or 0) or None
+        for marker_index, (name, _start, end) in enumerate(markers):
+            person = _match_person_by_name(by_name, name)
+            if person is None:
+                continue
+            next_start = (markers[marker_index + 1][1]
+                          if marker_index + 1 < len(markers) else len(text))
+            section = text[end:next_start]
+            if not _RE_EXPERIENCE_HEADING.search(section) and index + 1 < len(ordered):
+                next_text = str(ordered[index + 1].get("text") or "")
+                if not _person_markers(next_text):
+                    section += "\n" + next_text[:2500]
+            # 从事专业工作年限 / 技术职称（简历表头）
+            if person.years is None:
+                years = re.search(r"(?:从事(?:专业)?工作年限|工作年限)[^0-9]{0,8}(\d{1,2})",
+                                  section)
+                if years and 0 < int(years.group(1)) <= 40:
+                    person.years = Decimal(int(years.group(1)))
+            if not person.title:
+                title = re.search(r"(?:技术职称|职称)\s*[：:]?\s*"
+                                  r"(高级工程师|中级工程师|工程师|助理工程师|高级|中级)", section)
+                if title:
+                    person.title = _table_title(title.group(1))
+            # 「Name：<项目>证明」小节（派克 p93/95）
+            proof_section = section
+            for line_match in re.finditer(
+                    r"(?:^|\n)\s*(?:([一-龥]{2,4})\s*[：:]\s*)?"
+                    r"((?:19|20)\d{2}\s*年[^\n]{4,80}?(?:证明|项目|服务|合同))\s*[：:]?",
+                    proof_section):
+                line_name = line_match.group(1)
+                if line_name and line_name != name:
+                    continue
+                item = _clean_resume_project_item(line_match.group(2))
+                item = re.sub(r"(?:证明|项目证明)$", "", item).strip()
+                if 4 <= len(re.sub(r"\s", "", item)) <= 90:
+                    row = {"name": item[:120], "quote": item[:300], "page_no": number,
+                           "document_id": doc_id}
+                    if not any(existing.get("name") == row["name"]
+                               for existing in person.project_rows):
+                        person.project_rows.append(row)
+            for item in _resume_project_items(section):
+                row = {"name": item[:120], "quote": item[:300], "page_no": number,
+                       "document_id": doc_id}
+                if not any(existing.get("name") == row["name"]
+                           for existing in person.project_rows):
+                    person.project_rows.append(row)
+
+
+def _overlay_company_info_titles(persons: list[PersonRecord], pages: list[dict]) -> None:
+    """公司情况表「获得技术认证的工程师及简介」 → 人员职称（2026-12-05）。
+
+    西川 p25：张宏飞建筑电气（建筑智能化）高级工程师认证。人员表职称列为
+    "/" 时，测试2 c25 职称档只靠此页才能到 2 人。
+    """
+    by_name = {"".join(person.name.split()): person for person in persons}
+    for page in pages:
+        text = str(page.get("text") or "")
+        if "获得技术认证的工程师" not in text and "工程师及简介" not in text:
+            continue
+        for name, person in by_name.items():
+            if person.title or name not in text:
+                continue
+            pos = text.find(name)
+            window = text[pos:pos + 80]
+            match = re.search(r"高级工程师|中级工程师|助理工程师|工程师", window)
+            if match:
+                person.title = _table_title(match.group(0))
+
+
+def _filter_project_rows(persons: list[PersonRecord], noise_lines=()) -> None:
+    """清掉项目经历行里的页眉/标题/说明性碎片（2026-12-05 P0）。
+
+    实证噪声：恒朴「年度杭州卷烟厂智慧制造平台」、云锦/航天「年公司二维码
+    平台」、用友「公司二维码平台运维项目」——都是逐页横幅/招标项目名，
+    被负责人表单的序号切段吸进来；航天 c27 因此多计 1 个案例（4 vs 人工2）。
+    """
+    noise = [re.sub(r"\s+", "", str(line or ""))
+             for line in noise_lines or () if len(str(line or "")) >= 8]
+    for person in persons:
+        cleaned: list[dict] = []
+        seen: set[str] = set()
+        for row in person.project_rows or []:
+            name = str(row.get("name") or "")
+            compact = re.sub(r"\s+", "", name)
+            if len(compact) < 4:
+                continue
+            if re.match(r"^(?:年|年度|月|第?\d+页|附件)", compact):
+                continue
+            if re.search(r"^(?:按|根据|详见|见|投标文件|评分|评审|注[：:])", compact):
+                continue
+            if any(compact in line or (len(line) >= 8 and line in compact)
+                   for line in noise):
+                continue
+            key = re.sub(r"[\s（）()：:\-—、，,。.]+", "", compact)
+            if key in seen:
+                continue
+            seen.add(key)
+            cleaned.append(row)
+        person.project_rows = cleaned
+
+
+def _attach_cert(person: PersonRecord, cert: str, source: str) -> None:
+    cert = _clean_cert_piece(cert)
+    if not cert:
+        return
+    if len(re.sub(r"\s", "", cert)) < 2 or not _CERT_PIECE_RE.search(cert):
+        return
+    if not any(re.sub(r"\s", "", existing) == re.sub(r"\s", "", cert)
+               for existing in person.certs):
+        person.certs.append(cert)
+    person.cert_proofs.setdefault(cert, source)
+
+
+def _overlay_person_cert_texts(persons: list[PersonRecord], pages: list[dict]) -> None:
+    """从证书索引/情况表/项目成员申报中补齐人员证书（2026-12-05 P0）。
+
+    只给**已识别人员**挂证，不凭空造人；证据样式：
+    - 恒朴 p65-66「宋子畬：（阿里云ACP证书）」；
+    - 公众 p33「项目成员贾内利：具有系统分析师（高级）证书、天翼云…证书」；
+    - 评审索引表「驻厂运维人员：甲、乙、丙; 具有…云平台…证书」。
+    """
+    by_name = {"".join(person.name.split()): person for person in persons}
+    name_cert = re.compile(
+        rf"([一-龥]{{2,4}})\s*[：:]\s*[（(]\s*([^）)]{{2,80}})\s*[）)]")
+    member_decl = re.compile(
+        r"项目成员\s*([一-龥]{2,4})\s*[：:]\s*具有([^\n；;。]{2,160})")
+    role_list = re.compile(
+        r"(?:驻厂|驻场|项目负责人|项目技术负责人|技术负责人|远程运维)"
+        r"[^：:\n]{0,12}[：:]\s*([一-龥、，, ]{4,80})")
+    for page in pages:
+        text = str(page.get("text") or "")
+        number = int(page.get("page_no") or 0)
+        for match in name_cert.finditer(text):
+            name = "".join(match.group(1).split())
+            person = by_name.get(name)
+            if person is None:
+                continue
+            cert_text = match.group(2)
+            for token in _CERT_TOKENS:
+                if token in cert_text:
+                    _attach_cert(person, token, f"cert_index:p{number}")
+        for match in member_decl.finditer(text):
+            name = "".join(match.group(1).split())
+            person = by_name.get(name)
+            if person is None:
+                continue
+            for piece in re.split(r"[、，,；;]", match.group(2)):
+                if _CERT_PIECE_RE.search(piece):
+                    _attach_cert(person, piece, f"declaration:p{number}")
+        # 评审索引表：角色：姓名列表；同一段后文出现「云平台…证书」
+        for match in role_list.finditer(text):
+            tail = text[match.end():match.end() + 260]
+            if not (re.search(r"云平台", tail) and re.search(r"证书|认证|培训", tail)):
+                continue
+            names = re.split(r"[、，,;；\s]+", match.group(1))
+            for raw_name in names:
+                name = "".join(raw_name.split())
+                if not _valid_person_name(name):
+                    continue
+                person = by_name.get(name)
+                if person is not None:
+                    _attach_cert(person, "云平台产品认证", f"index:p{number}")
+    # 兜底补齐 certs 中已有的证书证明来源字段。
+    for person in persons:
+        for cert in person.certs:
+            person.cert_proofs.setdefault(cert, "table")
+
+
+def _social_page_readable(text: str) -> bool:
+    """社保页是否**机器可读**到足以判「确认缺」。
+
+    只有章节标题（"人员社保"、10.1 项目人员社保证明）或纯扫描页（文本层 17
+    字符）不能证明谁没缴社保——2026-12-05 测试4 公众 p326/咏数 p160 旧实现
+    把全团队盖成 social=False，c27 因此被「社保确认缺」整列 0。
+    """
+    compact = re.sub(r"\s+", "", text)
+    if len(compact) < 40:
+        return False
+    if re.search(r"参保人员信息|缴费明细|个人参保证明|参保证明|"
+                 r"单位专用|参保缴费总人数|人员信息如下", compact):
+        return True
+    # 逐人缴费名单：姓名 + 身份证号/缴费年月
+    return bool(re.search(r"[一-龥]{2,4}\s*(?:\d{17}[\dXx]|\d{15})", text)
+                and re.search(r"20\d{2}\s*[-年]?\s*\d{2}", text))
+
+
 def _overlay_social_security(persons: list[PersonRecord], pages: list[dict]) -> None:
-    social_sources = [
+    social_pages = [
         str(page.get("text") or "") for page in pages
         if re.search(r"社保|参保|社会保险|缴费", str(page.get("text") or ""))
     ]
-    social_text = "\n".join(social_sources)
-    if not social_text.strip():
+    if not social_pages:
         return
-    unit_wide = bool(re.search(r"单位专用|参保缴费总人数|人员信息如下", social_text))
+    readable = [text for text in social_pages if _social_page_readable(text)]
+    readable_text = "\n".join(readable)
+    social_text = "\n".join(social_pages)
+    unit_wide = bool(re.search(r"单位专用|参保缴费总人数|人员信息如下", readable_text))
+    payroll_readable = bool(re.search(
+        r"参保人员信息|缴费明细|个人参保证明|参保证明", readable_text))
     for person in persons:
-        if person.name and person.name in social_text:
+        if person.name and person.name in readable_text:
             person.social_security = True
         elif unit_wide:
             person.social_security = True
-        else:
+        elif payroll_readable and not any(
+                not _social_page_readable(text) for text in social_pages):
+            # 全部社保页可读、且是逐人名单却查无此人 → 确认缺。
             person.social_security = False
+        elif person.social_security is None:
+            # 扫描/仅标题/未绑定 → 未核验（None），计分并标注，不判缺。
+            pass
         if not person.name:
             continue
         paid_periods = set()
-        for source in social_sources:
+        for source in readable:
             if person.name not in source or not re.search(r"参保人员信息|缴费明细|个人参保证明|参保证明", source):
                 continue
             rows = re.finditer(rf"{re.escape(person.name)}\s+(?:\d{{17}}[\dXx]|\d{{15}})\s+"
@@ -2060,6 +2528,17 @@ def build_inventory(bidder_id: int, pages: list[dict]) -> MaterialInventory:
                     and ((not existing.period or not record.period)
                          or existing.period == record.period)
                 )
+                # 宽表折行会从同一合同块再抽出一条「金额未载明」的碎名记录
+                # （咏数 c17：广东中烟营销综合管理平台…承揽合同被拆成
+                # 「限责任公司营销 综合管理平台维 护服务项目承揽 合同」），
+                # 同页块 + 名称重叠 + 一条有金额 → 同一合同，合并取有额记录。
+                one_amount_missing = ((record.amount_yuan is None)
+                                      != (existing.amount_yuan is None))
+                if (one_amount_missing and overlapping and same_period
+                        and (_contract_name_overlap(existing.name, record.name)
+                             or _shared_name_fragment(existing.name, record.name, 8))):
+                    current = existing
+                    break
                 if ((record.amount_yuan is not None
                      and existing.amount_yuan == record.amount_yuan
                      and overlapping and same_identity and same_period)
@@ -2171,6 +2650,15 @@ def build_inventory(bidder_id: int, pages: list[dict]) -> MaterialInventory:
                 existing.title = leader.title
             if not existing.role:
                 existing.role = leader.role
+            # 负责人表单是单人页：本页点名的证书归负责人（公众 p316 余越的
+            # PMP/信息系统项目管理师只出现在负责人表单，旧实现合并时丢弃）。
+            for cert in leader.certs:
+                if cert not in existing.certs:
+                    existing.certs.append(cert)
+            for cert, source in (leader.cert_proofs or {}).items():
+                existing.cert_proofs.setdefault(cert, source)
+            if existing.years is None and leader.years is not None:
+                existing.years = leader.years
             # 2026-11-30 run215：表解析失败时 _persons_from_pages 会先建同名
             # 人员（只有姓名、没有项目经历行），旧实现只补 title/role，负责人
             # 表单里的业绩行被丢掉 → c58 无案例落 0（致成 run215 实证）。
@@ -2182,7 +2670,11 @@ def build_inventory(bidder_id: int, pages: list[dict]) -> MaterialInventory:
         else:
             persons.append(leader)
             by_name[leader.name] = leader
+    _overlay_resume_experience(persons, pages)
+    _overlay_company_info_titles(persons, pages)
+    _overlay_person_cert_texts(persons, pages)
     _overlay_personnel_years(persons, pages)
+    _filter_project_rows(persons, noise_lines)
     _overlay_social_security(persons, pages)
     # Build person proof cases only after identity, work-year and social overlays
     # are complete, so their required-material flags describe the same immutable

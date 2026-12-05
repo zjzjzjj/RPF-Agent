@@ -157,6 +157,13 @@ def build_objective_plan(criterion: dict) -> ObjectivePlan | None:
     if ("驻厂运维人员" in expanded and "云平台" in expanded
             and re.search(r"每\s*(?:1\s*)?人\s*得\s*1\s*分", expanded)):
         return ObjectivePlan("resident_person_tier", params)
+    # 运维团队云平台认证计数（测试4 c16）：按团队人员云平台产品认证/培训证书
+    # 数分档（2 项 1 分、4 项 2 分）。旧实现落 score_count_tier 只数公司证书，
+    # 恒朴/咏数人员表里的 ACP/HCCDP 完全没进账。
+    if (score_type == "count" and "运维团队" in expanded and "云平台" in expanded
+            and re.search(r"认证|培训证书", expanded)
+            and (params.get("tiers") or re.search(r"提供两项得\s*1\s*分", expanded))):
+        return ObjectivePlan("person_cloud_tier", params)
     # 人员级证书（拟派负责人/工程师的 ITIL、PMP 等）：从人员情况表的上岗证书
     # 列确定性计数，按规则文本点名的证书族匹配；不再依赖模型逐案例产 facts
     # （run128/133 c27/c28 恒 no_facts）。
@@ -1566,7 +1573,22 @@ def _cert_count_tier_score(criterion: dict, inventory: MaterialInventory) -> Fas
     if skipped_unverified:
         detail += f"（{'、'.join(skipped_unverified)} 仅有申报/未见查询截图，按未核验计入）"
     complete = bool(inventory.certs) or inventory.cert_section_present
+    # 证书页常为纯扫描件（咏数 p36-44、公众 p35-40）：文本层只有章节标题，
+    # 机器看见 1 项 ≠ 只有 1 项。标题页点名的 ISO 族多于已识别证书时，
+    # 本格交回视觉/OCR 恢复链（set no_facts），不落确定性低分。
+    heading_families: set[str] = set()
+    for page in inventory.pages:
+        text = str(page.get("text") or "")
+        for number in re.findall(r"ISO\s*(?:/IEC)?\s*(9001|20000|27001|14001|45001)",
+                                 text, re.I):
+            heading_families.add("ISO" + number)
+    partial_scan_gap = (score < maximum and len(families) < 3
+                        and len(heading_families) > len(families))
+    if partial_scan_gap:
+        complete = False
     zero_reason = None if score > 0 else ("confirmed_absent" if complete else "no_facts")
+    if partial_scan_gap:
+        zero_reason = "no_facts"
     return FastPathResult(
         score=score, detail=detail + f"；合计 {score} 分",
         verdict="pass" if score > 0 else ("fail" if complete else "concern"),
@@ -1584,11 +1606,21 @@ def _cert_level_tier_score(criterion: dict, inventory: MaterialInventory) -> Fas
                if re.search(r"ITSS|信息技术服务标准", c.name or "", re.I)]
     complete = bool(inventory.cert_section_present)
     if not records:
+        # ITSS 证书页常是扫描件（测试4 五家 p35/47/56 等只有标题+证书图）：
+        # 文本层读不到等级不等于没提供。标题出现 ITSS 时交视觉恢复链，
+        # 不落确定性 0（run267 该格由 visual_fallback 得 2）。
+        mentioned = any(
+            re.search(r"ITSS|信息技术服务标准", str(page.get("text") or ""))
+            for page in inventory.pages
+        )
+        if mentioned:
+            complete = False
         return FastPathResult(
             score=Decimal(0),
             detail="未识别到 ITSS 证书（未见相关材料与描述）",
             verdict="fail" if complete else "concern",
             facts={"certificates": []},
+            pages=[],
             zero_reason="confirmed_absent" if complete else "no_facts",
             complete=complete,
             confidence="low",
@@ -1700,8 +1732,7 @@ def _person_cert_targets(text: str) -> list[str]:
     """
     seen: set[str] = set()
     out: list[str] = []
-    for match in _RE_CERT_TARGET.finditer(text or ""):
-        name = re.sub(r"\s+", " ", match.group(1)).strip(" 、，。；;")
+    def _add_variants(name: str) -> None:
         variants = [name]
         # 2026-12-05 测试4 c24：“项目经理PMP证书或工程师职称证书”拆成
         # PMP / 工程师 两个证书目标；否则长短语无法与人名表证书列匹配。
@@ -1719,6 +1750,17 @@ def _person_cert_targets(text: str) -> list[str]:
                 continue
             seen.add(key)
             out.append(variant)
+
+    for match in _RE_CERT_TARGET.finditer(text or ""):
+        _add_variants(re.sub(r"\s+", " ", match.group(1)).strip(" 、，。；;"))
+    # “具有 A 证书或 B 职称证书”整句（现有正则停在第 1 个「证书」）
+    for match in re.finditer(r"(?:具有|具备|持有)\s*([^，。；;]{2,80})", text or ""):
+        phrase = match.group(1)
+        # 只扩展「证书/认证」并列短语；职称等级档（"高级工程师或以上职称"）
+        # 不是证书目标，仍走 title_tier（测试2 c25 回归锚）。
+        if ("或" in phrase or "、" in phrase) and re.search(
+                r"证书|认证|PMP|资格|软考", phrase):
+            _add_variants(re.sub(r"\s+", " ", phrase).strip(" 、，。；;"))
     return out
 
 
@@ -1757,6 +1799,108 @@ def _cert_copy_state(target: str, pages: list[dict]) -> bool | None:
                 and key in _norm_material_text(page.get("text") or "")):
             return True
     return None if has_scan else False
+
+
+def _cloud_section_present(inventory: MaterialInventory) -> bool:
+    """标书是否真提供了「云平台开发或运维经验」专项小节（非评分索引行）。
+
+    测试4 c16 规则原文要求投标人具有云平台开发/运维经验，可提供运维团队云
+    平台产品认证。恒朴 7.7（p65-66）/咏数 2.7.7（p45）有专项小节；公众/邮电
+    只在公司简介或目录里出现证书名，人工均 0 分。
+    """
+    for page in inventory.pages:
+        text = str(page.get("text") or "")
+        if "云平台开发或运维经验" not in text and "云平台产品认证" not in text:
+            continue
+        compact = re.sub(r"\s+", "", text)
+        if "评审内容" in compact or "见投标文件" in compact or "详细评审索引" in compact:
+            continue
+        if re.search(r"(?:^|\n)\s*(?:\d+(?:[.．]\d+)*[.．]?\s*)?(?:7[.．]7|2[.．]7[.．]7)",
+                     text):
+            return True
+        if re.search(r"(?:^|\n)\s*(?:\d+(?:[.．]\d+)*[.．]?\s*)?"
+                     r"投标人具有相应云平台开发或运维经验", text):
+            return True
+    return False
+
+
+def _person_cloud_score(criterion: dict, inventory: MaterialInventory,
+                        params: dict | None = None) -> FastPathResult:
+    """运维团队云平台产品认证/培训证书计数（2026-12-05 测试4 c16）。"""
+    from app.engine.objective import _cert_family_match, _tier_score
+    from app.engine.vl_rescore import _person_social_state
+
+    params = dict(params or criterion.get("params") or {})
+    maximum = _max(criterion) or Decimal(0)
+    tiers = params.get("tiers") or [
+        {"min_count": 2, "score": "1"}, {"min_count": 4, "score": "2"},
+    ]
+    complete = bool(inventory.cert_section_present) or inventory.personnel_table_found
+    if not _cloud_section_present(inventory):
+        return FastPathResult(
+            score=Decimal(0),
+            detail="未提供「云平台开发或运维经验」专项材料（细则要求）",
+            verdict="fail" if complete else "concern",
+            facts={"cloud_certs": []},
+            pages=[],
+            zero_reason="confirmed_absent" if complete else "no_facts",
+            complete=complete,
+            confidence="high" if complete else "low",
+        )
+    def _cloud_family(cert: str) -> str:
+        text = str(cert)
+        if re.search(r"阿里云|ACP|ACE|ACA|Apsara", text, re.I):
+            return "aliyun"
+        if re.search(r"华为云|华为认证|HCIP|HCIE|HCIA|HCNA|HCCDP", text, re.I):
+            return "huawei"
+        if re.search(r"天翼云", text):
+            return "tianyi"
+        if re.search(r"腾讯云", text):
+            return "tencent"
+        if re.search(r"移动云", text):
+            return "mobile"
+        if re.search(r"AWS|Azure", text, re.I):
+            return "global"
+        return "generic"
+
+    holders: list[str] = []
+    units = 0
+    for person in inventory.persons:
+        social = _person_social_state(person, inventory)
+        if social is False:
+            continue
+        cloud = [cert for cert in (person.certs or [])
+                 if _cert_family_match(str(cert), "cloud")]
+        # 同一张证书常被拆成厂商+缩写两个 token（阿里云 + ACP）；按厂商族
+        # 每族只计 1 项，避免一人一证被算成两项。
+        families = {_cloud_family(cert) for cert in cloud}
+        specific = families - {"generic"}
+        chosen = specific or families
+        if not chosen:
+            continue
+        units += len(chosen)
+        display = [cert for cert in cloud
+                   if _cloud_family(cert) in chosen]
+        holders.append(f"{person.name}（{'、'.join(str(c) for c in display)}）")
+    score = _tier_score(tiers, Decimal(units))
+    score = _cap(score if score is not None else Decimal(0), criterion)
+    if holders:
+        detail = f"运维团队成员云平台认证 {units} 项：" + "；".join(holders)
+    elif inventory.persons:
+        detail = "已定位云平台经验小节，但团队人员表未检出云平台产品认证/培训证书"
+    else:
+        detail = "未识别到项目团队人员表"
+    return FastPathResult(
+        score=score,
+        detail=detail + f"；合计 {score} 分",
+        verdict="pass" if score > 0 else ("fail" if complete else "concern"),
+        facts={"cloud_certs": holders, "count": units},
+        pages=[],
+        zero_reason=None if score > 0 else (
+            "confirmed_absent" if complete else "no_facts"),
+        complete=complete,
+        confidence="high" if inventory.personnel_table_found else "low",
+    )
 
 
 def _resident_person_score(criterion: dict, inventory: MaterialInventory) -> FastPathResult:
@@ -1835,10 +1979,23 @@ def _person_cert_score(criterion: dict, inventory: MaterialInventory,
     if tiers and str(params.get("field") or "") == "performance":
         # 人员“证书门槛 + N 个经验案例”档位（测试4 c24）：证书是门槛，
         # 计分对象是项目经历案例数（2/4 个 → 1/2 分），不是证书本数。
+        # 门槛只认证书清单里的证书（职称文字不够），且人员必须在团队表中
+        # （邮电范雪庆只在负责人表单 → 人工 0；中科胡剑只有“中级工程师”
+        # 职称文字、无证书清单 → 人工 0）。
         from app.engine.objective import _tier_score
 
-        cert_people = [p for p in persons if any(
-            _person_has_cert(p, _norm_material_text(t)) for t in targets)]
+        def _cert_list_has(person: PersonRecord, target_key: str) -> bool:
+            for cert in getattr(person, "certs", []) or []:
+                cert_key = _norm_material_text(cert)
+                if cert_key and (target_key in cert_key or cert_key in target_key):
+                    return True
+            return False
+
+        cert_people = [
+            p for p in persons
+            if getattr(p, "in_personnel_table", False)
+            and any(_cert_list_has(p, _norm_material_text(t)) for t in targets)
+        ]
         case_units = sum(len(getattr(p, "project_rows", None) or [])
                          for p in cert_people)
         tier_score = _tier_score(tiers, Decimal(case_units))
@@ -1971,6 +2128,8 @@ def score_objective(criterion: dict, inventory: MaterialInventory) -> FastPathRe
         return _response_commitment_score(criterion, inventory)
     if plan.kind == "person_certs":
         return _person_cert_score(criterion, inventory, plan.params)
+    if plan.kind == "person_cloud_tier":
+        return _person_cloud_score(criterion, inventory, plan.params)
     if plan.kind == "resident_person_tier":
         return _resident_person_score(criterion, inventory)
     if plan.kind == "cert_count_tier":

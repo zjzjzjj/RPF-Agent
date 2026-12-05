@@ -169,7 +169,8 @@ def test_person_cert_plus_experience_tier():
               "text": "项目负责人情况表 姓名 张三 信息系统项目0 信息系统项目1 "
                       "信息系统项目2 信息系统项目3"}]
     person = PersonRecord(name="张三", role="项目负责人", certs=["PMP"],
-                          social_security=True, project_rows=rows)
+                          social_security=True, project_rows=rows,
+                          in_personnel_table=True)
     inventory = _inventory([], [person], pages)
     plan = build_objective_plan(criterion)
     assert plan is not None and plan.kind == "person_certs"
