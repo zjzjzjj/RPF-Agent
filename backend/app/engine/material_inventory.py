@@ -1734,11 +1734,12 @@ def _overlay_social_security(persons: list[PersonRecord], pages: list[dict]) -> 
 # ---------------------------------------------------------------------------
 _RE_VALUE_HEADING = re.compile(
     r"^\s*(?:[（(]?\d+(?:\.\d+)*[）)]?|[一二三四五六七八九十]+[、.])?\s*"
-    r"(?:我司承诺)?(?:提供)?[^\n]{0,24}增值服务(?:方案|承诺|清单)?(?:如下)?\s*[:：]?$", re.M,
+    r"(?:我司承诺)?(?:提供)?[^\n]{0,24}增值服务"
+    r"(?:方案|承诺函|承诺书|承诺|清单)?(?:如下)?\s*[:：]?$", re.M,
 )
-_RE_VALUE_NUMBERED = re.compile(r"^\s*\d{1,2}\s*、\s*([^\n]{2,40})\s*$", re.M)
-_RE_VALUE_CHINESE = re.compile(r"^\s*[一二三四五六七八九十]+\s*、\s*([^\n]{2,40})\s*$", re.M)
-_RE_VALUE_LETTER = re.compile(r"^\s*[A-DＡ-Ｄ]\s*[)）.、]\s*([^\n]{2,40})\s*$", re.M)
+_RE_VALUE_NUMBERED = re.compile(r"^\s*\d{1,2}\s*、\s*([^\n]{2,120})\s*$", re.M)
+_RE_VALUE_CHINESE = re.compile(r"^\s*[一二三四五六七八九十]+\s*、\s*([^\n]{2,120})\s*$", re.M)
+_RE_VALUE_LETTER = re.compile(r"^\s*[A-DＡ-Ｄ]\s*[)）.、]\s*([^\n]{2,120})\s*$", re.M)
 _RE_VALUE_SUBHEADING = re.compile(
     r"^\s*\d+(?:\.\d+)+\s+([^\n]{2,50}(?:增值|服务|保障|支持|优化|监控|"
     r"备件|维修|节能|协同|集成|报告|平台|系统)[^\n]{0,20})\s*$", re.M,
@@ -1770,6 +1771,16 @@ _RE_VALUE_ORDINARY = re.compile(
     r"驻场服务|电话支持|远程服务|本地(?:化)?响应|到场机制|故障(?:SLA|响应)|"
     r"应急服务|系统性能优化|性能优化|日常(?:培训|支持)|餐饮|食宿|交通|差旅|咨询服务"
 )
+# 合同责任/违约条款不是增值服务（2026-12-05 测试3 c29 派克 3/人工0 假阳性）：
+# “服从相关方管理规”“违反法律法规/协议约定”“违约赔偿”等句子被长条目正则吸入。
+_RE_VALUE_CONTRACT_NOISE = re.compile(
+    r"违约|赔偿|甲方义务|服从|法律法规|协议约定|责任方|相关方|管理规|"
+    r"损失|免责|承担相应责任|按合同约定"
+)
+
+
+def _value_contract_noise(text: str) -> bool:
+    return bool(_RE_VALUE_CONTRACT_NOISE.search(str(text or "")))
 
 
 def _value_name(raw: str) -> str:
@@ -1781,6 +1792,7 @@ def _value_item_category(name: str) -> str | None:
     compact = re.sub(r"[\s（）()“”']+", "", name or "")
     compact = compact.replace("非维保", "")
     if (compact == "增值服务" or re.search(r"需求书|服务团队|投标文件|履约|偏离|说明", compact)
+            or _value_contract_noise(compact)
             or (_RE_VALUE_ORDINARY.search(compact)
                                  and not _RE_VALUE_EXTRA.search(compact))):
         return None
@@ -1805,6 +1817,12 @@ def _value_items_from_pages(pages: list[dict]) -> tuple[list[ValueItem], bool]:
         window_text = "\n".join(str(candidate.get("text") or "") for candidate in window)
         if _RE_VALUE_RULE_PAGE.search(text) and not _RE_VALUE_COMMITMENT.search(window_text):
             continue
+        # 合同责任/违约条款页不是增值服务章节（测试3 c29 派克假阳性）：
+        # 该页出现了“增值服务”标题但正文是合同责任句 → 视为章节已定位、
+        # 合格条目 0（confirmed_absent），而不是交给 LLM 再把责任句读成增值服务。
+        if (_value_contract_noise(text) and re.search(r"合同|协议", text)
+                and not _RE_VALUE_COMMITMENT.search(window_text)):
+            return [], True
         items: list[ValueItem] = []
         seen_names: set[str] = set()
         for candidate in window:

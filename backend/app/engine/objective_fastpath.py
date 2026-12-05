@@ -88,7 +88,8 @@ _SPECIAL_CERT_CLIMBING = ("登高", "高处")
 # 的业绩关键词分支前无此守卫，person_scope 因 c51 params=null 永不生效）。
 _PERSON_SUBJECT_KW = re.compile(
     r"项目负责人|项目经理|负责人|拟派负责人|项目总监|技术负责人"
-    r"|团队成员|驻场人员|人员名单|拟派人员|技术人员|维护保养服务团队"
+    r"|团队成员|驻[场厂]人员|驻[场厂]运维人员|人员名单|拟派人员|技术人员|"
+    r"维护保养服务团队"
 )
 # 2026-12-01（run222 驻厂负责人/项目技术负责人）：「X负责人具有…证书…」是**一人**的资格分档
 # （证书门槛 + 年限）。确定性统计按团队成员逐人相加且不核验证书门槛，不得路由。
@@ -150,11 +151,22 @@ def build_objective_plan(criterion: dict) -> ObjectivePlan | None:
             and len(_RE_YEARS_MIN.findall(text)) >= 2):
         return None
 
+    # 驻厂运维人员配置（测试4 c27）：云平台证书 + 社保 + 项目经验，每人 1 分。
+    # 必须先于通用 person_certs（后者只按证书本数/持证人数，会把无云证书的
+    # 驻厂人员也算进来，恒朴 3/人工0 假阳性）。
+    if ("驻厂运维人员" in expanded and "云平台" in expanded
+            and re.search(r"每\s*(?:1\s*)?人\s*得\s*1\s*分", expanded)):
+        return ObjectivePlan("resident_person_tier", params)
     # 人员级证书（拟派负责人/工程师的 ITIL、PMP 等）：从人员情况表的上岗证书
     # 列确定性计数，按规则文本点名的证书族匹配；不再依赖模型逐案例产 facts
     # （run128/133 c27/c28 恒 no_facts）。
     if (score_type == "count" and params.get("person_scope")
             and params.get("field") == "certificates"):
+        # 冻结包 v1 把“证书门槛 + N 个经验案例”编译成 field=certificates+
+        # engine=count_tier（测试4 c24）；有 tiers 且文本数经验案例 → 按
+        # 人员经验案例档计分（证书仍作门槛）。
+        if params.get("tiers") and re.search(r"经验|案例|项目实施", text):
+            return ObjectivePlan("person_certs", {**params, "field": "performance"})
         if _person_cert_targets(text):
             return ObjectivePlan("person_certs", params)
         # 证书族解析不出（"职称"类分级项也被编译成 field=certificates）→
@@ -169,6 +181,12 @@ def build_objective_plan(criterion: dict) -> ObjectivePlan | None:
         return ObjectivePlan("extra_resident_commitment", params)
     if "增值服务" in expanded:
         return ObjectivePlan("value_items", params)
+    # 人员“证书门槛 + N 个经验案例”档位（测试4 c24 形态）：证书是门槛，
+    # 计分对象是项目经历案例数（2/4 → 1/2），不能落“职称”逐人档。
+    if (score_type == "count" and params.get("person_scope")
+            and params.get("tiers") and params.get("field") == "performance"
+            and re.search(r"经验|案例|项目实施", expanded)):
+        return ObjectivePlan("person_certs", params)
     if "行业认证维修工程师" in expanded:
         return ObjectivePlan("equipment_certs", params)
     if "特种作业操作证" in expanded or ("电工" in expanded and ("登高" in expanded or "高处" in expanded)):
@@ -187,6 +205,12 @@ def build_objective_plan(criterion: dict) -> ObjectivePlan | None:
         return ObjectivePlan("person_experience", params)
     if "电子与智能化" in expanded or "音视频集成" in expanded:
         return ObjectivePlan("cert_level_sum", params)
+    # ITSS 等级档（测试4 c14）：四级得1分、三级及以上得2分——按证书等级
+    # 而非证书本数计分（v1 参数 per_item=1/max_items=1 把三级压成 1 分）。
+    if ("ITSS" in expanded or "信息技术服务标准" in expanded) and (
+            re.search(r"(?:三|3)\s*级及以上[^。；]{0,12}?得\s*2\s*分", expanded)
+            or re.search(r"(?:四|4)\s*级[^。；]{0,12}?得\s*1\s*分", expanded)):
+        return ObjectivePlan("cert_level_tier", params)
     if ("ISO" in expanded or "体系认证" in expanded or "信息技术服务认证" in expanded) and re.search(
             r"[一二两三四五六七八九十\d]+\s*项[^。；]{0,12}?得\s*\d", expanded):
         return ObjectivePlan("cert_count_tier", params)
@@ -238,7 +262,90 @@ def build_objective_plan(criterion: dict) -> ObjectivePlan | None:
 # ---------------------------------------------------------------------------
 # Contract / performance
 # ---------------------------------------------------------------------------
-def _amount_tiers(text: str) -> list[dict[str, str]]:
+_RE_AMOUNT_RANGE_CLAUSE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*万\s*元?\s*(?:≤|<=|＜=|<)\s*合同(?:金额|价款)?\s*"
+    r"(?:＜|<|≤|<=|不超过|以下)\s*(\d+(?:\.\d+)?)\s*万"
+)
+_RE_AMOUNT_GE_CLAUSE = re.compile(
+    r"合同(?:金额|价款)?\s*(≥|>=|不低于|不少于|达到|超过?)\s*"
+    r"(\d+(?:\.\d+)?)\s*万"
+)
+_RE_AMOUNT_SUFFIX_CLAUSE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*万\s*元?\s*(及以上|以上)"
+)
+_RE_EACH_SCORE = re.compile(
+    r"(?:每个|每份|每项|每)\s*(?:得|计)\s*(\d+(?:\.\d+)?)\s*分"
+)
+
+
+def _amount_bands_from_clauses(text: str) -> list[dict[str, Any]]:
+    """明示金额区间/上下界 → 每案例分值档（2026-12-05 测试4 c17）。
+
+    支持：
+    - `50万元≤合同金额＜100万元…每个得0.5分`（区间）；
+    - `合同金额≥100万元…每个得1分`、`50万及以上…每个得2分`（下界）；
+    - `超100万…每个得3分`（下界，不含）。
+    解析不出≥1 档或边界异常 → 返回空，调用方回退旧解析器（不猜）。
+    """
+    clauses = re.split(r"[；;\n]|(?<=分)\s*(?=\d+[、.．])", text or "")
+    raw: list[dict[str, Any]] = []
+    for clause in clauses:
+        score_m = _RE_EACH_SCORE.search(clause)
+        if not score_m:
+            continue
+        per = score_m.group(1)
+        range_m = _RE_AMOUNT_RANGE_CLAUSE.search(clause)
+        if range_m:
+            lo = Decimal(range_m.group(1)) * 10_000
+            hi = Decimal(range_m.group(2)) * 10_000
+            if hi <= lo:
+                continue
+            raw.append({
+                "min_amount_yuan": str(lo), "max_amount_yuan": str(hi),
+                "min_inclusive": True, "max_inclusive": False, "per_item": per,
+            })
+            continue
+        ge_m = _RE_AMOUNT_GE_CLAUSE.search(clause)
+        if ge_m:
+            marker = ge_m.group(1)
+            lo = Decimal(ge_m.group(2)) * 10_000
+            raw.append({
+                "min_amount_yuan": str(lo),
+                "min_inclusive": marker not in ("超过", "超"),
+                "per_item": per,
+            })
+            continue
+        suffix_m = _RE_AMOUNT_SUFFIX_CLAUSE.search(clause)
+        if suffix_m:
+            lo = Decimal(suffix_m.group(1)) * 10_000
+            raw.append({
+                "min_amount_yuan": str(lo),
+                "min_inclusive": True,
+                "per_item": per,
+            })
+    if not raw:
+        return []
+    raw.sort(key=lambda t: Decimal(t["min_amount_yuan"]))
+    # 开区间下界档按下一个门槛封顶（50万及以上→2分；超100万→3分）。
+    # 下一档不含门槛（“超100万”）时，上一档须含门槛，否则 100万整点落空。
+    for i, band in enumerate(raw):
+        if band.get("max_amount_yuan") is None and i + 1 < len(raw):
+            nxt = raw[i + 1]
+            band["max_amount_yuan"] = nxt["min_amount_yuan"]
+            band["max_inclusive"] = not nxt.get("min_inclusive", True)
+    # 重叠/空档校验
+    for band in raw:
+        lo = Decimal(band["min_amount_yuan"])
+        hi = _decimal(band.get("max_amount_yuan"))
+        if hi is not None and hi <= lo:
+            return []
+    return raw
+
+
+def _amount_tiers(text: str) -> list[dict[str, Any]]:
+    bands = _amount_bands_from_clauses(text)
+    if bands:
+        return bands
     first = _RE_AMOUNT_TIER.search(text)
     second = _RE_AMOUNT_TIER_GT.search(text)
     if not first:
@@ -256,11 +363,15 @@ def _amount_tiers(text: str) -> list[dict[str, str]]:
     return [{"min_amount_yuan": str(low), "per_item": low_per}]
 
 
-def _contract_rate(tiers: list[dict[str, str]], amount: Decimal) -> Decimal:
+def _contract_rate(tiers: list[dict[str, Any]], amount: Decimal) -> Decimal:
     for tier in tiers:
         lo = Decimal(str(tier.get("min_amount_yuan", 0)))
         hi = _decimal(tier.get("max_amount_yuan"))
-        if amount >= lo and (hi is None or amount < hi):
+        lo_ok = amount >= lo if tier.get("min_inclusive", True) else amount > lo
+        hi_ok = True if hi is None else (
+            amount <= hi if tier.get("max_inclusive", False) else amount < hi
+        )
+        if lo_ok and hi_ok:
             return Decimal(str(tier.get("per_item", 0)))
     return Decimal(0)
 
@@ -614,7 +725,8 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
             #   视觉/OCR 恢复（material_review_pending → VL 翻案链）。
             labels = {"contract": "合同", "invoice": "发票",
                       "acceptance": "验收证明", "owner_proof": "业主证明"}
-            if config.strict_material_proof_enabled() and (missing_kinds or unverified_kinds):
+            _policy = config.company_evidence_policy()
+            if _policy != "wide" and (missing_kinds or unverified_kinds):
                 # 缺口两态（2026-12-05 P0-B/C）：
                 # - 确认缺 = 可读确认缺（missing）∪ 可读块上的未证实缺口
                 #   （absence 可确认——机器读过块内仍无材料信号，叙述式无附件
@@ -625,27 +737,55 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
                 scan_block = not _absence_confirmed(
                     record, page_by_no,
                     (inventory.audit or {}).get("noise_lines") or ())
-                pending_kinds = [k for k in unverified_kinds if scan_block]
-                confirmed_kinds = [k for k in missing_kinds]
-                confirmed_kinds += [k for k in unverified_kinds if not scan_block]
-                if confirmed_kinds:
-                    gaps = "/".join(labels[k] for k in sorted(set(confirmed_kinds)))
-                    rejected.append(
-                        f"{record.name}（证明材料不全：{gaps}，按细则不计入）")
-                    incomplete_dropped += 1
-                    continue
-                if pending_kinds:
-                    gaps = "/".join(labels[k] for k in pending_kinds)
-                    pending_notes.append(
-                        f"{record.name}（{gaps}未核实，已转原页视觉核验）")
-                    pending_records.append({
-                        "name": record.name,
-                        "reason": f"{gaps}未核实（案例块含不可读/扫描页，机器看不见 ≠ 未提供）",
-                        "pages": list(record.pages or []),
-                        "materials": {k: list(v or [])
-                                      for k, v in (record.materials or {}).items()},
-                    })
-                    continue
+                if _policy == "case":
+                    pending_kinds = [k for k in unverified_kinds if scan_block]
+                    confirmed_kinds = [k for k in missing_kinds]
+                    confirmed_kinds += [k for k in unverified_kinds if not scan_block]
+                    if confirmed_kinds:
+                        gaps = "/".join(labels[k] for k in sorted(set(confirmed_kinds)))
+                        rejected.append(
+                            f"{record.name}（证明材料不全：{gaps}，按细则不计入）")
+                        incomplete_dropped += 1
+                        continue
+                    if pending_kinds:
+                        gaps = "/".join(labels[k] for k in pending_kinds)
+                        pending_notes.append(
+                            f"{record.name}（{gaps}未核实，已转原页视觉核验）")
+                        pending_records.append({
+                            "name": record.name,
+                            "reason": f"{gaps}未核实（案例块含不可读/扫描页，机器看不见 ≠ 未提供）",
+                            "pages": list(record.pages or []),
+                            "materials": {k: list(v or [])
+                                          for k, v in (record.materials or {}).items()},
+                        })
+                        continue
+                else:
+                    # table_document（2026-12-05 用户拍板）：材料在文档其他位置
+                    # 已提供（doc_presence）或案例块为扫描/不可读（scan_block）
+                    # → 计分并标注"未核验"；只有可读块内确认缺且文档无该材料
+                    # 才按细则 0 分（确认缺仍 0）。
+                    confirmed_kinds: list[str] = []
+                    supplied_doc: list[str] = []
+                    unverified_scan: list[str] = []
+                    for kind in sorted(set(missing_kinds) | set(unverified_kinds)):
+                        if doc_presence.get(kind):
+                            supplied_doc.append(kind)
+                        elif kind in unverified_kinds and scan_block:
+                            unverified_scan.append(kind)
+                        else:
+                            confirmed_kinds.append(kind)
+                    if confirmed_kinds:
+                        gaps = "/".join(labels[k] for k in confirmed_kinds)
+                        rejected.append(
+                            f"{record.name}（证明材料不全：{gaps}，按细则不计入）")
+                        incomplete_dropped += 1
+                        continue
+                    for kind in supplied_doc:
+                        record_unverified.append(
+                            f"{labels[kind]}未绑定本案但文档内已提供")
+                    for kind in unverified_scan:
+                        record_unverified.append(
+                            f"{labels[kind]}疑似在扫描/不可读页")
             missing = [labels[k] for k in missing_kinds]
             unverified = [labels[k] for k in unverified_kinds]
             if missing:
@@ -935,7 +1075,7 @@ def _person_experience_score(criterion: dict, inventory: MaterialInventory) -> F
     for person in inventory.persons:
         # 规则原文点名「**驻场人员**具有 3 年以上…经验」——只有驻场岗位计入
         # （run241 五家人工判别实证：集服/西川的团队成员未标驻场人工 0 分）。
-        if not re.search(r"驻场", person.role or ""):
+        if not re.search(r"驻[场厂]", person.role or ""):
             continue
         person_text = person.experience or ""
         for page in inventory.pages:
@@ -943,7 +1083,7 @@ def _person_experience_score(criterion: dict, inventory: MaterialInventory) -> F
                 person_text += "\n" + str(page.get("text") or "")
         years = person.years or _experience_years(person_text)
         if years is not None and minimum_years is not None:
-            if years >= minimum_years and re.search(r"驻场|维保|维护|团队|技术员", person.role or ""):
+            if years >= minimum_years and re.search(r"驻[场厂]|维保|维护|团队|技术员", person.role or ""):
                 eligible.append(person)
             continue
         if person.experience_pages or re.search(r"年|场", person_text):
@@ -1189,10 +1329,18 @@ def _value_items_score(criterion: dict, inventory: MaterialInventory) -> FastPat
         if inventory.value_items else "未在增值服务章节检出清单条目"
     )
     score = _cap(score, criterion)
-    # 清单未检出 ≠ 确认无清单（章节定位/清单形态多样，run241 科通人工满分
-    # 实证）——0 分且无条目时不锁 confirmed_absent，转 LLM 按细则判定。
-    complete = bool(score > 0)
-    zero_reason = None if score > 0 else "no_facts"
+    # 增值服务章节已定位且过滤后 0 项 → 确认无合格增值服务（0 分）；
+    # 章节未定位 → no_facts 交 LLM（清单形态多样，run241 科通人工满分实证）。
+    if score > 0:
+        complete = True
+        zero_reason = None
+    elif inventory.value_section_found:
+        complete = True
+        zero_reason = "confirmed_absent"
+        detail += "（已定位增值服务章节，未检出合格清单条目）"
+    else:
+        complete = False
+        zero_reason = "no_facts"
     return FastPathResult(
         score=score, detail=detail + f"；合计 {score} 分",
         verdict="pass" if score > 0 else ("fail" if complete else "concern"),
@@ -1368,6 +1516,52 @@ def _cert_count_tier_score(criterion: dict, inventory: MaterialInventory) -> Fas
     )
 
 
+def _cert_level_tier_score(criterion: dict, inventory: MaterialInventory) -> FastPathResult:
+    """ITSS 等级档（2026-12-05 测试4 c14）：四级 1 分、三级及以上 2 分。"""
+    maximum = _max(criterion) or Decimal(0)
+    records = [c for c in inventory.certs
+               if re.search(r"ITSS|信息技术服务标准", c.name or "", re.I)]
+    complete = bool(inventory.cert_section_present)
+    if not records:
+        return FastPathResult(
+            score=Decimal(0),
+            detail="未识别到 ITSS 证书（未见相关材料与描述）",
+            verdict="fail" if complete else "concern",
+            facts={"certificates": []},
+            zero_reason="confirmed_absent" if complete else "no_facts",
+            complete=complete,
+            confidence="low",
+        )
+    best = Decimal(0)
+    details: list[str] = []
+    unverified = False
+    for cert in records:
+        level = str(cert.level or "")
+        if re.search(r"(?:一|二|三|壹|贰|叁)\s*级|(?:1|2|3)\s*级", level):
+            value = Decimal(2)
+        elif re.search(r"(?:四|肆)\s*级|4\s*级", level):
+            value = Decimal(1)
+        else:
+            value = Decimal(1)  # 等级未识别：按最低档计分并标注（材料存在即计分）
+            unverified = True
+        best = max(best, value)
+        details.append(f"{cert.name}（{level or '等级未识别'}）→{value}分")
+    score = _cap(best, criterion) if maximum else best
+    detail = "ITSS 证书等级：" + "、".join(details)
+    if unverified:
+        detail += "；等级未识别，按四级（1分）保守计入，标注未核验"
+    return FastPathResult(
+        score=score,
+        detail=detail + f"；合计 {score} 分",
+        verdict="pass" if score > 0 else "fail",
+        facts={"certificates": [c.name for c in records]},
+        pages=sorted({p for c in records for p in (c.pages or [])}),
+        zero_reason=None if score > 0 else "confirmed_absent",
+        complete=complete,
+        confidence="high" if complete else "low",
+    )
+
+
 def _cert_level_sum_score(criterion: dict, inventory: MaterialInventory) -> FastPathResult:
     maximum = _max(criterion) or Decimal(0)
     text = _rule_text(criterion)
@@ -1397,8 +1591,10 @@ def _cert_level_sum_score(criterion: dict, inventory: MaterialInventory) -> Fast
     tier_note = ""
     if re.search(r"两项得\s*1\s*分[^。；]{0,14}三项得", text):
         iso_families = ("ISO9001", "ISO14001", "ISO45001", "ISO20000")
+        # 2026-12-05 用户口径：材料存在即计分；backing None（扫描/未绑定）也计入，
+        # 只有确认无复印件（False）才排除。
         seen = {normalize_cert(c.name) for c in inventory.certs
-                if normalize_cert(c.name) in iso_families and c.backing is True}
+                if normalize_cert(c.name) in iso_families and c.backing is not False}
         if len(seen) >= 3:
             scores["体系认证（三体系+信息技术服务）"] = Decimal(2)
         elif len(seen) == 2:
@@ -1445,11 +1641,23 @@ def _person_cert_targets(text: str) -> list[str]:
     out: list[str] = []
     for match in _RE_CERT_TARGET.finditer(text or ""):
         name = re.sub(r"\s+", " ", match.group(1)).strip(" 、，。；;")
-        key = _norm_material_text(name)
-        if len(key) < 2 or key in seen:
-            continue
-        seen.add(key)
-        out.append(name)
+        variants = [name]
+        # 2026-12-05 测试4 c24：“项目经理PMP证书或工程师职称证书”拆成
+        # PMP / 工程师 两个证书目标；否则长短语无法与人名表证书列匹配。
+        for part in re.split(r"或|、|/|；|;", name):
+            part = re.sub(
+                r"^(?:项目负责人|项目经理|项目总监|驻厂负责人|驻场负责人|"
+                r"技术负责人|项目技术负责人)\s*", "", part.strip())
+            part = re.sub(r"(?:证书|认证|职称|复印件|扫描件|原件)+\s*$", "", part)
+            part = part.strip()
+            if len(_norm_material_text(part)) >= 2:
+                variants.append(part)
+        for variant in variants:
+            key = _norm_material_text(variant)
+            if len(key) < 2 or key in seen:
+                continue
+            seen.add(key)
+            out.append(variant)
     return out
 
 
@@ -1463,8 +1671,13 @@ def _person_in_scope(person: PersonRecord, scope: str) -> bool:
 
 
 def _person_has_cert(person: PersonRecord, target_key: str) -> bool:
-    return any(target_key and target_key in _norm_material_text(cert)
-               for cert in getattr(person, "certs", []) or [])
+    if not target_key:
+        return False
+    for cert in getattr(person, "certs", []) or []:
+        cert_key = _norm_material_text(cert)
+        if cert_key and (target_key in cert_key or cert_key in target_key):
+            return True
+    return False
 
 
 def _cert_copy_state(target: str, pages: list[dict]) -> bool | None:
@@ -1479,6 +1692,53 @@ def _cert_copy_state(target: str, pages: list[dict]) -> bool | None:
                 and key in _norm_material_text(page.get("text") or "")):
             return True
     return None if has_scan else False
+
+
+def _resident_person_score(criterion: dict, inventory: MaterialInventory) -> FastPathResult:
+    """驻厂运维人员配置（2026-12-05 测试4 c27）：云证书 + 社保 + 项目经验每人1分。"""
+    from app.engine.objective import _cert_family_match
+    from app.engine.vl_rescore import _person_social_state
+
+    params = dict(criterion.get("params") or {})
+    maximum = _max(criterion) or Decimal(0)
+    per = _decimal(params.get("per_item")) or Decimal(1)
+    max_items = int(params.get("max_items") or 3)
+    qualified = []
+    reasons = []
+    for person in inventory.persons:
+        if not re.search(r"驻[厂场]", str(person.role or "")):
+            continue
+        cloud = any(_cert_family_match(str(cert), "cloud")
+                    for cert in (person.certs or []))
+        if not cloud:
+            reasons.append(f"{person.name}:无云平台认证")
+            continue
+        if _person_social_state(person, inventory) is False:
+            reasons.append(f"{person.name}:社保确认缺")
+            continue
+        if not (getattr(person, "project_rows", None) or []):
+            reasons.append(f"{person.name}:无项目经验")
+            continue
+        qualified.append(person)
+    units = min(len(qualified), max_items)
+    score = _cap(Decimal(units) * per, criterion)
+    detail = (
+        "驻厂人员：" + "、".join(p.name for p in qualified) + f"（{units} 人）"
+        if qualified else "未检出同时具备云平台认证/社保/项目经验的驻厂人员"
+    )
+    if reasons:
+        detail += "；" + "；".join(reasons[:6])
+    complete = inventory.personnel_table_found
+    return FastPathResult(
+        score=score, detail=detail + f"；合计 {score} 分",
+        verdict="pass" if score > 0 else ("fail" if complete else "concern"),
+        facts={"persons": [p.name for p in qualified]},
+        pages=sorted({page for p in qualified for page in (p.pages or [])}),
+        zero_reason=None if score > 0 else (
+            "confirmed_absent" if complete else "no_facts"),
+        complete=complete,
+        confidence="high" if complete else "low",
+    )
 
 
 def _person_cert_score(criterion: dict, inventory: MaterialInventory) -> FastPathResult:
@@ -1500,6 +1760,35 @@ def _person_cert_score(criterion: dict, inventory: MaterialInventory) -> FastPat
         matched.append(target)
         backing[target] = _cert_copy_state(target, inventory.pages)
         holders.extend(f"{p.name}（{target}）" for p in hit)
+    tiers = params.get("tiers") or []
+    if tiers and str(params.get("field") or "") == "performance":
+        # 人员“证书门槛 + N 个经验案例”档位（测试4 c24）：证书是门槛，
+        # 计分对象是项目经历案例数（2/4 个 → 1/2 分），不是证书本数。
+        from app.engine.objective import _tier_score
+
+        cert_people = [p for p in persons if any(
+            _person_has_cert(p, _norm_material_text(t)) for t in targets)]
+        case_units = sum(len(getattr(p, "project_rows", None) or [])
+                         for p in cert_people)
+        tier_score = _tier_score(tiers, Decimal(case_units))
+        score = _cap(tier_score if tier_score is not None else Decimal(0), criterion)
+        detail = (
+            f"证书门槛：{len(cert_people)} 人持证；经验案例 {case_units} 个 → "
+            f"{score} 分" if cert_people else "团队人员情况表中未检出规则点名的证书"
+        )
+        complete = inventory.personnel_table_found and bool(persons)
+        return FastPathResult(
+            score=score,
+            detail=detail + f"；合计 {score} 分",
+            verdict="pass" if score > 0 else ("fail" if complete else "concern"),
+            facts={"certificates": matched, "cert_backing": backing,
+                   "holders": holders},
+            pages=[],
+            zero_reason=None if score > 0 else (
+                "confirmed_absent" if complete else "no_facts"),
+            complete=complete,
+            confidence="high" if inventory.personnel_table_found else "low",
+        )
     if str(params.get("_objective_form") or "") == "per_item":
         units = len({p.name for p in persons
                      if any(_person_has_cert(p, _norm_material_text(t)) for t in targets)})
@@ -1611,10 +1900,14 @@ def score_objective(criterion: dict, inventory: MaterialInventory) -> FastPathRe
         return _response_commitment_score(criterion, inventory)
     if plan.kind == "person_certs":
         return _person_cert_score(criterion, inventory)
+    if plan.kind == "resident_person_tier":
+        return _resident_person_score(criterion, inventory)
     if plan.kind == "cert_count_tier":
         return _cert_count_tier_score(criterion, inventory)
     if plan.kind == "cert_level_sum":
         return _cert_level_sum_score(criterion, inventory)
+    if plan.kind == "cert_level_tier":
+        return _cert_level_tier_score(criterion, inventory)
     if plan.kind == "attribute_tier":
         return _generic_engine_score(criterion, inventory, plan.params)
     if plan.kind == "engine":

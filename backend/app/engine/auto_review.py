@@ -296,10 +296,12 @@ def select_candidate_pages(criterion: dict, pages: list[dict], max_pages: int = 
 
 
 _CRITERION_SUBJECT_RE = re.compile(r"([一-龥]{2,8}负责人)具有")
-# 团队人员配置类（名称含团队/人员配置，且分档条款为「负责人具有…证书」）：证据是投标文件的
-# 团队人员表与其后的简历/证书/社保页，关键词选页只拿到目录与规则页（run223 实证）。
-_TEAM_CONFIG_CRITERION_RE = re.compile(r"团队|人员配置")
-_SINGLE_PERSON_CERT_CLAUSE_RE = re.compile(r"负责人具有[^。；]{0,90}?证书")
+# 团队人员配置类（名称含团队/人员配置/负责人/驻厂人员，且分档条款为「负责人具有…证书」）：
+# 证据是投标文件的团队人员表与其后的简历/证书/社保页，关键词选页只拿到目录与规则页
+# （run223 实证；2026-12-05 测试4 c25/c26 因名称不含“团队/人员配置”整类漏选页）。
+_TEAM_CONFIG_CRITERION_RE = re.compile(r"团队|人员配置|负责人|驻[厂场]|技术人员")
+_SINGLE_PERSON_CERT_CLAUSE_RE = re.compile(
+    r"(?:负责人|驻[厂场][^。；]{0,12}人员)[^。；]{0,90}?(?:证书|职称|认证|培训)")
 _TEAM_TABLE_RE = re.compile(r"姓名.*(上岗证书|职称)|(上岗证书|职称).*姓名|项目团队人员情况|人员情况表")
 _TOC_DOTTED_RE = re.compile(r"\.{8,}")
 _CERT_EVIDENCE_RE = re.compile(r"证书|职称|软考|社保|社会保险|养老保险|经历|业绩|认证")
@@ -316,7 +318,7 @@ def _readable_text_page(page: dict) -> bool:
 
 
 def _team_certificate_pages(criterion: dict, pages: list[dict], *,
-                            max_pages: int = 12, window: int = 60) -> list[dict]:
+                            max_pages: int = 16, window: int = 80) -> list[dict]:
     """团队配置类的证书证据页：团队人员表页起向后 window 页内，含证书类关键词的可读页。
 
     仅对「名称含团队/人员配置且分档条款为负责人具有证书」的条目生效，按文档分别计算，
@@ -359,8 +361,14 @@ def _index_window_pages(criterion: dict, pages: list[dict], *, max_pages: int = 
     from app.evidence.case_evidence import PageRec, collect_index_pointer_ranges
 
     name = str(criterion.get("name") or "").strip()
+    description = str(criterion.get("description") or "")
     keywords = [name, re.split(r"[（(]", name)[0].strip() if name else ""]
-    keywords += _CRITERION_SUBJECT_RE.findall(str(criterion.get("description") or ""))
+    keywords += _CRITERION_SUBJECT_RE.findall(description)
+    # 2026-12-05：人员类评分项的主体词（项目技术负责人/驻厂负责人/驻厂运维人员）
+    # 常只出现在描述里，索引指针需用这些词才能命中「见投标文件（X）页」。
+    keywords += re.findall(
+        r"项目技术负责人|驻[厂场]负责人|驻[厂场]运维人员|技术负责人|项目负责人",
+        name + "\n" + description)
     keywords = list(dict.fromkeys(k for k in keywords if k and len(k) >= 2))
     if not keywords:
         return []
@@ -371,7 +379,8 @@ def _index_window_pages(criterion: dict, pages: list[dict], *, max_pages: int = 
     for doc_pages in by_doc.values():
         recs = [PageRec(int(p["page_no"]), str(p.get("text") or ""), str(p.get("source") or "text"))
                 for p in doc_pages]
-        wanted = {n for start, end in collect_index_pointer_ranges(recs, keywords)
+        wanted = {n for start, end in collect_index_pointer_ranges(
+                      recs, keywords, line_window=12)
                   for n in range(start, end + 1)}
         picked.extend(p for p in doc_pages
                       if int(p["page_no"]) in wanted and not p.get("known_blank"))

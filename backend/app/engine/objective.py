@@ -1053,6 +1053,20 @@ def _tier_shape(tiers) -> str:
     return shapes.pop() if len(shapes) == 1 else "mixed"
 
 
+def _cert_family_match(name: str, family: str) -> bool:
+    """证书族过滤（2026-12-05）：cloud=云平台产品认证/培训证书；ITSS；ISO。"""
+    text = str(name or "")
+    if family == "cloud":
+        return bool(re.search(
+            r"云平台|阿里云|华为云|腾讯云|天翼云|移动云|ACP|ACA|HCIP|HCIE|"
+            r"AWS|Azure|云计算", text, re.I))
+    if family == "ITSS":
+        return bool(re.search(r"ITSS|信息技术服务标准", text, re.I))
+    if family == "ISO":
+        return normalize_cert(text).startswith("ISO") or "体系" in text
+    return True
+
+
 def _managed_certificate_subset(criterion: dict, certificates: list[str]) -> list[str]:
     """Keep ISO families explicitly named by this frozen automatic rule.
 
@@ -2459,6 +2473,26 @@ def _scan_value(
     return _value_candidates(src, labeled, plain, to_value, extra=extra)
 
 
+def _pick_response_value(cands: list[tuple[Decimal, str, int, int]]) -> tuple[Decimal | None, str]:
+    """响应时间承诺取值：语境最优带内取**最短**承诺（2026-12-05 测试4 c30）。
+
+    响应小时数是“越短越优”的承诺；同一投标文件常并存承诺函 4 小时、一般故障
+    8 小时、恢复 24 小时。语境分最优带（-1）内取最小值，避免一般条款的宽松值
+    压过正式承诺；带外低分候选不参与。多值分歧留痕。
+    """
+    if not cands:
+        return None, ""
+    best_score = max(c[3] for c in cands)
+    band = [c for c in cands if c[3] >= best_score - 1]
+    best = min(band, key=lambda c: (c[0], -c[3]))
+    value, snippet = best[0], best[1]
+    distinct = sorted({c[0] for c in cands})
+    if len(distinct) > 1:
+        alts = "、".join(f"{v}（{s[:16]}）" for v, s, _p, _sc in cands[:4])
+        snippet = f"{snippet}｜多值分歧：{alts}，取承诺带内最短 {value}"
+    return value, snippet
+
+
 def _extract_response_hours(
     text: str, window: str | None = None, fulltext: str | None = None
 ) -> tuple[Decimal | None, str]:
@@ -2481,7 +2515,7 @@ def _extract_response_hours(
     if not cands and full_n and full_n not in (src, text_n):
         cands = _scan_value(full_n, _RE_HOURS_LABELED, _RE_HOURS, _hours_from_match,
                             _RE_HOURS_ANCHOR)
-    return _pick_value(cands)
+    return _pick_response_value(cands)
 
 
 def _pick_warranty_value(cands: list[tuple[Decimal, str, int, int]]) -> tuple[Decimal | None, str]:
@@ -3089,8 +3123,25 @@ def score_count_tier(criterion: dict, params: dict, facts: BidFacts) -> CountRes
     max_score = criterion.get("max_score")
     _unbacked = 0
     conflict_unverified = False
+    verified_cases = criterion.get("verified_cases")
+    person_scope = str(params.get("person_scope") or "")
 
-    if field == "performance":
+    if person_scope or (field == "performance" and verified_cases is not None):
+        # 人员级/逐案例分档：数的是经验案例，不是公司合同金额条数
+        # （测试4 c24：2/4 个信息系统项目实施经验 → 1/2 分）。
+        cases = list(verified_cases or [])
+        if person_scope and verified_cases is None:
+            return CountResult(
+                Decimal(0), "人员级分档缺少逐案例核验结果", True,
+                unresolved="no_facts",
+            )
+        if not cases and person_scope:
+            return CountResult(
+                Decimal(0), "人员经验案例为 0（未见相关材料与描述，分档计数按 0 分计入）",
+                True, unresolved="no_facts",
+            )
+        n = len(cases)
+    elif field == "performance":
         amounts = list(getattr(facts, "performance_amounts", None) or [])
         if not amounts:
             return CountResult(
@@ -3106,6 +3157,15 @@ def score_count_tier(criterion: dict, params: dict, facts: BidFacts) -> CountRes
                 True, unresolved="no_facts",
             )
         certs = _managed_certificate_subset(criterion, certs)
+        family = str(params.get("cert_family") or "")
+        if not family:
+            _rule = " ".join(str(criterion.get(k) or "") for k in (
+                "name", "description", "source_quote", "required_evidence"))
+            if re.search(r"云平台[^。；]{0,30}(?:产品)?(?:认证|证书)|云平台开发或运维经验",
+                         _rule):
+                family = "cloud"
+        if family:
+            certs = [c for c in certs if _cert_family_match(str(c), family)]
         # 证书背书三态（2026-12-01 宽口径 R1）：证书清单/声称即「有描述」→ 计入；
         # False（未见背书页）/None（背书页不可读/未绑上）只作材料完整度标注，
         # 不再剔除（细则「未提供不得分」按描述算已提供）。

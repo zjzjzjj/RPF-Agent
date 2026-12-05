@@ -1090,6 +1090,53 @@ def strict_material_proof_enabled() -> bool:
     )
 
 
+def company_evidence_policy() -> str:
+    """公司级业绩材料口径（2026-12-05 用户拍板）。
+
+    - table_document（默认）：业绩清单/表行即计分；其余材料缺口在**可读块**内
+      确认缺失才 0，扫描/不可读/文档其他位置存在材料 → 计分并标注"未核验"。
+    - case：旧逐案例严格闸（缺任一材料即不计，缺件转恢复），保留给严格锚回退。
+    - wide：完全宽口径（任一材料或描述即计分）。
+
+    兼容旧开关 BID_EVAL_STRICT_MATERIAL_PROOF：0→wide、显式 1→case；
+    未设置时新默认 table_document。
+    """
+    raw = os.environ.get("BID_EVAL_COMPANY_EVIDENCE_POLICY", "").strip().lower()
+    if raw in ("table_document", "case", "wide"):
+        return raw
+    legacy = os.environ.get("BID_EVAL_STRICT_MATERIAL_PROOF", "").strip().lower()
+    if legacy in ("0", "false", "no", "off"):
+        return "wide"
+    if legacy in ("1", "true", "yes", "on"):
+        return "case"
+    return "table_document"
+
+
+def person_evidence_policy() -> str:
+    """人员业绩证据口径（2026-12-05 用户拍板）。
+
+    - table_social（默认）：人员情况表/简历 + 社保即可认定年限与案例，不要求
+      合同体现姓名；未核验（扫描/未知）计分并标注。
+    - strict：旧五年闸/成员姓名闸（无证明即 0），保留给严格锚回退。
+    - wide：人员级完全宽口径（描述即计分）。
+
+    兼容旧开关：FIVE_YEAR_GATE/MEMBER_CASE_PROOF_GATE 任一显式 0 → wide；
+    两者显式 1 且新开关未设置 → strict。
+    """
+    raw = os.environ.get("BID_EVAL_PERSON_EVIDENCE_POLICY", "").strip().lower()
+    if raw in ("table_social", "strict", "wide"):
+        return raw
+    gates = (
+        os.environ.get("BID_EVAL_PERSON_FIVE_YEAR_GATE", "").strip().lower(),
+        os.environ.get("BID_EVAL_MEMBER_CASE_PROOF_GATE", "").strip().lower(),
+    )
+    if any(g in ("0", "false", "no", "off") for g in gates):
+        return "wide"
+    if all(g in ("1", "true", "yes", "on") for g in gates):
+        return "strict"
+    return "table_social"
+
+
 def vl_fallback_max_pages_per_segment() -> int:
     """长图分段页数上限（默认 30）。"""
     try:

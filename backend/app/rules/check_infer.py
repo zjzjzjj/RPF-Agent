@@ -45,7 +45,9 @@ _RE_SUBMISSION_DATE = re.compile(
 )
 # 人员级范围
 _LEADER_KW = re.compile(r"项目负责人|项目经理|负责人|拟派负责人|项目总监|技术负责人")
-_MEMBER_KW = re.compile(r"团队成员|成员|团队|驻场人员|人员名单|拟派人员|技术人员")
+_MEMBER_KW = re.compile(
+    r"团队成员|成员|团队|驻场人员|驻厂人员|驻点人员|驻场运维人员|驻厂运维人员|"
+    r"人员名单|拟派人员|技术人员")
 
 # 声明/承诺类短语提取：取名字里含否定/承诺标记的核心段
 # （裸"应"会误配"应急响应"，只认"应当/应按/应提供/应满足"）
@@ -151,10 +153,22 @@ def _infer_count_tier(text: str) -> dict[str, Any] | None:
     if len(tiers) < 2:
         return None
     tiers.sort(key=lambda t: int(t["min_count"]))
-    # 计数对象：证书/资质类 vs 业绩类
-    field = "certificates" if CERT_KW.search(text) else (
-        "performance" if PERF_KW.search(text) else "certificates"
-    )
+    # 计数对象：证书/资质类 vs 业绩类（2026-12-05 测试4 c24 修正）：
+    # “项目经理PMP证书…且具有2/4个信息系统项目实施经验”数的是经验案例，
+    # 不能因出现“证书/职称”就落 certificates；云平台产品认证/培训证书
+    # （测试4 c16）仍是证书计数。
+    experience = re.search(
+        r"(?:项目|系统|实施|服务)经验|类似项目经验|业绩|案例", text)
+    cloud_cert = re.search(
+        r"云平台[^。；]{0,30}(?:产品)?(?:认证|证书)|产品认证|培训证书", text)
+    if experience and not cloud_cert:
+        field = "performance"
+    elif CERT_KW.search(text):
+        field = "certificates"
+    elif PERF_KW.search(text):
+        field = "performance"
+    else:
+        field = "certificates"
     return {"engine": "count_tier", "field": field, "tiers": tiers}
 
 

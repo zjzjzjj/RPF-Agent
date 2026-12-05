@@ -3,7 +3,9 @@
 from decimal import Decimal
 
 from app.engine.material_inventory import build_inventory
-from app.engine.objective_fastpath import build_objective_plan, score_objective
+from app.engine.objective_fastpath import (
+    _amount_tiers, _contract_rate, build_objective_plan, score_objective,
+)
 
 
 def _pages():
@@ -282,11 +284,14 @@ def test_strict_proof_switch_off_restores_gap_annotation(monkeypatch):
     assert any(w.get("code") == "material_gap" for w in result.warnings)
 
 
-def test_hard_sanction_unverified_materials_route_to_recovery():
-    """材料状态未知且案例块不可读/未绑上（机器看不见 ≠ 未提供）→ 严格口径
-    不计分但**不落终态 0**——转原页视觉/OCR 恢复（material_unverified）。
-    2026-12-05 P0-B/C：致成 c50 扫描三件套被当确认缺误剔实证（人工计满）。
+def test_hard_sanction_unverified_materials_route_to_recovery(monkeypatch):  # noqa: ANN001
+    """policy=case（旧严格口径）：材料未知且案例块不可读/未绑上 → 不计分但
+    不落终态 0，转原页视觉/OCR 恢复（material_unverified）。
+
+    2026-12-05 用户拍板后默认 table_document 已改为“未核验计分”；本用例显式
+    回退 case，保留旧严格锚。
     """
+    monkeypatch.setenv("BID_EVAL_COMPANY_EVIDENCE_POLICY", "case")
     record = ContractRecord(name="某研究所维保", amount_yuan=_D("1200000"),
                             pages=[1], materials={"contract": [1]}, source="table")
     result = score_objective(_perf_rule(RULE10), _contract_inv([record]))
@@ -297,9 +302,9 @@ def test_hard_sanction_unverified_materials_route_to_recovery():
     assert len(result.facts["pending_records"]) == 1
 
 
-def test_hard_sanction_gap_cases_pending_alongside_verified():
-    """严格口径：三件套齐全的案例照计；缺件案例块不可读/未绑上 → 转恢复
-    （只计 1 个，缺口进 pending_records 供视觉/OCR 翻案）。"""
+def test_hard_sanction_gap_cases_pending_alongside_verified(monkeypatch):  # noqa: ANN001
+    """policy=case：三件套齐全的案例照计；缺件案例块不可读/未绑上 → 转恢复。"""
+    monkeypatch.setenv("BID_EVAL_COMPANY_EVIDENCE_POLICY", "case")
     ok = ContractRecord(name="某研究所维保", amount_yuan=_D("1200000"), pages=[1, 2, 3],
                         materials={"contract": [1], "acceptance": [2], "invoice": [3]},
                         source="table")
@@ -312,6 +317,21 @@ def test_hard_sanction_gap_cases_pending_alongside_verified():
     assert "某研究所维保" in result.detail
     assert "材料待核验" in result.detail
     assert len(result.facts["pending_records"]) == 1
+
+
+def test_unverified_scan_materials_count_under_default_policy(monkeypatch):  # noqa: ANN001
+    """table_document（2026-12-05 默认）：扫描/不可读块的材料缺口 → 计分并标注
+    “未核验”，不再整案归 0/pending。"""
+    monkeypatch.delenv("BID_EVAL_COMPANY_EVIDENCE_POLICY", raising=False)
+    monkeypatch.delenv("BID_EVAL_STRICT_MATERIAL_PROOF", raising=False)
+    record = ContractRecord(name="某研究所维保", amount_yuan=_D("1200000"),
+                            pages=[1], materials={"contract": [1]}, source="table")
+    result = score_objective(_perf_rule(RULE10), _contract_inv([record]))
+    assert result is not None
+    assert result.score == Decimal("1.00")
+    assert result.zero_reason is None
+    assert "未核验" in result.detail or "扫描" in result.detail
+    assert not result.facts["pending_records"]
 
 
 def test_hard_sanction_counts_case_with_full_three_piece_chain():
@@ -475,3 +495,89 @@ def test_leader_case_count_plan_defers_to_llm():
                    "per_item": "2", "max_items": 2},
     }
     assert build_objective_plan(year_tier_rule).kind == "leader_experience"
+
+
+def test_amount_bands_range_and_ge_clause():
+    """测试4 c17 形态：50万≤合同金额＜100万 →0.5；≥100万 →1（2026-12-05）。"""
+    text = (
+        "自2022年1月1日以来，投标人具有：1、50万元≤合同金额＜100万元的信息化"
+        "系统运维案例，每个得0.5分；2、合同金额≥100万元的信息化系统运维案例，"
+        "每个得1分；本项最多得4分。"
+    )
+    tiers = _amount_tiers(text)
+    assert len(tiers) == 2
+    assert _contract_rate(tiers, Decimal("500000")) == Decimal("0.5")
+    assert _contract_rate(tiers, Decimal("999999")) == Decimal("0.5")
+    assert _contract_rate(tiers, Decimal("1000000")) == Decimal("1")
+    assert _contract_rate(tiers, Decimal("499999")) == Decimal("0")
+
+
+def test_amount_bands_overlapping_thresholds_use_next_cap():
+    """测试2 c16 形态：50万及以上每个2分；超100万每个3分。"""
+    text = ("承担类似的会议、大屏系统维护合同金额50万及以上的业绩的，每个得2分；"
+            "年维护合同金额超100万，每个得3分。")
+    tiers = _amount_tiers(text)
+    assert _contract_rate(tiers, Decimal("500000")) == Decimal("2")
+    assert _contract_rate(tiers, Decimal("999999")) == Decimal("2")
+    assert _contract_rate(tiers, Decimal("1000000")) == Decimal("2")
+    assert _contract_rate(tiers, Decimal("1000001")) == Decimal("3")
+
+
+def test_itss_cert_level_tier():
+    """测试4 c14：ITSS 三级及以上 2 分、四级 1 分（v1 参数压成 1 分的修复）。"""
+    from app.engine.material_inventory import CertRecord, MaterialInventory
+    from app.engine.facts import BidFacts
+
+    rule = {
+        "code": "c14", "name": "投标人综合实力-ITSS", "score_type": "count",
+        "max_score": "2",
+        "description": "投标人具有ITSS信息技术服务标准符合性证书（业务领域：运行维护），"
+                       "四级得1分，三级及以上得2分。",
+        "params": {"field": "certificates", "per_item": "1", "max_items": "1"},
+    }
+    pages = [{"document_id": 1, "page_no": 51, "source": "text",
+              "text": "ITSS信息技术服务标准符合性证书 评估等级三级"}]
+    def inv(level):
+        return MaterialInventory(
+            bidder_id=1, pages=pages, full_text="", facts=BidFacts(text=""),
+            certs=[CertRecord(name="ITSS信息技术服务标准符合性证书",
+                              normalized="ITSS", level=level, pages=[51])],
+            cert_section_present=True,
+        )
+    plan = build_objective_plan(rule)
+    assert plan is not None and plan.kind == "cert_level_tier"
+    assert score_objective(rule, inv("三级")).score == Decimal("2")
+    assert score_objective(rule, inv("四级")).score == Decimal("1")
+    assert score_objective(rule, inv("")).score == Decimal("1")
+
+
+def test_two_group_certification_and_qualification_levels():
+    """测试2 c15 科通形态：体系认证 3 项→2 分 + 电子与智能化二级→0.5 = 2.5。"""
+    from app.engine.material_inventory import CertRecord, MaterialInventory
+    from app.engine.facts import BidFacts
+
+    rule = {
+        "code": "c15", "name": "投标人资质实力", "score_type": "count",
+        "max_score": "4",
+        "description": "（1）投标人具有ISO9001质量管理、环境管理及职业健康安全管理"
+                       "体系认证、信息技术服务认证两项得1分，三项得2分。"
+                       "（2）有效期内的电子与智能化工程专业承包贰级得0.5分，"
+                       "壹级得1分；具有音视频集成工程能力证书贰级得0.5分，壹级得1分。",
+        "params": {"field": "certificates"},
+    }
+    certs = [
+        CertRecord(name="质量管理体系认证证书", normalized="ISO9001", backing=None),
+        CertRecord(name="环境管理体系认证证书", normalized="ISO14001", backing=None),
+        CertRecord(name="职业健康安全管理体系认证证书", normalized="ISO45001", backing=None),
+        CertRecord(name="电子与智能化工程专业承包", normalized="电子与智能化",
+                   level="二级", backing=None),
+    ]
+    inventory = MaterialInventory(
+        bidder_id=1, pages=[], full_text="", facts=BidFacts(text=""),
+        certs=certs, cert_section_present=True,
+    )
+    plan = build_objective_plan(rule)
+    assert plan is not None and plan.kind == "cert_level_sum"
+    result = score_objective(rule, inventory)
+    assert result is not None
+    assert result.score == Decimal("2.50")

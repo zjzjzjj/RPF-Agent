@@ -621,10 +621,12 @@ def parse_count_params_text(
     if m:
         params["min_amount_yuan"] = str(int(Decimal(m.group(1)) * Decimal(10000)))
     # 人员范围只看评分项名称（描述里常出现"项目负责人/团队"只是证明材料要求）
-    if "团队" in name or "成员" in name:
+    if "团队" in name or "成员" in name or re.search(r"驻[厂场点](?:运维)?人员", name):
         params["person_scope"] = "member"
     elif "负责人" in name:
         params["person_scope"] = "leader"
+    elif re.search(r"驻[厂场点]", name):
+        params["person_scope"] = "member"
     return params
 
 

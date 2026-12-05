@@ -131,11 +131,12 @@ def test_team_certificate_pages_take_readable_pages_after_team_table():
     assert picked == [99, 100]  # 团队表页 + 其后的证书页；短页/扫描页/目录页/窗口外均排除
 
 
-def test_team_certificate_pages_capped_at_twelve():
+def test_team_certificate_pages_capped_at_sixteen():
     pages = [_doc_page(99, TEAM_TABLE_TEXT)]
     body = "人员证书页 软考证书 社会保险缴纳证明 高级工程师职称证书 项目经历与业绩说明。"
     pages += [_doc_page(n, f"人员{n}。" + body * 4) for n in range(100, 140)]
-    assert len(auto_review._team_certificate_pages(TEAM_CRIT, pages)) == 12
+    # 2026-12-05 测试4 c25/c26 扩窗：12→16（团队表后简历/证书/社保页更多）
+    assert len(auto_review._team_certificate_pages(TEAM_CRIT, pages)) == 16
 
 
 def test_team_certificate_pages_gating():
@@ -173,3 +174,31 @@ def test_subjective_direct_synthesis_settles_with_missing_material_evidence():
                                round_no=2, use_vision=False, summaries=[{"evidence": []}])
     assert result.missing_evidence == ["驻厂负责人云平台认证证书"]
     assert result.score == 0
+
+
+def test_team_certificate_pages_accepts_project_technical_leader():
+    """2026-12-05 测试4 c25：名称含“项目技术负责人”也应选团队表后的证书/社保页。"""
+    crit = {
+        "name": "项目技术负责人资质与业绩",
+        "score_type": "subjective", "max_score": "3",
+        "description": "项目技术负责人具有软考高级证书或高级工程师职称证书，"
+                       "且具备3年及以上信息系统项目实施经验，得2分。须提供社保证明。",
+    }
+    pages = [_doc_page(99, TEAM_TABLE_TEXT)]
+    body = "人员证书页 软考证书 社会保险缴纳证明 高级工程师职称证书 项目经历与业绩说明。"
+    pages += [_doc_page(n, f"人员{n}。" + body * 4) for n in range(100, 110)]
+    picked = [p["page_no"] for p in auto_review._team_certificate_pages(crit, pages)]
+    assert 99 in picked and len(picked) > 1
+
+
+def test_team_certificate_pages_still_gates_non_cert_clause():
+    """无证书/职称条款的团队配置项不得被扩窗误选。"""
+    crit = {
+        "name": "团队配置齐全",
+        "score_type": "subjective", "max_score": "5",
+        "description": "服务团队健全合理，人员责任明确，团队成员分工明确的得4-5分。",
+    }
+    pages = [_doc_page(99, TEAM_TABLE_TEXT)]
+    pages += [_doc_page(n, "人员证书页 软考证书 社会保险缴纳证明")
+              for n in range(100, 110)]
+    assert auto_review._team_certificate_pages(crit, pages) == []

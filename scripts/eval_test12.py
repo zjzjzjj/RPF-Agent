@@ -40,6 +40,50 @@ MAPPING = {
             {"code": "c18", "kind": "subjective", "manual": ["质量保证方案和措施（2）"]},
         ],
     },
+    3: {
+        "project": "PRJ-20261205-534P",
+        "cells": [
+            {"code": "c20", "kind": "objective", "manual": ["投标人自2022年1月1日"]},
+            {"code": "c21", "kind": "objective", "manual": ["投标人具有有效期内的ISO9001"]},
+            {"code": "c27", "kind": "objective", "manual": ["项目负责人具有五年"]},
+            {"code": "c28", "kind": "objective", "manual": ["项目团队成员（除项目负责人外）"]},
+            {"code": "c29", "kind": "objective", "manual": ["根据投标人提供的其它增值服务"]},
+            {"code": "c30", "kind": "price", "manual_price": True},
+            {"code": "c22", "kind": "subjective", "manual": [
+                "根据投标人对本项目重点功能模块运维服务需求的理解，根据分析情况是否详实、全面等进行综合评分"]},
+            {"code": "c23", "kind": "subjective", "manual": [
+                "根据投标人对本项目系统运行环境"]},
+            {"code": "c24", "kind": "subjective", "manual": [
+                "根据投标人对本项目重点功能模块运维服务需求的理解，提供详细完整"]},
+            {"code": "c25", "kind": "subjective", "manual": [
+                "投标人制定故障响应流程、应急预案情况"]},
+            {"code": "c26", "kind": "subjective", "manual": [
+                "投标人针对本项目制定明确的质量保障方案"]},
+        ],
+    },
+    4: {
+        "project": "PRJ-20261205-0TBG",
+        "cells": [
+            {"code": "c14", "kind": "objective", "manual": ["投标人综合实力（ITSS"]},
+            {"code": "c15", "kind": "objective", "manual": ["投标人综合实力（ISO"]},
+            {"code": "c16", "kind": "objective", "manual": ["投标人综合实力（云平台"]},
+            {"code": "c17", "kind": "objective", "manual": ["投标人业绩"]},
+            {"code": "c24", "kind": "objective", "manual": ["维护服务机构的运维团队及人员配置情况（项目负责人）"]},
+            {"code": "c27", "kind": "objective", "manual": ["维护服务机构的运维团队及人员配置情况（驻厂运维人员）"]},
+            {"code": "c31", "kind": "price", "manual_price": True},
+            {"code": "c18", "kind": "subjective", "manual": ["需求理解"]},
+            {"code": "c19", "kind": "subjective", "manual": ["系统维护服务方案（运维管理理论"]},
+            {"code": "c20", "kind": "subjective", "manual": ["系统维护服务方案（业务场景"]},
+            {"code": "c21", "kind": "subjective", "manual": ["系统维护服务方案（数据上云"]},
+            {"code": "c22", "kind": "subjective", "manual": ["系统维护服务方案（故障处理"]},
+            {"code": "c23", "kind": "subjective", "manual": ["系统维护服务方案（服务计划"]},
+            {"code": "c25", "kind": "subjective", "manual": ["维护服务机构的运维团队及人员配置情况（项目技术负责人）"]},
+            {"code": "c26", "kind": "subjective", "manual": ["维护服务机构的运维团队及人员配置情况（驻厂负责人）"]},
+            {"code": "c28", "kind": "subjective", "manual": ["维护服务机构的运维团队及人员配置情况（远程运维技术支撑团队）"]},
+            {"code": "c29", "kind": "subjective", "manual": ["质量保障措施"]},
+            {"code": "c30", "kind": "subjective", "manual": ["服务承诺"]},
+        ],
+    },
     2: {
         "project": "PRJ-20261204-2N2H",
         "cells": [
@@ -146,7 +190,14 @@ def compare(test_no: int, run_id: int, tag: str) -> dict:
     for cell in cfg["cells"]:
         code, kind = cell["code"], cell["kind"]
         if cell.get("manual_price"):
-            expected = {p["name"]: float(p["score"]) for p in (data.get("manual") or {}).get("price_scores") or []}
+            manual = data.get("manual") or {}
+            price_rows = manual.get("price_scores") or []
+            if price_rows:
+                expected = {p["name"]: float(p["score"]) for p in price_rows}
+            else:
+                # 测试3/4 人工 JSON 没有 price_scores，价格在 summary.price
+                expected = {s["name"]: float(s.get("price") or 0)
+                            for s in manual.get("summary") or []}
         else:
             expected, _ = manual_scores(data, cell["manual"])
         for bidder, bundle in ai.items():

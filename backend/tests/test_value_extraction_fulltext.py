@@ -291,3 +291,11 @@ def test_warranty_months_forms_and_fullwidth_digits():
     assert value == Decimal("36")
     value, _ = _extract_warranty_months("提供两年免费保修服务。")
     assert value == Decimal("24")
+
+
+def test_response_hours_prefers_shortest_commitment_band():
+    """测试4 c30：承诺函 4h 与一般条款 8h/24h 并存 → 取承诺带内最短 4h。"""
+    value, _ = _extract_response_hours(
+        "服务承诺函：驻厂人员不能解决的重大故障，承诺4小时内到达现场；"
+        "一般故障8小时内到达现场；24小时内恢复系统。")
+    assert value == Decimal("4")

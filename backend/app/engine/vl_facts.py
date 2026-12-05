@@ -307,16 +307,27 @@ def _merge_person(persons: list[PersonRecord], fact: dict, ev_pages: list[int]) 
         try:
             if raw in (None, ""):
                 return None
-            return Decimal(str(raw).replace("年", "").strip())
+            text = str(raw)
+            if re.search(r"十[余多]?年|十余年", text):
+                return Decimal("10")
+            match = re.search(r"([0-9]{1,2})\s*年", text)
+            if match:
+                return Decimal(match.group(1))
+            return Decimal(text.replace("年", "").strip())
         except (InvalidOperation, ValueError):
             return None
 
+    years = _years(fact.get("person_years"))
+    if years is None and re.search(r"十[余多]?年|十余年|1[0-9]\s*年",
+                                    _norm_name(observed)):
+        years = Decimal("10")
     target = next((p for p in persons if _norm_name(p.name) == _norm_name(name)), None)
     if target is None:
         persons.append(PersonRecord(
             name=name, role=role, title=str(fact.get("person_title") or "").strip(),
-            years=_years(fact.get("person_years")),
+            years=years,
             experience_pages=list(ev_pages), pages=list(ev_pages), social_months=months,
+            social_security=True if months is not None else None,
         ))
         return
     if not target.title and fact.get("person_title"):
@@ -324,10 +335,11 @@ def _merge_person(persons: list[PersonRecord], fact: dict, ev_pages: list[int]) 
     if not target.role and role:
         target.role = role
     if target.years is None:
-        target.years = _years(fact.get("person_years"))
+        target.years = years
     if (months is not None and not target.social_months_from_register
             and (target.social_months is None or months > target.social_months)):
         target.social_months = months
+        target.social_security = True
     for p in ev_pages:
         if p not in target.pages:
             target.pages.append(p)

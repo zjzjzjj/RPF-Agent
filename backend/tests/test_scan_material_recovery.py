@@ -81,7 +81,9 @@ def test_block_readability_requires_all_pages():
 # ---------------------------------------------------------------------------
 # 正锚：扫描块缺口 → 转恢复（不落终态）
 # ---------------------------------------------------------------------------
-def test_scan_block_gaps_route_to_recovery_not_zero():
+def test_scan_block_gaps_route_to_recovery_not_zero(monkeypatch):  # noqa: ANN001
+    """policy=case（旧严格口径）：扫描块缺口不计入、转恢复。"""
+    monkeypatch.setenv("BID_EVAL_COMPANY_EVIDENCE_POLICY", "case")
     record = ContractRecord(
         name="2022年全员绩效管理系统业务运维支持项目",
         amount_yuan=Decimal(1665000), source="table", pages=[62, 63, 64],
@@ -100,7 +102,9 @@ def test_scan_block_gaps_route_to_recovery_not_zero():
     assert "未核实" in result.detail and "rule_zero" != result.zero_reason
 
 
-def test_scan_block_with_heading_page_marks_bound_material():
+def test_scan_block_with_heading_page_marks_bound_material(monkeypatch):  # noqa: ANN001
+    """policy=case：标题页可锚定验收，但合同/发票仍待恢复 → 不计分。"""
+    monkeypatch.setenv("BID_EVAL_COMPANY_EVIDENCE_POLICY", "case")
     # 标题短页（"1、项目验收报告"）在扫描块里仍可锚定材料（致成 p69 形态）
     record = ContractRecord(
         name="2022年全员绩效管理系统业务运维支持项目",
@@ -118,6 +122,25 @@ def test_scan_block_with_heading_page_marks_bound_material():
     assert state.get("acceptance") is True          # 验收标题页锚定
     assert result.zero_reason == "material_unverified"   # 合同/发票仍待恢复
     assert result.facts["pending_records"]
+
+
+def test_scan_block_gaps_count_under_default_policy(monkeypatch):  # noqa: ANN001
+    """table_document（2026-12-05 默认）：扫描块缺口计分并标注未核验。"""
+    monkeypatch.delenv("BID_EVAL_COMPANY_EVIDENCE_POLICY", raising=False)
+    monkeypatch.delenv("BID_EVAL_STRICT_MATERIAL_PROOF", raising=False)
+    record = ContractRecord(
+        name="2022年全员绩效管理系统业务运维支持项目",
+        amount_yuan=Decimal(1665000), source="table", pages=[62, 63, 64],
+    )
+    inventory = MaterialInventory(
+        bidder_id=1, pages=_scan_pages(62, 63, 64), full_text="", facts=None,
+        contracts=[record], performance_section_found=True,
+    )
+    result = _score_contracts(_c(), inventory)
+    assert result.score > 0
+    assert result.zero_reason is None
+    assert not result.facts["pending_records"]
+    assert "扫描" in result.detail or "未核验" in result.detail
 
 
 # ---------------------------------------------------------------------------

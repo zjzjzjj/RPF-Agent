@@ -200,13 +200,16 @@ def _rescore_cert(criterion: dict, inventory: MaterialInventory,
         # 2026-12-05 撤回 074d7db 的放宽——其「诚道仍得 3 分」系误引（诚道 c51=3
         # 并无该缺陷注记，注记属先进数通）。
         def _iso_query_ok(name: str) -> bool:
-            return name in queried or query_pages_present
+            # 2026-12-05 用户口径：查询截图页只要文档内有（query_content_found），
+            # 或该证书族已被平台明细页绑定，即视为材料存在；不再要求逐本精确绑定。
+            return name in queried or query_pages_present or query_content_found
 
+        # backing None（扫描/未绑定）也计入（材料存在即计分）；False 才排除。
         kept_iso = [c for c in iso_certs
-                    if backing.get(normalize_cert(str(c))) is True
+                    if backing.get(normalize_cert(str(c))) is not False
                     and _iso_query_ok(normalize_cert(str(c)))]
         kept_cmmi = [c for c in cmmi_certs if backing.get(normalize_cert(str(c))) is not False]
-        missing_queries = (not query_pages_present
+        missing_queries = (not query_pages_present and not query_content_found
                            and any(normalize_cert(str(cert)) not in queried
                                    for cert in iso_certs
                                    if backing.get(normalize_cert(str(cert))) is not False))
@@ -446,24 +449,83 @@ def _relax_person_states(cases: list[dict]) -> int:
 
 
 
-def _has_five_year_proof(name: str, pages: list[dict]) -> bool:
-    """项目负责人「五年及以上工作经验」的证明材料（2026-11-30，对齐人工）。
+_RE_CN_EXPERIENCE_YEARS = re.compile(
+    r"十[余多]?年|十余年|1[0-9]\s*年(?:以上)?|(?:从事|工作|从业)[^。；]{0,12}?"
+    r"([0-9]{1,2})\s*年"
+)
 
-    认定三类：①劳动合同且载明初次工作时间 ≥5 年（龙即 p180 实证）；
-    ②盖章投标人情况表「从事专业工作年限 N 年」N≥5（致成 p38 实证）；
-    ③「N年以上工作经验证明」页且载明姓名。只有表单声明/毕业时间而无证明的
-    （诚道：仅近月社保；先进数通：仅表单项目经历）→ 不认定，c58 计 0。
+
+def _person_social_state(person, inventory: MaterialInventory) -> bool | None:
+    """人员社保三态（2026-12-05 用户口径）：True 近六个月在缴；False 确认缺；
+    None 扫描/未绑定（计分并标注）。"""
+    months = getattr(person, "social_months", None)
+    if months is not None:
+        try:
+            return int(months) >= 6
+        except (TypeError, ValueError):
+            pass
+    flag = getattr(person, "social_security", None)
+    if flag is True:
+        return True
+    if flag is False:
+        return False
+    key = "".join(str(getattr(person, "name", "") or "").split())
+    if not key:
+        return False
+    social_re = re.compile(r"社保|社会保险|养老保险|参保|缴费")
+    for page in inventory.pages or []:
+        text = str(page.get("text") or "")
+        compact = "".join(text.split())
+        if key in compact and social_re.search(compact):
+            return True
+    # 文档里有可读的社保材料但没绑定到此人 → 未核验（不是确认缺）
+    if any(re.search(r"社保|社会保险|养老保险|参保缴费", str(p.get("text") or ""))
+           for p in inventory.pages or []):
+        return None
+    return False
+
+
+def _has_five_year_proof(name: str, pages: list[dict], person=None,
+                         inventory: MaterialInventory | None = None) -> bool:
+    """项目负责人「五年及以上工作经验」的证明材料（2026-11-30，对齐人工；
+    2026-12-05 用户口径扩展）。
+
+    认定：①劳动合同载明初次工作时间/起始年 ≥5 年；②「从事专业工作年限
+    N 年」N≥5；③「N年以上工作经验证明」页含姓名；④社保缴费 ≥60 个月；
+    ⑤情况表/简历载明工龄≥5 年（含中文“十多年/十余年”）且社保非确认缺；
+    ⑥无固定期限劳动合同起始年 ≤ 当前−5。
     """
     key = "".join(str(name or "").split())
     if not key:
         return False
+    social = _person_social_state(person, inventory) if person is not None and inventory is not None else None
+    if person is not None:
+        months = getattr(person, "social_months", None)
+        if months is not None:
+            try:
+                if int(months) >= 60:
+                    return True
+            except (TypeError, ValueError):
+                pass
+        years = getattr(person, "years", None)
+        if years is not None and social is not False:
+            try:
+                if float(years) >= 5:
+                    return True
+            except (TypeError, ValueError):
+                pass
+    now_year = date.today().year
     for page in pages or []:
         text = "".join(str(page.get("text") or "").split())
         if key not in text:
             continue
         if "劳动合同" in text and "初次工作时间" in text:
             match = re.search(r"初次工作时间[^0-9]{0,20}((?:19|20)\d{2})", text)
-            if match and date.today().year - int(match.group(1)) >= 5:
+            if match and now_year - int(match.group(1)) >= 5:
+                return True
+        if "劳动合同" in text or "无固定期限" in text:
+            match = re.search(r"((?:19|20)\d{2})\s*[年./-]", text)
+            if match and now_year - int(match.group(1)) >= 5:
                 return True
         if "从事专业工作年限" in text or "工作年限" in text:
             match = re.search(r"(?:从事(?:专业)?工作年限|工作年限)[：:\s]*([0-9]{1,2})\s*年", text)
@@ -471,6 +533,10 @@ def _has_five_year_proof(name: str, pages: list[dict]) -> bool:
                 return True
         if re.search(r"(?:5|五)年(?:及)?以上工作经验", text):
             return True
+        if social is not False and _RE_CN_EXPERIENCE_YEARS.search(text):
+            # 情况表/简历的“十多年/十余年/从事…12年”自述 + 社保非确认缺
+            if re.search(r"简历|情况表|工作经历|项目经历|从事", text):
+                return True
     return False
 
 
@@ -633,33 +699,63 @@ def _rescore_person_cases(criterion: dict, inventory: MaterialInventory,
         if case_score > current_score:
             unique[key] = case
     cases = list(unique.values())
+    policy = config.person_evidence_policy()
+    person_by_name = {
+        "".join(str(person.name or "").split()): person
+        for person in inventory.persons or []
+    }
+
+    def _case_person(case):
+        return person_by_name.get(
+            "".join(str(case.get("person_name") or "").split()))
+
+    def _leader_zero():
+        from app.engine.objective import CountResult
+
+        return CountResult(
+            Decimal(0),
+            "项目负责人未提供五年及以上工作经验的证明材料"
+            "（劳动合同/工作年限声明/社保），细则计分条件未满足，按 0 分计入",
+            False, zero_reason="rule_zero",
+        )
+
     # 2026-11-30 run214（对齐人工评分）：项目负责人「五年及以上工作经验」
     # 须有证明材料（劳动合同/工作年限声明/社保）。无证明 → c58 终态 0。
+    # 2026-12-05 用户口径：table_social 下情况表/简历+社保可认定；未核验
+    # （None）计分并标注，只有确认缺（False）才不计。
     if (scope == "leader" and five_year_required
             and getattr(inventory, "personnel_table_found", False)
-            and config.person_five_year_gate_enabled()):
-        proven = {"".join(str(person.name or "").split())
-                  for person in inventory.persons or []
-                  if _has_five_year_proof(person.name, inventory.pages)}
-        if cases and not any("".join(str(c.get("person_name") or "").split()) in proven
-                             for c in cases):
-            from app.engine.objective import CountResult
-
-            zero = CountResult(
-                Decimal(0),
-                "项目负责人未提供五年及以上工作经验的证明材料"
-                "（劳动合同/工作年限声明/社保），细则计分条件未满足，按 0 分计入",
-                False, zero_reason="rule_zero",
-            )
-            return _wrap(criterion, zero)
-        cases = [c for c in cases
-                 if "".join(str(c.get("person_name") or "").split()) in proven or not proven]
+            and policy != "wide"):
+        states = {
+            key: _has_five_year_proof(person.name, inventory.pages, person, inventory)
+            for key, person in person_by_name.items()
+        }
+        if policy == "strict":
+            kept = [
+                c for c in cases
+                if states.get("".join(str(c.get("person_name") or "").split())) is True
+            ]
+        else:
+            kept = [
+                c for c in cases
+                if states.get("".join(str(c.get("person_name") or "").split())) is not False
+            ]
+            for c in kept:
+                key = "".join(str(c.get("person_name") or "").split())
+                if states.get(key) is None or key not in states:
+                    note = str(c.get("material_note") or "")
+                    c["material_note"] = (note + "；" if note else "") + "五年证明未核验"
+        if cases and not kept:
+            return _wrap(criterion, _leader_zero())
+        cases = kept
     # 2026-11-30 run214（对齐人工评分）：团队成员案例须有反映姓名的业绩证明
     # （合同人员清单/业主证明/项目经验证明）。仅人员表「项目经历」描述、
     # 无业绩证明的案例不计分（先进数通 c59=0 人工实证）。
+    # 2026-12-05 用户口径：table_social 下人员情况表项目经历 + 社保即可计入；
+    # 社保确认缺且无姓名证明才不计。
     if (scope == "member" and name_proof_required
             and getattr(inventory, "personnel_table_found", False)
-            and config.member_case_proof_gate_enabled()):
+            and policy != "wide"):
         kept_cases = []
         for case in cases:
             if case.get("case_source") != "person_table":
@@ -667,23 +763,46 @@ def _rescore_person_cases(criterion: dict, inventory: MaterialInventory,
                 continue
             evidence_page = _member_project_evidence(
                 str(case.get("person_name") or ""), str(case.get("name") or ""), inventory)
-            if evidence_page is None:
+            if evidence_page is not None:
+                case["name_reflected"] = True
+                case["work_proof"] = True
+                case["proof_page"] = evidence_page
+                kept_cases.append(case)
+                continue
+            if policy == "strict":
+                continue
+            person = _case_person(case)
+            social = _person_social_state(person, inventory) if person is not None else None
+            if social is False:
                 continue
             case["name_reflected"] = True
             case["work_proof"] = True
-            case["proof_page"] = evidence_page
+            case["person_table_social"] = True
+            note = "合同未体现姓名，按人员情况表+社保计入"
+            if social is None:
+                note += "（社保未核验）"
+            prev = str(case.get("material_note") or "")
+            case["material_note"] = (prev + "；" if prev else "") + note
             kept_cases.append(case)
         cases = kept_cases
         if not cases:
-            from app.engine.objective import CountResult
-
-            zero = CountResult(
-                Decimal(0),
-                "项目团队成员未提供能够反映人员姓名的类似项目业绩证明"
-                "（合同人员清单/业主证明/项目经验证明），细则计分条件未满足，按 0 分计入",
-                False, zero_reason="rule_zero",
+            all_confirmed_absent = bool(inventory.persons) and all(
+                _person_social_state(person, inventory) is False
+                for person in inventory.persons
             )
-            return _wrap(criterion, zero)
+            # 业绩证明存在却反映不了本人员姓名 = 确认不匹配，仍按细则 0
+            if policy == "strict" or all_confirmed_absent or person_proof_exists:
+                from app.engine.objective import CountResult
+
+                zero = CountResult(
+                    Decimal(0),
+                    "项目团队成员未提供能够反映人员姓名的类似项目业绩证明"
+                    "（合同人员清单/业主证明/项目经验证明），细则计分条件未满足，按 0 分计入",
+                    False, zero_reason="rule_zero",
+                )
+                return _wrap(criterion, zero)
+            # 社保未核验/人员未知 → 交回恢复链，不锁 0
+            return None
     per_case = _decimal_or_none(params.get("per_item"))
     person_max = re.search(r"每(?:人|名[^。；，]{0,10}?)[^。；，]{0,12}?最高(?:得|计)?\s*(\d+(?:\.\d+)?)\s*分",
                            factor_text)
@@ -696,18 +815,23 @@ def _rescore_person_cases(criterion: dict, inventory: MaterialInventory,
     cases = [c for c in cases if c.get("name")]
     if not cases:
         if (scope == "member" and name_proof_required
-                and config.member_case_proof_gate_enabled()
+                and policy != "wide"
                 and getattr(inventory, "personnel_table_found", False)):
-            # 人员表已读出但无任何可计案例（项目经历为空/无反映姓名的业绩
-            # 证明）→ 规则结论 0（致成人工评分 c59=0 实证），不是技术挂起。
-            from app.engine.objective import CountResult
+            # 人员表已读出但无任何可计案例：strict 或全员社保确认缺 → 规则 0；
+            # table_social 下社保未核验/人员未知 → 交恢复链，不锁 0。
+            all_confirmed_absent = bool(inventory.persons) and all(
+                _person_social_state(person, inventory) is False
+                for person in inventory.persons
+            )
+            if policy == "strict" or all_confirmed_absent or person_proof_exists:
+                from app.engine.objective import CountResult
 
-            return _wrap(criterion, CountResult(
-                Decimal(0),
-                "项目团队人员情况表中未见类似项目经历（或未提供能够反映人员"
-                "姓名的业绩证明），细则计分条件未满足，按 0 分计入",
-                False, zero_reason="rule_zero",
-            ))
+                return _wrap(criterion, CountResult(
+                    Decimal(0),
+                    "项目团队人员情况表中未见类似项目经历（或未提供能够反映人员"
+                    "姓名的业绩证明），细则计分条件未满足，按 0 分计入",
+                    False, zero_reason="rule_zero",
+                ))
         # 2026-11-30：cases 空不再确定性锁 confirmed_absent 0——人员页齐读也
         # 可能有未识别的经历描述；交回恢复链/VL/终态（技术缺页≠确认没有）。
         return None
