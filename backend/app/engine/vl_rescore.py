@@ -521,7 +521,7 @@ def _has_five_year_proof(name: str, pages: list[dict], person=None,
         不能被页内任意一个人借用（2026-12-05 测试1 先进/诚道 c19 虚高）。"""
         positions = [m.start() for m in re.finditer(re.escape(key), text)]
         for match in pattern.finditer(text):
-            if any(abs(match.start() - pos) <= 400 for pos in positions):
+            if any(abs(match.start() - pos) <= 120 for pos in positions):
                 return match
         return None
 

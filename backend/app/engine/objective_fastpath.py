@@ -814,7 +814,16 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
                         state_support = any(
                             (record.materials_state or {}).get(k) is True
                             for k in support_kinds)
-                        if not (bound_support or state_support or scan_block):
+                        # 纯扫描案例块（块页无可读合同正文）仍按“材料存在”
+                        # 计分；若块内有可读合同正文却无任何绑定的发票/验收/
+                        # 业主证明，则按本案材料不完整 0（先进数通 c11 6/0）。
+                        readable_contract = any(
+                            len(str(page_by_no.get(int(n) or 0, {}).get("text") or "")) > 200
+                            and "合同" in str(page_by_no.get(int(n) or 0, {}).get("text") or "")
+                            for n in (record.pages or [])
+                        )
+                        scanned_only = scan_block and not readable_contract
+                        if not (bound_support or state_support or scanned_only):
                             gaps = "/".join(labels[k] for k in support_kinds)
                             rejected.append(
                                 f"{record.name}（本案未绑定{gaps}，按细则不计入）")
