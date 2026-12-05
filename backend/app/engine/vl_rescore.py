@@ -521,7 +521,7 @@ def _has_five_year_proof(name: str, pages: list[dict], person=None,
                     verified_social = (getattr(person, "social_security", None) is True
                                        or (getattr(person, "social_months", None) or 0) >= 60)
                     if (config.person_evidence_policy() != "strict"
-                            or source in ("leader_form", "resume", "vl")
+                            or source in ("leader_form", "resume")
                             or verified_social):
                         return True
             except (TypeError, ValueError):
@@ -715,6 +715,7 @@ def _rescore_person_cases(criterion: dict, inventory: MaterialInventory,
         r"(?:无法反映|未反映|不能反映).{0,30}(?:业主|用户)证明"
         r"|(?:否则|或|另)[^。；]{0,20}(?:业主|用户)证明", factor_text))
     cases = []
+    dropped_unverified: list[dict] = []
     person_proof_exists = any(
         rec.source == "person_proof" for rec in inventory.contracts
     )
@@ -813,11 +814,24 @@ def _rescore_person_cases(criterion: dict, inventory: MaterialInventory,
                 if states.get("".join(str(c.get("person_name") or "").split())) is True
             ]
             if cases and not kept:
-                # 严格口径：五年证明读不到不等于没有——有扫描/不可读候选页
-                # 时交视觉/OCR 核验，核验不到再按 0 收口。
-                if _has_unreadable_evidence(inventory, cases):
-                    return None
-                return _wrap(criterion, _leader_zero())
+                # 确认缺（无社保/社保确认缺、可读页完整）→ 规则 0；
+                # 只是未核验（扫描/不可读）→ 暂计 0 并标注，不送视觉
+                # （视觉会把负责人表单里的项目年份读成五年证明，先进数通
+                # run249 c19 4/0 实证）。
+                all_confirmed_absent = bool(inventory.persons) and all(
+                    _person_social_state(person, inventory) is False
+                    for person in inventory.persons
+                )
+                if all_confirmed_absent or not _has_unreadable_evidence(inventory, cases):
+                    return _wrap(criterion, _leader_zero())
+                from app.engine.objective import CountResult
+
+                return _wrap(criterion, CountResult(
+                    Decimal(0),
+                    "项目负责人五年及以上工作经验证明未核验（扫描/不可读或"
+                    "仅有团队表年限），暂计 0 分，待补读或人工核实",
+                    False, zero_reason="material_unverified",
+                ))
         else:
             kept = [
                 c for c in cases
@@ -840,7 +854,6 @@ def _rescore_person_cases(criterion: dict, inventory: MaterialInventory,
             and getattr(inventory, "personnel_table_found", False)
             and policy != "wide"):
         kept_cases = []
-        dropped_unverified: list[dict] = []
         for case in cases:
             if case.get("case_source") != "person_table":
                 kept_cases.append(case)
@@ -870,15 +883,15 @@ def _rescore_person_cases(criterion: dict, inventory: MaterialInventory,
             case["material_note"] = (prev + "；" if prev else "") + note
             kept_cases.append(case)
         cases = kept_cases
-        if policy == "strict" and dropped_unverified and _has_unreadable_evidence(
-                inventory, []):
-            # 严格口径 + 视觉先核验：姓名证明页可能是扫描件，先交恢复链，
-            # 核验不到再按 0 收口（测试3 c28 人工 4/4/2/4 实证）。
-            return None
-        if not cases:
-            if policy == "strict":
-                if _has_unreadable_evidence(inventory, []):
-                    return None  # 先视觉/OCR 核验，核不到再 0
+        if policy == "strict" and not cases:
+            # 确认缺（社保确认缺/姓名证明明确不匹配）→ 规则 0；
+            # 只是扫描/不可读未核验 → 暂计 0 标注，不送视觉（视觉对同一批
+            # 扫描页会给出 0 或满分两个极端，run249 c20 实证）。
+            all_confirmed_absent = bool(inventory.persons) and all(
+                _person_social_state(person, inventory) is False
+                for person in inventory.persons
+            )
+            if all_confirmed_absent or person_proof_exists:
                 from app.engine.objective import CountResult
 
                 return _wrap(criterion, CountResult(
@@ -887,6 +900,15 @@ def _rescore_person_cases(criterion: dict, inventory: MaterialInventory,
                     "（合同人员清单/业主证明/项目经验证明），细则计分条件未满足，按 0 分计入",
                     False, zero_reason="rule_zero",
                 ))
+            from app.engine.objective import CountResult
+
+            return _wrap(criterion, CountResult(
+                Decimal(0),
+                "项目团队成员姓名证明材料未核验（合同/人员清单/业主证明为"
+                "扫描或不可读页），暂计 0 分，待补读或人工核实",
+                False, zero_reason="material_unverified",
+            ))
+        if not cases:
             all_confirmed_absent = bool(inventory.persons) and all(
                 _person_social_state(person, inventory) is False
                 for person in inventory.persons
@@ -951,6 +973,9 @@ def _rescore_person_cases(criterion: dict, inventory: MaterialInventory,
     amount_tier = bool(tiers) and any(
         isinstance(t, dict) and t.get("min_amount_yuan") is not None for t in tiers)
     note = ""
+    if policy == "strict" and dropped_unverified:
+        note += (f"（{len(dropped_unverified)} 个案例姓名证明材料未核验，"
+                 "未计入暂定分，待补读或人工核实）")
     if relaxed:
         note += (f"（{relaxed} 项经验证明/社保证明按放宽口径以线索计入并标疑问"
                  "（业绩证明可见+归属成立），需人工复核）")

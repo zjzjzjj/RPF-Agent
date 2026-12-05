@@ -413,9 +413,14 @@
 
 1. **公司业绩（`_score_contracts`）**：细则原文含“不提供或提供证明材料不全的不得分”时，即使全局 policy=table_document 也按逐案例 `case` 严格三件套（合同+发票+验收/业主证明）；确认缺剔除、扫描块转 `material_review_pending` → 视觉/OCR 恢复，恢复不到 0。测试1 c11：先进 pending→0、诚道 4、龙即 6；致成扫描三件套 pending→视觉（人工 6）。
 2. **人员默认 strict（`config.person_evidence_policy`）**：五年证明只认负责人表单/简历/社保/VL 事实；团队表年限、毕业时间推算不认（测试1 先进郑峪嘉 xls 30 年 → 0；诚道邵逸超 22 年 → 0）；历史项目区间须延续到近 8 年才认（先进 2007-2013 不认，用友 2018-2023 认）。新增 `PersonRecord.years_source` 溯源（table/text/leader_form/resume/graduation/role_text/vl）。
-3. **成员姓名证明**：只认与姓名同页的业主/用户/项目经验/业绩证明/人员清单（不再把任意合同/简历页当证明）；严格闸遇到扫描/不可读候选页返回 None 交视觉/OCR，核不到再 0；测试1 c20 先进/致成/诚道/龙即全部转恢复链，测试3 c28 派克 4、云锦/航天/用友转恢复链（离线 0/0/None，待新 run 验证）。
-4. **离线复放**：run248 预期 c11 先进 0、诚道 4、龙即 6；c19 先进 0、诚道 0、致成 4（人工 2）、龙即 4；c20 四家均转视觉核验。全量 **2095 passed**（5 项 RAR 环境债与干净树一致）。
-5. **回退**：`BID_EVAL_COMPANY_EVIDENCE_POLICY=table_document|case|wide`、`BID_EVAL_PERSON_EVIDENCE_POLICY=table_social|strict|wide`；旧 FIVE_YEAR/MEMBER_CASE 开关保留别名。
+3. **成员姓名证明**：只认与姓名同页的业主/用户/项目经验/业绩证明/人员清单（不再把任意合同/简历页当证明）。
+4. **误判 0 与过松的解法（2026-12-05 run249 复盘，用户提问“怎么解决误判0和太松之间的矛盾”）**：不再用全局松/紧开关，改为**三态 + 已核验小计**——
+   - 确认缺（可读页完整、社保确认缺、姓名证明明确不匹配）→ `rule_zero` 0；
+   - 未核验（扫描/不可读、视觉/OCR 也读不出）→ `material_unverified`，暂计 0 并显式标注“待补读或人工核实”，**不伪装成不符合**；
+   - 部分核验 → 按已核验案例计**小计**，未核验案例只在 detail 标注，不整格 0、也不整格满分。
+   人员证明闸**不再送视觉**：run249 实证视觉对同一批扫描页会给出 0（龙即/诚道 c20 6→0）或满分（先进 c19 0→4）两个极端。公司业绩 c11 的视觉恢复保留（run249 c11 4/4 全对）。
+5. **离线复放（run249 后）**：测试1 c11 先进/致成/诚道/龙即全对；c19 先进 0、诚道 0、龙即 4、致成 4（人工 2）；c20 先进 0、致成 0（未核验标注）、诚道 1.5、龙即 3（已核验小计 + 未核验标注，人工 6）。全量 **2095 passed**（5 项 RAR 环境债与干净树一致）。
+6. **回退**：`BID_EVAL_COMPANY_EVIDENCE_POLICY=table_document|case|wide`、`BID_EVAL_PERSON_EVIDENCE_POLICY=table_social|strict|wide`；旧 FIVE_YEAR/MEMBER_CASE 开关保留别名。
 
 ## 三、技术债登记（当前已知欠账）
 
