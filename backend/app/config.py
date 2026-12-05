@@ -1119,12 +1119,17 @@ def vl_fallback_max_images() -> int:
 
 
 def vl_timeout_s() -> float:
-    """VL 兜底单次调用超时秒（默认 90）——不陪跑 llm_timeout_s 的长默认值。"""
+    """VL 兜底单次调用超时秒（默认 180）。
+
+    2026-12-05 run241 实证：多图（≤8 页）视觉请求 90s 频繁超时（vl_call_failed
+    → 整格恢复失败），多模态长上下文需要更宽裕的窗口；仍可用
+    BID_EVAL_VL_TIMEOUT 覆盖。
+    """
     try:
-        v = float(os.environ.get("BID_EVAL_VL_TIMEOUT", "90"))
-        return v if v > 0 else 90.0
+        v = float(os.environ.get("BID_EVAL_VL_TIMEOUT", "180"))
+        return v if v > 0 else 180.0
     except ValueError:
-        return 90.0
+        return 180.0
 
 
 def material_guard_enabled() -> bool:

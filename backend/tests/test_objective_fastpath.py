@@ -282,21 +282,24 @@ def test_strict_proof_switch_off_restores_gap_annotation(monkeypatch):
     assert any(w.get("code") == "material_gap" for w in result.warnings)
 
 
-def test_hard_sanction_unverified_materials_zeroed_by_strict_proof():
-    """材料状态未知（分类未跑/未绑上）→ 严格口径同样不计分（细则：材料
-    不全不得分），理由注明未核实；不再「描述兜底计入」。
+def test_hard_sanction_unverified_materials_route_to_recovery():
+    """材料状态未知且案例块不可读/未绑上（机器看不见 ≠ 未提供）→ 严格口径
+    不计分但**不落终态 0**——转原页视觉/OCR 恢复（material_unverified）。
+    2026-12-05 P0-B/C：致成 c50 扫描三件套被当确认缺误剔实证（人工计满）。
     """
     record = ContractRecord(name="某研究所维保", amount_yuan=_D("1200000"),
                             pages=[1], materials={"contract": [1]}, source="table")
     result = score_objective(_perf_rule(RULE10), _contract_inv([record]))
     assert result is not None
     assert result.score == Decimal("0")
-    assert result.zero_reason == "rule_zero"
+    assert result.zero_reason == "material_unverified"
     assert "未核实" in result.detail
+    assert len(result.facts["pending_records"]) == 1
 
 
-def test_hard_sanction_gap_cases_dropped_alongside_verified():
-    """严格口径：三件套齐全的案例照计，缺件案例按细则不计入（只计 1 个）。"""
+def test_hard_sanction_gap_cases_pending_alongside_verified():
+    """严格口径：三件套齐全的案例照计；缺件案例块不可读/未绑上 → 转恢复
+    （只计 1 个，缺口进 pending_records 供视觉/OCR 翻案）。"""
     ok = ContractRecord(name="某研究所维保", amount_yuan=_D("1200000"), pages=[1, 2, 3],
                         materials={"contract": [1], "acceptance": [2], "invoice": [3]},
                         source="table")
@@ -307,7 +310,8 @@ def test_hard_sanction_gap_cases_dropped_alongside_verified():
     assert result.score == Decimal("1.00"), "只计三件套齐全的案例"
     assert result.verdict == "pass"
     assert "某研究所维保" in result.detail
-    assert "1 个案例证明材料不全" in result.detail
+    assert "材料待核验" in result.detail
+    assert len(result.facts["pending_records"]) == 1
 
 
 def test_hard_sanction_counts_case_with_full_three_piece_chain():

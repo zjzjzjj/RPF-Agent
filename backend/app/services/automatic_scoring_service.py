@@ -1971,6 +1971,7 @@ def _maybe_vl_rescue(run_id: int, bid_id: int, criterion: dict,
     rechecked_certificate_pages: set[tuple[int, int]] = set()
     results: list = []
     res = None
+    vl_failures = 0
     halt_reason = "no_renderable_pages"
     base = Decimal(str(fallback["value"])) if fallback.get("value") is not None else None
     maximum = Decimal(str(criterion["max_score"])) if criterion.get("max_score") is not None else None
@@ -2162,8 +2163,16 @@ def _maybe_vl_rescue(run_id: int, bid_id: int, criterion: dict,
             if result.kind == "failed":
                 log.warning("VL 兜底未定分：criterion=%s reason=%s reasoning=%s",
                             criterion.get("name"), result.reason, (result.reasoning or "")[:200])
-            if result.kind == "clue_only" or result.reason.startswith(("vision_gateway_unavailable", "vl_call")):
+            if result.kind == "clue_only" or result.reason.startswith("vision_gateway_unavailable"):
                 break
+            if result.reason.startswith("vl_call"):
+                # 2026-12-05 run241：单次超时不再整格放弃——降半批图重试一次
+                # （预算内），第二次失败才停（响应超时的常见形态是批太大）。
+                vl_failures += 1
+                image_limit = max(2, image_limit // 2)
+                if vl_failures >= 2:
+                    break
+                continue
             continue
         facts.extend(result.facts)
         res = rescore()
@@ -3115,6 +3124,26 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
                     return residual
                 return _value_extraction_unresolved_outcome(
                     criterion, pages, str(result.detail or ""))
+            # P0-B/C（2026-12-05 run240/241）：案例材料「未核实」（案例块含纯
+            # 扫描/不可读页，机器看不见 ≠ 未提供）不落确定性终态——按已核实
+            # 小计转 material_review_pending（recovery_pending），由原页视觉/
+            # OCR 恢复链（VL 翻案）收口；恢复失败也终态出分（R4）。
+            if (result.facts or {}).get("pending_records"):
+                pending_page_set = sorted({int(p) for r in result.facts["pending_records"]
+                                           for p in r.get("pages") or []})
+                wanted = set(pending_page_set)
+                evidence = [{"document_id": p.get("document_id"), "page_no": p.get("page_no")}
+                            for p in pages if int(p.get("page_no") or 0) in wanted]
+                outcome = _material_review_pending(
+                    criterion, pages, str(result.detail or ""),
+                    subtotal=result.score if result.score and result.score > 0 else None,
+                    facts=result.facts, evidence=evidence,
+                    recovery_pending=True,
+                )
+                fb = outcome.raw["fallback"]
+                fb["reason_code"] = "material_unverified"
+                fb["pending_records"] = result.facts["pending_records"]
+                return outcome
             # Once a deterministic plan exists, always settle from the
             # inventory.  Falling back to the full-document LLM count path here
             # re-reads every page in dozens of batches and was the dominant

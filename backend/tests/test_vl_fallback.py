@@ -574,7 +574,7 @@ def test_material_resume_rescores_authenticated_checkpoint_before_calling_vision
 
 
 def test_vision_gateway_timeout_passed(monkeypatch) -> None:  # noqa: ANN001
-    """VL 网关必须带 vl_timeout_s 超时（默认 90s），不陪跑 llm_timeout_s。"""
+    """VL 网关必须带 vl_timeout_s 超时（默认 180s，2026-12-05 run241 超时实证调整）。"""
     from app import config
     from app.engine import auto_review
 
@@ -590,7 +590,7 @@ def test_vision_gateway_timeout_passed(monkeypatch) -> None:  # noqa: ANN001
     monkeypatch.setattr(auto_review, "get_vision_gateway", fake_gateway)
     res = vl_fallback.rescue(CRIT, PAGE_IMAGES)
     assert res.kind == "facts"
-    assert seen["timeout"] == config.vl_timeout_s() == 90.0
+    assert seen["timeout"] == config.vl_timeout_s() == 180.0
 
 
 def test_valid_cell_visual_fallback() -> None:
