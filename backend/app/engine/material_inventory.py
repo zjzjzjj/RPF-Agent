@@ -1888,29 +1888,50 @@ def _repeated_noise_lines(pages: list[dict]) -> set[str]:
     return noise
 
 
-def _block_pages_readable(record: ContractRecord, text_by_no: dict[int, str],
+def _block_pages_readable(record: ContractRecord, page_by_no: dict[int, dict],
                           noise_lines=()) -> bool:
-    """案例块页是否全部可读（去页眉后 ≥3 个实质字符/页）。"""
+    """案例块页是否全部**原生可读**（去页眉后 ≥3 个实质字符/页，且非扫描/
+    补读/OCR 页）。
+
+    判「确认缺」的可读性要求高于普通读取：扫描页文本层只剩页码/页眉（run241
+    速腾 p82-94）、补读回写页的 OCR 文本漏识材料标题（run245 西川 c16 62 页
+    supplemented 后仍把扫描三件套误判确认缺，人工计满）——机器可见性不完备
+    的页不能用来证明"未提供"。
+    """
     pages = [int(no or 0) for no in (record.pages or [])]
     if not pages:
         return False
-    return all(len(_meaningful_text(text_by_no.get(no, ""), noise_lines)) >= 3
-               for no in pages)
+    for no in pages:
+        page = page_by_no.get(no)
+        if page is None:
+            return False
+        if page.get("unreadable") or page.get("requires_vision") or page.get(
+                "scan_unverified") or page.get("supplemented"):
+            return False
+        try:
+            if float(page.get("embedded_image_ratio") or 0) >= 0.35:
+                return False
+        except (TypeError, ValueError):
+            pass
+        if str(page.get("source") or "text") not in ("text",):
+            return False
+        if len(_meaningful_text(str(page.get("text") or ""), noise_lines)) < 3:
+            return False
+    return True
 
 
-def _absence_confirmed(record: ContractRecord, text_by_no: dict[int, str],
+def _absence_confirmed(record: ContractRecord, page_by_no: dict[int, dict],
                        noise_lines=()) -> bool:
     """「块内无材料标题」能否升级为确认缺（False）。
 
     - 无绑定页（表行/叙述式未附任何材料页）→ 确认缺（未提供，run166 集服实证）；
-    - 块页全部可读且无材料信号 → 确认缺（absent，诚实化口径）；
-    - 块含纯扫描/不可读页（含只有页眉页脚的扫描页）→ **不能确认**
-      （scan_unverified，转视觉/OCR 恢复），与
-      evidence/case_evidence.classify_materials 的三态口径对齐。
+    - 块页全部**原生可读**且无材料信号 → 确认缺（absent，诚实化口径）；
+    - 块含纯扫描/补读/不可读页 → **不能确认**（scan_unverified，转视觉/OCR
+      恢复），与 evidence/case_evidence.classify_materials 的三态口径对齐。
     """
     if not record.pages:
         return True
-    return _block_pages_readable(record, text_by_no, noise_lines)
+    return _block_pages_readable(record, page_by_no, noise_lines)
 
 
 def build_inventory(bidder_id: int, pages: list[dict]) -> MaterialInventory:
@@ -1932,15 +1953,16 @@ def build_inventory(bidder_id: int, pages: list[dict]) -> MaterialInventory:
                              if pdf_docs else (None, None))
     main_pages = by_doc.get(main_doc_id, []) if main_doc_id is not None else []
     text_by_no = {int(p.get("page_no") or 0): str(p.get("text") or "") for p in pages}
+    page_by_no = {int(p.get("page_no") or 0): p for p in pages}
     noise_lines = _repeated_noise_lines(pages)
     contracts = _contracts_from_case_table(main_pages, pdf_path)
     for record in contracts:
-        # 「案例块完整」的语义=块页**全部可读**（块内无材料标题才够格判确认缺）。
-        # 纯扫描块的文本层常只剩页码（"62"/"第62页"，run240/241 案例块实证 2~3
-        # 字符）或页眉页脚（速腾 p82-94 材料扫描页 45 字符层）——机器看不见
-        # ≠ 材料不存在，不得盖「完整」章（2026-12-05 P0-B/C：致成 c50/西川 c39
-        # 扫描三件套被当确认缺剔除，人工计满）。
-        if record.pages and _block_pages_readable(record, text_by_no, noise_lines):
+        # 「案例块完整」的语义=块页**全部原生可读**（块内无材料标题才够格判
+        # 确认缺）。纯扫描块的文本层常只剩页码（"62"/"第62页"，run240/241 案例
+        # 块实证 2~3 字符）或页眉页脚（速腾 p82-94 材料扫描页 45 字符层）、补读
+        # 回写页的 OCR 文本漏识标题（run245 西川 c16 62 页 supplemented 实证）——
+        # 机器看不见 ≠ 材料不存在，不得盖「完整」章。
+        if record.pages and _block_pages_readable(record, page_by_no, noise_lines):
             record.materials_state["_case_block_complete"] = True
     contracts.extend(_contracts_from_text(pages))
     # 叙述式重大合同清单（测试8 厦门 p50）：与表行/合同块同额同名的不重复计。
@@ -2031,7 +2053,7 @@ def build_inventory(bidder_id: int, pages: list[dict]) -> MaterialInventory:
     # just page numbers) can never confirm absence — leave None for the
     # visual/OCR recovery chain (2026-12-05 P0-B/C).
     for record in contracts:
-        if record.source == "table" and not record.materials and _absence_confirmed(record, text_by_no, noise_lines):
+        if record.source == "table" and not record.materials and _absence_confirmed(record, page_by_no, noise_lines):
             for kind in ("contract", "invoice", "acceptance"):
                 record.materials_state.setdefault(kind, False)
 

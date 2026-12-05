@@ -54,16 +54,28 @@ def test_meaningful_text_strips_page_number_artifacts():
 
 
 def test_block_readability_requires_all_pages():
-    text_by_no = {62: "62", 63: "63", 69: "1、项目验收报告 \n68"}
+    def pg(no, text, **kw):
+        d = {"document_id": 1, "page_no": no, "source": "text", "text": text}
+        d.update(kw)
+        return d
+
+    page_by_no = {62: pg(62, "62"), 63: pg(63, "63"),
+                  69: pg(69, "1、项目验收报告 \n68")}
     scan_block = ContractRecord(name="a", source="table", pages=[62, 63])
     mixed = ContractRecord(name="b", source="table", pages=[62, 69])
     readable = ContractRecord(name="c", source="table", pages=[69])
-    assert not _block_pages_readable(scan_block, text_by_no)
-    assert not _block_pages_readable(mixed, text_by_no)
-    assert _block_pages_readable(readable, text_by_no)
+    assert not _block_pages_readable(scan_block, page_by_no)
+    assert not _block_pages_readable(mixed, page_by_no)
+    assert _block_pages_readable(readable, page_by_no)
     # 无绑定页：absence 可确认（表行/叙述未附任何材料页 = 未提供）
-    assert _absence_confirmed(ContractRecord(name="d", source="table"), text_by_no)
-    assert not _absence_confirmed(scan_block, text_by_no)
+    assert _absence_confirmed(ContractRecord(name="d", source="table"), page_by_no)
+    assert not _absence_confirmed(scan_block, page_by_no)
+    # 补读/扫描标记页：即便文本可读也不得判确认缺（run245 西川 c16 62 页
+    # supplemented 后被误判确认缺实证）
+    supplemented = {69: pg(69, "1、项目验收报告 \n68", supplemented=True)}
+    assert not _block_pages_readable(readable, supplemented)
+    image_heavy = {69: pg(69, "1、项目验收报告 \n68", embedded_image_ratio=0.6)}
+    assert not _block_pages_readable(readable, image_heavy)
 
 
 # ---------------------------------------------------------------------------
@@ -192,9 +204,9 @@ def test_header_only_scan_pages_are_not_readable():
 
     noise = _repeated_noise_lines(pages)
     record = ContractRecord(name="某项目", source="table", pages=[22, 2, 3, 4])
-    text_by_no = {p["page_no"]: p["text"] for p in pages}
-    assert not _block_pages_readable(record, text_by_no, noise)
-    assert not _absence_confirmed(record, text_by_no, noise)
+    page_by_no = {p["page_no"]: p for p in pages}
+    assert not _block_pages_readable(record, page_by_no, noise)
+    assert not _absence_confirmed(record, page_by_no, noise)
 
 
 def test_leader_experience_span_from_first_project():
@@ -232,23 +244,40 @@ def test_rule_quote_windows_are_not_commitments():
 
 
 def test_cross_case_material_bindings_are_demoted():
-    """VL 合成案例把别的案例块内的页绑成自己的材料 → 解除并降级未核实
-    （run243 集服 c16 幽灵案例虚计 3 分实证）；块内/游离页绑定照常作数。"""
+    """跨案例块的远距材料绑定解除并降级未核实（run243 集服 c16 幽灵案例虚计
+    3 分实证）；本案材料续页（own+12 内，run245 科通 [54,56] 实证）与块外
+    游离页照常作数。"""
     from app.engine.objective_fastpath import _demote_cross_case_bindings
 
     victim = ContractRecord(name="东航2022", amount_yuan=Decimal(1650000),
-                            source="table", pages=[28, 29, 30])
+                            source="table", pages=[28, 29, 30, 35, 42])
     phantom = ContractRecord(
         name="VL合成案例", amount_yuan=Decimal("5455100.00"), source="vl",
         pages=[28],
-        materials={"invoice": [30], "acceptance": [99]},
+        materials={"invoice": [30, 42], "acceptance": [99]},
         materials_state={"invoice": True, "acceptance": True},
     )
-    _demote_cross_case_bindings([victim, phantom])
-    assert phantom.materials["invoice"] == []          # 30 在东航块内 → 解除
-    assert phantom.materials_state["invoice"] is None
+    continuer = ContractRecord(
+        name="维保合同续页案例", amount_yuan=None, source="text", pages=[52],
+        materials={"invoice": [56]}, materials_state={"invoice": True},
+    )
+    blocker = ContractRecord(name="大块案例", source="table",
+                             pages=[47, 48, 49, 50, 51, 52, 53, 54, 55, 56])
+    _demote_cross_case_bindings([victim, phantom, continuer, blocker])
+    assert phantom.materials["invoice"] == [30]        # 30 在续页窗内 → 保留
+    assert phantom.materials_state["invoice"] is True
     assert phantom.materials["acceptance"] == [99]     # 游离页（材料附件区）→ 保留
-    assert phantom.materials_state["acceptance"] is True
+    # 42 在他人块内且超出续页窗 → 解除（该键剩 30 故状态不动）
+    assert continuer.materials["invoice"] == [56]      # 续页窗内 → 保留
+    assert continuer.materials_state["invoice"] is True
+
+    phantom2 = ContractRecord(
+        name="幽灵2", amount_yuan=Decimal("5455100.00"), source="vl",
+        pages=[28], materials={"acceptance": [42]}, materials_state={"acceptance": True},
+    )
+    _demote_cross_case_bindings([victim, phantom2])
+    assert phantom2.materials["acceptance"] == []      # 远距+他人块内 → 解除
+    assert phantom2.materials_state["acceptance"] is None
 
 
 def test_pending_outcome_carries_no_citations():

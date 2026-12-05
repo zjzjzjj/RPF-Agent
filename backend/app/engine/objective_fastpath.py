@@ -442,21 +442,31 @@ def _product_type_state(record, rule_text: str) -> bool | None:
 
 
 def _demote_cross_case_bindings(records: list) -> None:
-    """材料绑定落在**其他案例块内** = 归因错位（VL 合成/绑定串页）——解除并降级未核实。
+    """材料绑定落在**其他案例块内**且不在本案材料续页窗内 = 归因错位——解除并降级未核实。
 
     run243 集服 c16 实证：VL 合成案例「通信联合调度系统无线维护项目合同」把
     东航/乌鲁木齐案例块内的页绑成自己的发票/验收 → 材料"齐全"虚计 3 分（人工 0）。
-    绑定在本案例块内或块外游离页（材料附件区）的照常作数。
+    本案材料续页（复制件紧随案例页，own+12 内）与块外游离页（材料附件区）照常
+    作数——run245 科通 c16 实证：续页材料 [54,56] 被整解除致 2 分（人工 6）。
     """
     blocks = [(r, {int(n or 0) for n in r.pages or []}) for r in records]
     for rec in records:
         own = {int(n or 0) for n in rec.pages or []}
+        window_hi = (max(own) + 12) if own else -1
+
+        def _keep(number: int) -> bool:
+            if number in own:
+                return True
+            if number <= window_hi:
+                return True
+            return not any(number in blk and number not in own
+                           for _r, blk in blocks if _r is not rec)
+
         for kind in ("contract", "invoice", "acceptance", "owner_proof"):
             nums = [int(n or 0) for n in rec.materials.get(kind) or []]
             if not nums:
                 continue
-            kept = [n for n in nums if not any(
-                n in blk and n not in own for _r, blk in blocks if _r is not rec)]
+            kept = [n for n in nums if _keep(n)]
             if len(kept) != len(nums):
                 rec.materials[kind] = kept
                 if not kept and (rec.materials_state or {}).get(kind) is True:
@@ -482,6 +492,7 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
     date_window = date_window_from_rule(text)
     seal_required = any(w in text for w in ("盖章", "公章", "签章"))
     page_text_by_no = {int(p.get("page_no") or 0): str(p.get("text") or "") for p in inventory.pages}
+    page_by_no = {int(p.get("page_no") or 0): p for p in inventory.pages}
     def _material_heading_state(record: ContractRecord) -> None:
         """分类器漏绑时用案例块内的材料标题补三态；只有明确标题/凭证才升 True。"""
         block_text = "\n".join(page_text_by_no.get(int(no or 0), "") for no in (record.pages or []))
@@ -612,7 +623,7 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
                 #   ≠ 未提供（致成 c50/西川 c39 扫描三件套被误剔实证）→ 不落
                 #   终态，转原页视觉/OCR 恢复（material_review_pending → VL 翻案）。
                 scan_block = not _absence_confirmed(
-                    record, page_text_by_no,
+                    record, page_by_no,
                     (inventory.audit or {}).get("noise_lines") or ())
                 pending_kinds = [k for k in unverified_kinds if scan_block]
                 confirmed_kinds = [k for k in missing_kinds]
