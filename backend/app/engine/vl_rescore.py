@@ -515,25 +515,37 @@ def _has_five_year_proof(name: str, pages: list[dict], person=None,
             except (TypeError, ValueError):
                 pass
     now_year = date.today().year
+
+    def _near_name(text: str, pattern: re.Pattern) -> re.Match | None:
+        """证据短语须与姓名在同一行/邻近窗口——大表页的“工作年限”表头
+        不能被页内任意一个人借用（2026-12-05 测试1 先进/诚道 c19 虚高）。"""
+        positions = [m.start() for m in re.finditer(re.escape(key), text)]
+        for match in pattern.finditer(text):
+            if any(abs(match.start() - pos) <= 400 for pos in positions):
+                return match
+        return None
+
     for page in pages or []:
         text = "".join(str(page.get("text") or "").split())
         if key not in text:
             continue
         if "劳动合同" in text and "初次工作时间" in text:
-            match = re.search(r"初次工作时间[^0-9]{0,20}((?:19|20)\d{2})", text)
+            match = _near_name(text, re.compile(
+                r"初次工作时间[^0-9]{0,20}((?:19|20)\d{2})"))
             if match and now_year - int(match.group(1)) >= 5:
                 return True
         if "劳动合同" in text or "无固定期限" in text:
-            match = re.search(r"((?:19|20)\d{2})\s*[年./-]", text)
+            match = _near_name(text, re.compile(r"((?:19|20)\d{2})\s*[年./-]"))
             if match and now_year - int(match.group(1)) >= 5:
                 return True
         if "从事专业工作年限" in text or "工作年限" in text:
-            match = re.search(r"(?:从事(?:专业)?工作年限|工作年限)[：:\s]*([0-9]{1,2})\s*年", text)
+            match = _near_name(text, re.compile(
+                r"(?:从事(?:专业)?工作年限|工作年限)[：:\s]*([0-9]{1,2})\s*年"))
             if match and int(match.group(1)) >= 5:
                 return True
-        if re.search(r"(?:5|五)年(?:及)?以上工作经验", text):
+        if _near_name(text, re.compile(r"(?:5|五)年(?:及)?以上工作经验")):
             return True
-        if social is not False and _RE_CN_EXPERIENCE_YEARS.search(text):
+        if social is not False and _near_name(text, _RE_CN_EXPERIENCE_YEARS):
             # 情况表/简历的“十多年/十余年/从事…12年”自述 + 社保非确认缺
             if re.search(r"简历|情况表|工作经历|项目经历|从事", text):
                 return True

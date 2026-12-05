@@ -3151,6 +3151,15 @@ def score_count_tier(criterion: dict, params: dict, facts: BidFacts) -> CountRes
         n = len(amounts)
     else:
         certs = list(facts.certificates or [])
+        _rule = " ".join(str(criterion.get(k) or "") for k in (
+            "name", "description", "source_quote", "required_evidence"))
+        # 云平台证书常登记在人员表（运维团队成员的 ACP/HCIP 等），公司证书清单
+        # 里没有；规则点名云平台时合并 person_attributes.certs（测试4 c16）。
+        if re.search(r"云平台", _rule):
+            for person in getattr(facts, "person_attributes", None) or []:
+                for cert in person.get("certs") or []:
+                    if cert not in certs:
+                        certs.append(cert)
         if not certs:
             return CountResult(
                 Decimal(0), "未抽取到证书清单（未见相关材料与描述，分档计数按 0 分计入）",
@@ -3159,8 +3168,6 @@ def score_count_tier(criterion: dict, params: dict, facts: BidFacts) -> CountRes
         certs = _managed_certificate_subset(criterion, certs)
         family = str(params.get("cert_family") or "")
         if not family:
-            _rule = " ".join(str(criterion.get(k) or "") for k in (
-                "name", "description", "source_quote", "required_evidence"))
             if re.search(r"云平台[^。；]{0,30}(?:产品)?(?:认证|证书)|云平台开发或运维经验",
                          _rule):
                 family = "cloud"

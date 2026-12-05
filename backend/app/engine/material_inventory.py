@@ -780,6 +780,12 @@ def maturity_certificate_details(pages: list[dict], visual_records: list[dict] |
 def requires_platform_certificate_query(criterion: dict) -> bool:
     rule = "\n".join(str(criterion.get(key) or "") for key in
                      ("required_evidence", "description", "source_quote", "name"))
+    # OR 语义（2026-12-05 测试4 c15）：“提供证书复印件**或**查询截图”只要求其一，
+    # 不能因缺查询截图把体系认证判 0（人工给了 2 分）。
+    if re.search(
+            r"(?:证书|资质)[^。；]{0,24}(?:复印件|扫描件)[^。；]{0,12}或[^。；]{0,24}"
+            r"(?:查询)?截图", rule, re.I):
+        return False
     if (re.search(r"资质实力[（(]1[）)]", rule)
             and re.search(r"ISO\s*(?:/IEC\s*)?\d|质量管理体系", rule, re.I)):
         return True

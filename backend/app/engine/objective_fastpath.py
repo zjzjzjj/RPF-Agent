@@ -325,6 +325,19 @@ def _amount_bands_from_clauses(text: str) -> list[dict[str, Any]]:
             })
     if not raw:
         return []
+    # description 与 source_quote 常重复同一段规则（引用原文）：去重后再分档，
+    # 否则同一档出现两次会把边界校验打成空档（测试4 c17 实证）。
+    seen_bands: set[tuple] = set()
+    unique: list[dict[str, Any]] = []
+    for band in raw:
+        key = (band.get("min_amount_yuan"), band.get("max_amount_yuan"),
+               band.get("per_item"), band.get("min_inclusive"),
+               band.get("max_inclusive"))
+        if key in seen_bands:
+            continue
+        seen_bands.add(key)
+        unique.append(band)
+    raw = unique
     raw.sort(key=lambda t: Decimal(t["min_amount_yuan"]))
     # 开区间下界档按下一个门槛封顶（50万及以上→2分；超100万→3分）。
     # 下一档不含门槛（“超100万”）时，上一档须含门槛，否则 100万整点落空。
@@ -500,15 +513,24 @@ _MATERIAL_HEAD_TAIL = {
 }
 
 
-def _doc_material_presence(inventory: MaterialInventory) -> dict[str, bool]:
+def _doc_material_presence(inventory: MaterialInventory,
+                           exclude_pages: set[int] | None = None) -> dict[str, bool]:
     """文档级材料供给信号（任一页出现该类材料的标题/凭证特征即视为"有提供"）。
 
     2026-12-02 用户口径：业绩"证明核验只是辅助"——细则「以上资料未提供的不得分」
     按**该投标人是否提供过此类材料**执行，不按绑定器是否把材料挂到该案例行
     （未绑定≠未提供）。全篇一份都没提供的材料类型仍按细则制裁句剔除。
+
+    2026-12-05 测试1 c11 先进数通虚高 6/人工0 修正：默认排除**已绑定到其他
+    案例**的材料页——其他案例的发票/验收不能给本案作供给；只有游离材料页
+    （未绑定任何案例）才作为文档级兜底。
     """
+    exclude = {int(p or 0) for p in (exclude_pages or set())}
     presence = {kind: False for kind in _MATERIAL_HEAD_TAIL}
     for page in inventory.pages:
+        number = int(page.get("page_no") or 0)
+        if number in exclude:
+            continue
         text = str(page.get("text") or "")
         if not text:
             continue
@@ -767,8 +789,22 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
                     confirmed_kinds: list[str] = []
                     supplied_doc: list[str] = []
                     unverified_scan: list[str] = []
+                    # 只把**未绑定到其他案例**的游离材料页作为文档级兜底；
+                    # 其他案例的发票/验收不能给本案作供给（测试1 c11 先进 6/0）。
+                    others_bound: set[int] = set()
+                    for other in inventory.contracts:
+                        if other is record:
+                            continue
+                        for kind in ("contract", "invoice", "acceptance", "owner_proof"):
+                            for number in (other.materials or {}).get(kind) or []:
+                                try:
+                                    others_bound.add(int(number))
+                                except (TypeError, ValueError):
+                                    continue
+                    record_doc = _doc_material_presence(
+                        inventory, exclude_pages=others_bound)
                     for kind in sorted(set(missing_kinds) | set(unverified_kinds)):
-                        if doc_presence.get(kind):
+                        if record_doc.get(kind):
                             supplied_doc.append(kind)
                         elif kind in unverified_kinds and scan_block:
                             unverified_scan.append(kind)
