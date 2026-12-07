@@ -2297,7 +2297,55 @@ def _value_item_category(name: str) -> str | None:
     return "concrete_service"
 
 
+_RE_VALUE_HEAD_MARKER = re.compile(
+    r"^\s*(?:\d+(?:\.\d+)+[.、]?\s+|\d{1,2}\s*[、.．]|[A-DＡ-Ｄ]\s*[)）.、])\s*(\S.*)$")
+_RE_VALUE_FINAL_PUNCT = "。！？；：:!?;"
+
+
+def _joined_item_names(region: str, skip_lines: set[int]) -> list[tuple[int, str]]:
+    """P2-3（2026-12-07）：折行长条目补检——编号行未以句末标点收尾时并入续行
+    （PDF 软换行把条目切成「…为客」/「户提供…」两行，关键词掉在续行上致整条
+    漏检，测试2 c28 安保 Δ1 实证）。并入上限 120 字（计划「长条目 120 字」）。
+    只作补充候选：单行正则已命中的行（skip_lines）不再补检、不改名不重复。
+    """
+    lines = str(region or "").splitlines()
+    out: list[tuple[int, str]] = []
+    i = 0
+    while i < len(lines):
+        match = _RE_VALUE_HEAD_MARKER.match(lines[i])
+        if not match or i in skip_lines:
+            i += 1
+            continue
+        name = match.group(1).strip()
+        j = i + 1
+        while (j < len(lines) and len(name) < 120 and name
+               and name[-1] not in _RE_VALUE_FINAL_PUNCT
+               and lines[j].strip()
+               and not _RE_VALUE_HEAD_MARKER.match(lines[j])):
+            name += lines[j].strip()
+            j += 1
+        out.append((i, name[:120]))
+        i = max(j, i + 1)
+    return out
+
+
+def _line_index_map(region: str) -> tuple[list[int], object]:
+    import bisect
+
+    starts: list[int] = []
+    pos = 0
+    for raw in str(region or "").splitlines(True):
+        starts.append(pos)
+        pos += len(raw)
+
+    def line_of(offset: int) -> int:
+        return bisect.bisect_right(starts, offset) - 1
+
+    return starts, line_of
+
+
 def _value_items_from_pages(pages: list[dict]) -> tuple[list[ValueItem], bool]:
+    section_found = False
     for index, page in enumerate(pages):
         text = str(page.get("text") or "")
         heading = _RE_VALUE_HEADING.search(text)
@@ -2313,6 +2361,7 @@ def _value_items_from_pages(pages: list[dict]) -> tuple[list[ValueItem], bool]:
         if (_value_contract_noise(text) and re.search(r"合同|协议", text)
                 and not _RE_VALUE_COMMITMENT.search(window_text)):
             return [], True
+        section_found = True
         items: list[ValueItem] = []
         seen_names: set[str] = set()
         for candidate in window:
@@ -2328,8 +2377,11 @@ def _value_items_from_pages(pages: list[dict]) -> tuple[list[ValueItem], bool]:
                 commitment = commitment.split("特此承诺", 1)[0]
                 regions = [commitment]
             for region in regions:
+                _starts, line_of = _line_index_map(region)
+                matched_lines: set[int] = set()
                 for pattern in (_RE_VALUE_NUMBERED, _RE_VALUE_CHINESE, _RE_VALUE_LETTER):
                     for match in pattern.finditer(region):
+                        matched_lines.add(line_of(match.start()))
                         name = _value_name(match.group(1))
                         key = re.sub(r"\s+", "", name).lower()
                         if not _value_item_category(name) or key in seen_names:
@@ -2337,15 +2389,36 @@ def _value_items_from_pages(pages: list[dict]) -> tuple[list[ValueItem], bool]:
                         seen_names.add(key)
                         items.append(ValueItem(name=name, page=page_no))
                 for match in _RE_VALUE_SUBHEADING.finditer(region):
+                    matched_lines.add(line_of(match.start()))
                     name = _value_name(match.group(1))
                     key = re.sub(r"\s+", "", name).lower()
                     if _value_item_category(name) and key not in seen_names:
                         seen_names.add(key)
                         items.append(ValueItem(name=name, page=page_no))
+                # P2-3 Fix B（收紧版）：单行正则漏检的折行长条目补检——只收
+                # 命中专项类别词（CATEGORIES/EXTRA）的条目，泛「服务/人员」
+                # 不收（防服务条款垃圾）；单行已命中的行不重复补检。
+                for _line_i, raw in _joined_item_names(region, matched_lines):
+                    name = _value_name(raw)
+                    key = re.sub(r"\s+", "", name).lower()
+                    if key in seen_names:
+                        continue
+                    if not _value_item_category(name):
+                        continue
+                    compact = re.sub(r"[\s（）()“”']+", "", name)
+                    if not (_RE_VALUE_EXTRA.search(compact)
+                            or any(p.search(compact) for _, p in _RE_VALUE_CATEGORIES)):
+                        continue
+                    seen_names.add(key)
+                    items.append(ValueItem(name=name, page=page_no))
             if len(items) >= 3:
                 break
-        return items[:3], True
-    return [], False
+        # P2-3 Fix A：首个标题窗口（常见为评标索引页「并具有价值的其它增值
+        # 服务」）无条目时不再短路返回——继续找真章节（测试2 c28 科通实证：
+        # 索引页 p21 命中后函数直接 return，p170 的 3 条真条目永远扫不到）。
+        if items:
+            return items[:3], True
+    return [], section_found
 
 
 # ---------------------------------------------------------------------------
