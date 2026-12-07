@@ -71,3 +71,27 @@ def test_duplicate_person_merge_unions_fields() -> None:
     assert set(person["certs"]) == {"电工证", "高处作业"}
     assert len(person["evidence"]) == 2
     assert audit["merged"] == 1
+
+
+def test_personnel_pages_outrank_generic_pages_for_member_scope() -> None:
+    """P1-5：人员格尾部排序——人员表/社保页先于产品介绍页（组内权重）。"""
+    from app.services.automatic_scoring_service import _material_recovery_pages
+
+    pages = [
+        {"document_id": 1, "page_no": 10,
+         "text": "产品介绍：我公司主营网络设备销售与系统集成服务。" * 20,
+         "source": "text"},
+        {"document_id": 1, "page_no": 20,
+         "text": "社保缴费明细 张三 202401至202412 养老保险参保记录",
+         "source": "text"},
+        {"document_id": 1, "page_no": 30,
+         "text": "项目团队人员情况表 姓名 张三 上岗证书 职称 高级工程师",
+         "source": "text"},
+    ]
+    crit = {"name": "驻场运维人员", "score_type": "count", "max_score": 6,
+            "description": "具有社保及类似项目经验",
+            "params": {"person_scope": "member"}}
+    ranked = _material_recovery_pages(crit, pages, {}, None)
+    order = [(p["document_id"], p["page_no"]) for p in ranked]
+    # 人员表(30) > 社保页(20) > 产品介绍页(10)
+    assert order.index((1, 30)) < order.index((1, 20)) < order.index((1, 10)), order

@@ -1893,8 +1893,22 @@ def _material_recovery_pages(criterion: dict, pages: list[dict], fallback: dict,
         text = str(page.get("text") or "")
         hay = " ".join(tags) + " " + text[:500]
         normalized = normalize_no_ws(text) if names else ""
+        # P1-5（2026-12-07 执行方案）：人员格组内权重——尾部排序里人员表/
+        # 社保/证书页先于通用页（run247「8页均为产品介绍」型错页）。两级框架
+        # （格专属候选先行、扫描洪流殿后）不动，只在姓名命中之后调权重。
+        personnel_rank = 0
+        if "personnel" in kinds:
+            from app.engine.material_inventory import _is_personnel_table_page
+            if _is_personnel_table_page(text):
+                personnel_rank = -2
+            elif re.search(r"社保|参保|养老保险|缴费明细", text[:800]):
+                personnel_rank = -1
+            elif re.search(r"证书|职称|上岗证", text[:800]):
+                personnel_rank = -1
         return (_is_noise_page(page), -sum(name in normalized for name in names),
-                -sum(word in hay for word in anchors), not bool(tags), page["page_no"], page["document_id"])
+                personnel_rank,
+                -sum(word in hay for word in anchors), not bool(tags),
+                page["page_no"], page["document_id"])
 
     # Inventory page numbers predate document-scoped bindings. Only use an
     # unambiguous number here; the locator above supplies document keys directly.
