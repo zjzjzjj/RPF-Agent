@@ -552,7 +552,44 @@ def test_itss_cert_level_tier():
 
 
 def test_two_group_certification_and_qualification_levels():
-    """测试2 c15 科通形态：体系认证 3 项→2 分 + 电子与智能化二级→0.5 = 2.5。"""
+    """测试2 c15 真科通形态（P2-2-C 分组语义）：体系 ①ISO9001 ②环境+职安
+    合一项 → 2 项 1 分（缺信息技术服务认证）+ 电子与智能化贰级 0.5 +
+    音视频壹级 1 = 2.5（人工 2.5）。"""
+    from app.engine.material_inventory import CertRecord, MaterialInventory
+    from app.engine.facts import BidFacts
+
+    rule = {
+        "code": "c15", "name": "投标人资质实力", "score_type": "count",
+        "max_score": "4",
+        "description": "（1）投标人具有ISO9001质量管理、环境管理及职业健康安全管理"
+                       "体系认证、信息技术服务认证两项得1分，三项得2分。"
+                       "（2）有效期内的电子与智能化工程专业承包贰级得0.5分，"
+                       "壹级得1分；具有音视频集成工程能力证书贰级得0.5分，壹级得1分。",
+        "params": {"field": "certificates"},
+    }
+    certs = [
+        CertRecord(name="质量管理体系认证证书", normalized="ISO9001", backing=None),
+        CertRecord(name="环境管理体系认证证书", normalized="ISO14001", backing=None),
+        CertRecord(name="职业健康安全管理体系认证证书", normalized="ISO45001", backing=None),
+        CertRecord(name="电子与智能化工程专业承包", normalized="电子与智能化",
+                   level="二级", backing=None),
+        CertRecord(name="音视频系统集成工程综合技术能力", normalized="音视频系统集成",
+                   level="一级", backing=None),
+    ]
+    inventory = MaterialInventory(
+        bidder_id=1, pages=[], full_text="", facts=BidFacts(text=""),
+        certs=certs, cert_section_present=True,
+    )
+    plan = build_objective_plan(rule)
+    assert plan is not None and plan.kind == "cert_level_sum"
+    result = score_objective(rule, inventory)
+    assert result is not None
+    assert result.score == Decimal("2.50")
+
+
+def test_cert_level_sum_system_grouped_not_flat():
+    """P2-2-C：体系档按细则分组计数——三张体系证书（9001+14001+45001）是
+    2 个计数项（环境+职安合一项）→1 分，不是 flat 3 张→2 分（过给 +1）。"""
     from app.engine.material_inventory import CertRecord, MaterialInventory
     from app.engine.facts import BidFacts
 
@@ -576,11 +613,18 @@ def test_two_group_certification_and_qualification_levels():
         bidder_id=1, pages=[], full_text="", facts=BidFacts(text=""),
         certs=certs, cert_section_present=True,
     )
-    plan = build_objective_plan(rule)
-    assert plan is not None and plan.kind == "cert_level_sum"
     result = score_objective(rule, inventory)
-    assert result is not None
-    assert result.score == Decimal("2.50")
+    assert result.score == Decimal("1.50")  # 体系 2 项→1 分 + 0.5
+
+    # 三项齐全（加信息技术服务认证）→ 2 分
+    certs.append(CertRecord(name="信息技术服务管理体系认证", normalized="ITSERVICE",
+                            backing=None))
+    inventory2 = MaterialInventory(
+        bidder_id=1, pages=[], full_text="", facts=BidFacts(text=""),
+        certs=certs, cert_section_present=True,
+    )
+    result2 = score_objective(rule, inventory2)
+    assert result2.score == Decimal("2.50")  # 体系 3 项→2 分 + 0.5
 
 
 # ---- P2-4（2026-12-07 执行方案 §2.2）金额档边界/单位校验 --------------------

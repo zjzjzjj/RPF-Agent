@@ -1738,16 +1738,28 @@ def _cert_level_sum_score(criterion: dict, inventory: MaterialInventory) -> Fast
     # 与（2）资质等级分**合并**计，旧实现只算（2）致科通/安保/速腾各 −1~−2。
     tier_note = ""
     if re.search(r"两项得\s*1\s*分[^。；]{0,14}三项得", text):
-        iso_families = ("ISO9001", "ISO14001", "ISO45001", "ISO20000")
+        # P2-2-C：按细则原文的**分组**判定——「ISO9001 质量管理、环境管理及
+        # 职业健康安全管理体系认证、信息技术服务认证 两项得 1 分，三项得 2 分」
+        # 是 3 个计数项（①ISO9001 质量管理 ②环境+职安合一项 ③信息技术服务
+        # 认证），不是 flat ISO 张数（科通 p38-40 三张体系证书=2 项→1 分，
+        # 人工 2.5 实证；flat 3 张→2 分过给 +1）。
         # 2026-12-05 用户口径：材料存在即计分；backing None（扫描/未绑定）也计入，
         # 只有确认无复印件（False）才排除。
-        seen = {normalize_cert(c.name) for c in inventory.certs
-                if normalize_cert(c.name) in iso_families and c.backing is not False}
-        if len(seen) >= 3:
+        keys = {normalize_cert(c.name) for c in inventory.certs
+                if normalize_cert(c.name) and c.backing is not False}
+        grouped = 0
+        if any(k in keys for k in ("ISO9001", "质量管理体系")):
+            grouped += 1
+        if any(k in keys for k in ("ISO14001", "ISO45001", "环境管理体系",
+                                   "职业健康安全管理体系", "GBT24001", "GBT45001")):
+            grouped += 1
+        if any(("ITSERVICE" in k or "ISO20000" in k or "信息技术服务" in k) for k in keys):
+            grouped += 1
+        if grouped >= 3:
             scores["体系认证（三体系+信息技术服务）"] = Decimal(2)
-        elif len(seen) == 2:
+        elif grouped >= 2:
             scores["体系认证（三体系+信息技术服务）"] = Decimal(1)
-        tier_note = f"（体系认证 {len(seen)} 项）"
+        tier_note = f"（体系认证 {grouped} 项）"
     score = min(maximum, sum(scores.values(), Decimal(0)))
     score = _cap(score, criterion)
     detail = (
