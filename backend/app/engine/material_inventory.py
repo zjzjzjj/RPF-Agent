@@ -543,8 +543,14 @@ _RE_LEVEL_TOKEN = r"[壹贰叁肆一二三四]级|一级|二级|三级"
 _RE_QUALIFICATION_CERT = re.compile(
     r"(电子与智能(?:化)?(?:工|巟)程专业承包)[^。\n]{0,12}?(" + _RE_LEVEL_TOKEN + r")"
 )
+# P2-2-A：无等级词的等级族标题（速腾 p75「7.2 电子与智能化工程专业承包资质
+# 证书」——等级在扫描图上）按家族登记、等级留空；评分语义由档位层处理。
+_RE_QUALIFICATION_FAMILY = re.compile(r"电子与智能(?:化)?(?:工|巟)程专业承包")
+_RE_AV_FAMILY = re.compile(
+    r"(?:音视频|音响)(?:系统)?集成(?:工|巟)程|专业音响(?:工|巟)程设计施(?:工|巟)")
 _RE_AV_INTEGRATION_CERT = re.compile(
-    r"((?:音视频|音响)(?:系统)?集成(?:工|巟)程(?:综合技术)?能力|音视频集成工程|专业音响(?:工|巟)程设计施工(?:一体化)?能力)"
+    r"((?:音视频|音响)(?:系统)?集成(?:工|巟)程(?:综合技术)?(?:能力)?|"
+    r"专业音响(?:工|巟)程设计施(?:工|巟)(?:一体化)?(?:能力)?)"
     r"[^。\n]{0,30}?(" + _RE_LEVEL_TOKEN + r")"
 )
 _RE_ISO_TOKEN = re.compile(
@@ -886,6 +892,22 @@ def _level_from(token: str) -> str | None:
     return mapping.get(raw, raw or None)
 
 
+def _split_compound_system_cert(text: str) -> str:
+    """P2-2-A（2026-12-07）：并列合并体系词拆分（速腾 p64 形态）——
+    「环境管理及职业健康安全管理体系」「质量管理、环境管理及职业健康安全
+    管理体系」「信息技术服务、信息安全管理体系」按共享后缀拆成独立族登记
+    （与 _CERT_ZH_MAP/normalize_cert 词表一致），只增不减。
+    """
+    out = str(text or "")
+    out = out.replace("环境管理及职业健康安全管理体系",
+                      "环境管理体系 职业健康安全管理体系")
+    out = out.replace("质量管理、环境管理体系",
+                      "质量管理体系 环境管理体系")
+    out = out.replace("信息技术服务、信息安全管理体系",
+                      "信息技术服务管理体系 信息安全管理体系")
+    return out
+
+
 def _certs_from_pages(pages: list[dict]) -> list[CertRecord]:
     records: list[CertRecord] = []
     seen: set[tuple[str, str | None]] = set()
@@ -922,27 +944,50 @@ def _certs_from_pages(pages: list[dict]) -> list[CertRecord]:
         # 安全管理体系认证证」标题 + 证书扫描图（无文字层）——标题即投标人的
         # 明确出示（宽口径：描述即给分）。只认短页上的编号小节标题；要求句
         # （"投标人应提供ISO9001认证证书"）与索引/评审表不在此列。
+        # P2-2-A：标题形态判据独立于 cert_context——等级族家族兜底两分支共用
+        # （速腾 p75「…资质证书」短页因含「资质证书」落入全文分支）。
+        heading_like = (len(text.strip()) < 400 and not re.search(
+            r"应|须|提供|不得|要求|评分|评审|【", text))
         if not cert_context:
             head_names = []
-            if len(text.strip()) < 400 and not re.search(
-                    r"应|须|提供|不得|要求|评分|评审|【", text):
+            if heading_like:
+                # P2-2-A：候选行两种形态——编号小节标题（「2.7.4 XXX资质证书」，
+                # 分隔符可省）与无编号证书行（速腾 p64「信息技术服务、信息安全
+                # 管理体系认证」续行）。真正的白名单是下方家族正则，行只作候选；
+                # 要求句反例仍被上方禁词拦住。
+                head_line = re.compile(
+                    r"^(?:\s*\d+(?:\.\d+)*\s*[、.．]?\s+)?"
+                    r"([^\n。；]{2,60}?(?:认证证?[书]?|资质证?[书]?|证书))\s*[；;]?\s*$")
                 for line in text.splitlines()[:6]:
-                    hm = re.match(
-                        r"^\s*\d+(?:\.\d+)*\s*[、.．]\s*"
-                        r"([^\n。；]{2,40}?(?:认证证[书]?|资质证[书]?))\s*$",
-                        line.strip(),
-                    )
+                    hm = head_line.match(line.strip())
                     if hm:
                         head_names.append(hm.group(1))
             if not head_names:
                 continue
             for hname in head_names:
+                hname = _split_compound_system_cert(hname)
                 for match in _RE_SYSTEM_CERT.finditer(hname):
                     add(match.group(1), number, None, None)
                 for match in _RE_ISO_TOKEN.finditer(hname):
                     raw = match.group(0)
                     if raw and "9000" not in re.sub(r"\D", "", raw):
                         add(raw, number, None, None)
+                # P2-2-A：等级族（电子与智能化承包/音视频集成）与体系/ISO 同权
+                # 登记——科通 p42/p44、速腾 p75 形态（标题式等级证书页）。
+                qual_matches = list(_RE_QUALIFICATION_CERT.finditer(hname))
+                for match in qual_matches:
+                    add(match.group(1).strip(), number, _level_from(match.group(2)), None)
+                if not qual_matches:
+                    fam = _RE_QUALIFICATION_FAMILY.search(hname)
+                    if fam:
+                        add(fam.group(0).strip(), number, None, None)
+                av_matches = list(_RE_AV_INTEGRATION_CERT.finditer(hname))
+                for match in av_matches:
+                    add(match.group(1).strip(), number, _level_from(match.group(2)), None)
+                if not av_matches:
+                    fam = _RE_AV_FAMILY.search(hname)
+                    if fam:
+                        add(fam.group(0).strip(), number, None, None)
                 if re.search(r"CMMI|CSMM|能力成熟度", hname, re.I):
                     add("CMMI", number, None, None)
             continue
@@ -950,15 +995,28 @@ def _certs_from_pages(pages: list[dict]) -> list[CertRecord]:
         valid_match = _RE_VALID_TO.search(text)
         if valid_match:
             valid = f"{valid_match.group(1)}-{int(valid_match.group(2)):02d}-{int(valid_match.group(3)):02d}"
-        for match in _RE_QUALIFICATION_CERT.finditer(text):
+        qual_matches = list(_RE_QUALIFICATION_CERT.finditer(text))
+        for match in qual_matches:
             add(match.group(1).strip(), number, _level_from(match.group(2)), valid)
-        for match in _RE_AV_INTEGRATION_CERT.finditer(text):
+        av_matches = list(_RE_AV_INTEGRATION_CERT.finditer(text))
+        for match in av_matches:
             add(match.group(1).strip(), number, _level_from(match.group(2)), valid)
+        # P2-2-A：标题形态短页上的无等级家族（等级在扫描图上）——家族登记、
+        # 等级留空；要求句/长页不走此兜底（heading_like 闸）。
+        if heading_like:
+            if not qual_matches:
+                fam = _RE_QUALIFICATION_FAMILY.search(text)
+                if fam:
+                    add(fam.group(0).strip(), number, None, valid)
+            if not av_matches:
+                fam = _RE_AV_FAMILY.search(text)
+                if fam:
+                    add(fam.group(0).strip(), number, None, valid)
         for match in _RE_ISO_TOKEN.finditer(text):
             raw = match.group(0)
             if raw and "9000" not in re.sub(r"\D", "", raw):
                 add(raw, number, None, valid)
-        for match in _RE_SYSTEM_CERT.finditer(text):
+        for match in _RE_SYSTEM_CERT.finditer(_split_compound_system_cert(text)):
             add(match.group(1), number, None, valid)
         if re.search(r"CMMI|CSMM|能力成熟度", text, re.I):
             add("CMMI", number, None, valid)

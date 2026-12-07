@@ -242,3 +242,64 @@ def test_requirement_line_is_not_heading_cert():
          "text": "5.3、投标人应提供职业健康安全管理体系认证证"},
     ])
     assert not any((c.normalized or c.name) == "ISO45001" for c in certs)
+
+
+# ---- P2-2-A（2026-12-07 执行方案 §2.2）标题式证书页抽取放宽 ---------------
+
+def test_heading_level_cert_pages_register_qual_and_av():
+    """科通 p42/p44 形态：等级族（电子与智能化承包/音视频集成）标题式登记，
+    与体系/ISO 同权；无等级词的行不登记（家族正则是白名单）。"""
+    certs = _certs_from_pages([
+        {"page_no": 42, "source": "text",
+         "text": "《投标文件》\n2.7.4 电子与智能化巟程专业承包贰级资质证书\n42"},
+        {"page_no": 44, "source": "text",
+         "text": "《投标文件》\n2.7.5 音视频系统集成巟程综合技术能力壹级证书\n44"},
+        {"page_no": 45, "source": "text",
+         "text": "《投标文件》\n2.7.6 专业音响巟程设计施巟一体化壹级证书\n45"},
+    ])
+    names = {(c.normalized or c.name, c.level) for c in certs}
+    assert any("电子与智能化" in n for n, _ in names), names
+    assert any("音视频" in n for n, _ in names), names
+    assert any("音响" in n for n, _ in names), names
+    levels = {lv for _, lv in names}
+    # _level_from 归一：壹级→一级、贰级→二级
+    assert {"一级", "二级"} <= levels, levels
+
+
+def test_compound_system_cert_split():
+    """速腾 p64 形态：并列合并词拆成独立族（14001/45001/20000/27001 不漏）。"""
+    certs = _certs_from_pages([
+        {"page_no": 64, "source": "text",
+         "text": "《商务技术文件》\n（7）投标人相关资质文件\n"
+                 "7.1 ISO9001 质量管理、环境管理及职业健康安全管理体系认证；\n"
+                 "信息技术服务、信息安全管理体系认证\n21 浙江速腾电子有限公司"},
+    ])
+    norms = {(c.normalized or c.name) for c in certs}
+    assert "ISO9001" in norms, norms          # ISO token
+    assert "ISO14001" in norms, norms         # 环境管理体系（拆分）
+    assert "ISO45001" in norms, norms         # 职业健康安全管理体系（拆分）
+    assert "ISO20000" in norms or "ITSERVICE" in norms, norms  # 信息技术服务管理体系
+    assert "ISO27001" in norms, norms         # 信息安全管理体系
+
+
+def test_heading_qual_family_without_level_registers():
+    """速腾 p75 形态：等级词在扫描图上，标题无等级——家族仍登记（level=None）。"""
+    certs = _certs_from_pages([
+        {"page_no": 75, "source": "text",
+         "text": ("2025-2028 年度多媒体系统维保服务项目--商务技术文件\n"
+                 "（7）投标人相关资质文件\n"
+                 "7.2 电子与智能化工程专业承包资质证书\n"
+                 "32 浙江速腾电子有限公司")},
+    ])
+    hits = [c for c in certs if "电子与智能化" in (c.normalized or c.name)]
+    assert hits, [(c.name, c.level) for c in certs]
+    assert hits[0].level is None
+
+
+def test_heading_cert_extraction_does_not_register_vague_names():
+    """白名单边界：泛词行（获奖证书等）不进家族正则 → 不登记。"""
+    certs = _certs_from_pages([
+        {"page_no": 9, "source": "text",
+         "text": "《投标文件》\n3.1 获奖证书\n9"},
+    ])
+    assert certs == []
