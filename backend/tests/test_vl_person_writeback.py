@@ -115,6 +115,74 @@ def test_switch_off_disables_writeback(monkeypatch) -> None:
     assert out.persons[0].certs == []
 
 
+# ---- P1-2 社保三态 -------------------------------------------------------
+
+def _social_fact(name, observation, months, *, page=9):  # noqa: ANN001
+    fact = {
+        "kind": "person", "name": name, "social_security_months": months,
+        "evidence": [{"document_id": 1, "page_no": page, "observation": observation}],
+    }
+    return fact
+
+
+def test_social_months_ge_6_sets_true() -> None:
+    inv = _inv([PersonRecord(name="张三")])
+    out = merge_vl_facts(inv, [
+        _social_fact("张三", "第9页：张三202401至202412累计缴费12个月", 12),
+    ])
+    person = out.persons[0]
+    assert person.social_months == 12
+    assert person.social_security is True
+
+
+def test_social_months_below_6_keeps_flag_none() -> None:
+    """P1-2：months<6 只记事实月份，flag 不置 True（防 verified_social 被低月骗过）。"""
+    inv = _inv([PersonRecord(name="张三")])
+    out = merge_vl_facts(inv, [
+        _social_fact("张三", "第9页：张三202401至202403累计缴费3个月", 3),
+    ])
+    person = out.persons[0]
+    assert person.social_months == 3
+    assert person.social_security is None
+
+
+def test_social_requires_name_and_keyword_in_observation() -> None:
+    """观察校验锁死：缺姓名或缺社保字样 → months 丢弃（不落库）。"""
+    inv = _inv([PersonRecord(name="张三")])
+    out = merge_vl_facts(inv, [
+        _social_fact("张三", "第9页：某人202401至202412累计缴费12个月", 12),
+    ])
+    assert out.persons[0].social_months is None
+    out2 = merge_vl_facts(_inv([PersonRecord(name="张三")]), [
+        _social_fact("张三", "第9页：张三在职证明，累计工龄12个月", 12),
+    ])
+    assert out2.persons[0].social_months is None
+
+
+def test_existing_true_not_downgraded_by_low_months() -> None:
+    """只升不降：已有 True（单位汇总页）不得被 VL 低月 months 降级。"""
+    inv = _inv([PersonRecord(name="张三", social_security=True)])
+    out = merge_vl_facts(inv, [
+        _social_fact("张三", "第9页：张三202401至202403累计缴费3个月", 3),
+    ])
+    person = out.persons[0]
+    assert person.social_security is True
+    assert person.social_months is None  # 低月不覆盖，months 优先级会降级 True
+
+
+def test_register_months_not_overwritten_by_vl() -> None:
+    """注册表算出的 social_months_from_register 不被 VL 覆盖。"""
+    inv = _inv([PersonRecord(name="张三", social_months=10,
+                             social_months_from_register=True,
+                             social_security=True)])
+    out = merge_vl_facts(inv, [
+        _social_fact("张三", "第9页：张三202401至202412累计缴费12个月", 12),
+    ])
+    person = out.persons[0]
+    assert person.social_months == 10
+    assert person.social_security is True
+
+
 # ---- 只升不降 / 派生副本 -------------------------------------------------
 
 def test_existing_table_source_not_overwritten() -> None:

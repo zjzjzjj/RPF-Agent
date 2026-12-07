@@ -377,7 +377,9 @@ def _merge_person(persons: list[PersonRecord], fact: dict, ev_pages: list[int]) 
             name=name, role=role, title=str(fact.get("person_title") or "").strip(),
             years=years,
             experience_pages=list(ev_pages), pages=list(ev_pages), social_months=months,
-            social_security=True if months is not None else None,
+            # P1-2：≥6 个月才算「近六月在缴」（与 _person_social_state 对齐）；
+            # months<6 只记事实月份、flag 留 None，避免 verified_social 被低月骗过。
+            social_security=True if (months is not None and months >= 6) else None,
         )
         persons.append(target)
         _writeback_person_certs(target, fact, name)
@@ -391,8 +393,12 @@ def _merge_person(persons: list[PersonRecord], fact: dict, ev_pages: list[int]) 
         target.years_source = target.years_source or "vl"
     if (months is not None and not target.social_months_from_register
             and (target.social_months is None or months > target.social_months)):
-        target.social_months = months
-        target.social_security = True
+        # P1-2 只升不降：已有 True（如单位汇总页）不得被低月 months 覆盖——
+        # _person_social_state 的 months 优先级会把 True 降成 False。
+        if months >= 6 or target.social_security is not True:
+            target.social_months = months
+            if months >= 6:
+                target.social_security = True
     for p in ev_pages:
         if p not in target.pages:
             target.pages.append(p)
