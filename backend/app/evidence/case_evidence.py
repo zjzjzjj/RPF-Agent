@@ -607,8 +607,22 @@ def parse_case_table(
                             key=len,
                             default="",
                         )
-                    # 续行合并：无名称，或无序号且名称短 → 并入上一行
-                    if rows_out and (not name or (not seq and len(name) < 10)):
+                    # 续行合并：无名称，或无序号且名称短 → 并入上一行。
+                    # P2-1（2026-12-07 执行方案）：跨页/软换行续行（无序号且
+                    # 金额格空）一律并回——旧门槛 len<10 漏掉长续行名，产生
+                    # amount=None 幻影行，下游按最高档 fallback 计分（恒朴
+                    # p68-69「造平台运维服 务项目」实证）。仅在明确表头
+                    # （名称+金额列齐）下启用；无表头/短名分支保持原样。
+                    wide_merge = False
+                    if rows_out and header_cols:
+                        from app import config as _config
+                        wide_merge = (
+                            header_cols.get("name") is not None
+                            and header_cols.get("amount") is not None
+                            and _config.case_table_cont_merge_enabled()
+                        )
+                    if rows_out and (not name or (not seq and (len(name) < 10
+                            or (wide_merge and not amount_raw)))):
                         prev = rows_out[-1]
                         if name and len(prev.name) < 200:
                             prev.name = (prev.name + name)[:200]

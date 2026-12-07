@@ -286,11 +286,13 @@ def test_link_case_blocks_searches_after_table() -> None:
 # ---------------------------------------------------------------------------
 # 业绩表路径（阶段3a 2026-10-30）：表头变体 + 多起点重试
 # ---------------------------------------------------------------------------
-def _make_table_pdf(path, specs):
+def _make_table_pdf(path, specs, col_widths=None):
     """合成 PDF（真实 PyMuPDF find_tables 路径）：specs=[(kind, payload)]。
 
     kind='text' → payload 为页文本；kind='table' → payload=(header, data_rows)，
     画线表格 + china-s 内置中文字体（helv 无 CJK 字形，2026-10-30 实测）。
+    col_widths：逐列宽度（默认 120 均分）——长名列需加宽，否则 insert_textbox
+    溢出不绘制（P2-1 跨页续行夹具实证）。
     """
     import pymupdf
 
@@ -302,13 +304,16 @@ def _make_table_pdf(path, specs):
                 page.insert_text((50, 50), payload, fontname="china-s")
                 continue
             header, data = payload
-            col_w, row_h = 120, 36  # 4 列 520pt < A4 宽 595，防末列被页边裁掉
+            row_h = 36
+            widths = list(col_widths) if col_widths else [120] * len(header)
             for r, row in enumerate([header] + data):
+                x = 40
                 for c, cell in enumerate(row):
                     rect = pymupdf.Rect(
-                        40 + c * col_w, 40 + r * row_h,
-                        40 + (c + 1) * col_w, 40 + (r + 1) * row_h,
+                        x, 40 + r * row_h,
+                        x + widths[c], 40 + (r + 1) * row_h,
                     )
+                    x += widths[c]
                     page.draw_rect(rect, color=(0, 0, 0), width=0.5)
                     page.insert_textbox(rect, cell, fontsize=10, fontname="china-s")
         doc.save(str(path))
@@ -344,6 +349,79 @@ def test_parse_case_table_header_variant_zhongbiao_amount(tmp_path) -> None:
     assert rows_b[0].name == "甲项目"
     assert rows_b[0].amount_yuan == Decimal("1600000")
     assert rows_b[0].sign_date == "2024-01-01"
+
+
+def test_cross_page_continuation_merges_no_phantom(tmp_path) -> None:
+    """P2-1：跨页断行续行（无序号、金额格空、长名）并回主行——治 amount=None
+    幻影行被最高档 fallback 计分（恒朴 p68-69「造平台运维服 务项目」实证）。"""
+    p1_rows = [
+        ["1", "甲项目", "160万元", "2024年1月1日"],
+        ["2", "2025年度杭州卷烟厂智慧制", "148.4万元", "2025年3月1日"],
+    ]
+    p2_rows = [
+        ["", "造平台运维服 务项目", "", ""],
+        ["3", "丙项目", "90万元", "2024年6月1日"],
+    ]
+    pdf = _make_table_pdf(tmp_path / "twopage.pdf", [
+        ("table", (["序号", "项目名称", "合同金额", "合同签订时间"], p1_rows)),
+        ("table", (["序号", "项目名称", "合同金额", "合同签订时间"], p2_rows)),
+    ], col_widths=[40, 300, 90, 100])
+    rows = parse_case_table(pdf, 1, 2, 4)
+    assert len(rows) == 3
+    assert all(r.amount_yuan is not None for r in rows), rows  # 无幻影行
+    merged = [r for r in rows if "智慧制" in r.name][0]
+    assert "造平台" in merged.name
+    assert merged.amount_yuan == Decimal("1484000")
+    assert rows[-1].name == "丙项目"
+
+
+def test_continuation_merge_never_takes_seq_or_amount_rows(tmp_path) -> None:
+    """反向锚：有序号或有金额格的行是独立案例，绝不并入上一行。"""
+    rows_in = [
+        ["1", "甲项目", "160万元", "2024年1月1日"],
+        ["2", "有序号乙项目这是独立案例名称", "", "2024年2月2日"],
+        ["", "有金额丙项目这是独立案例名称", "80万元", ""],
+    ]
+    pdf = _make_table_pdf(tmp_path / "rows.pdf", [
+        ("table", (["序号", "项目名称", "合同金额", "合同签订时间"], rows_in)),
+    ], col_widths=[40, 300, 90, 100])
+    rows = parse_case_table(pdf, 1, 1, 4)
+    names = [r.name for r in rows]
+    assert "有序号乙项目这是独立案例名称" in names
+    assert "有金额丙项目这是独立案例名称" in names
+    assert len(rows) == 3
+
+
+def test_no_header_table_is_not_guessed(tmp_path) -> None:
+    """护栏边界：无明确表头（三元组不全）的表整表不猜——宽合并只在
+    header_cols 明确（名称+金额列词全命中）时启用，无表头路径保持原样。"""
+    rows_in = [
+        ["1", "甲项目", "备注一"],
+        ["", "乙项目这是一条很长的独立名称", "备注二"],
+    ]
+    pdf = _make_table_pdf(tmp_path / "noheader.pdf", [
+        ("table", (["序号", "名称", "备注"], rows_in)),
+    ], col_widths=[40, 320, 140])
+    rows = parse_case_table(pdf, 1, 1, 4)
+    assert rows == []  # 表头三元组不全 → 不猜测（旧语义不变）
+
+
+def test_wide_merge_switch_off_reverts(tmp_path, monkeypatch) -> None:
+    """回退开关：BID_EVAL_CASE_TABLE_CONT_MERGE=0 退回旧门槛（幻影行保留）。"""
+    monkeypatch.setenv("BID_EVAL_CASE_TABLE_CONT_MERGE", "0")
+    p1_rows = [
+        ["2", "2025年度杭州卷烟厂智慧制", "148.4万元", "2025年3月1日"],
+    ]
+    p2_rows = [
+        ["", "造平台运维服 务项目", "", ""],
+    ]
+    pdf = _make_table_pdf(tmp_path / "off.pdf", [
+        ("table", (["序号", "项目名称", "合同金额", "合同签订时间"], p1_rows)),
+        ("table", (["序号", "项目名称", "合同金额", "合同签订时间"], p2_rows)),
+    ], col_widths=[40, 300, 90, 100])
+    rows = parse_case_table(pdf, 1, 2, 4)
+    assert len(rows) == 2  # 旧门槛：续行不并（len==10 不小于 10）
+    assert any(r.amount_yuan is None for r in rows)
 
 
 # ---------------------------------------------------------------------------

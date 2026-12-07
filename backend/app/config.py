@@ -989,6 +989,18 @@ def vl_facts_enabled() -> bool:
     )
 
 
+def case_table_cont_merge_enabled() -> bool:
+    """P2-1（2026-12-07 执行方案）：业绩宽表跨页/软换行续行合并（宽条件）。
+
+    开（默认）：有明确表头（名称+金额列）时，「无序号且金额格空」的长名行
+    一律并回上一行（治 amount=None 幻影行被最高档 fallback 计分）。
+    关（置 0）：退回旧门槛（仅 len(name)<10 并入）。
+    """
+    return os.environ.get("BID_EVAL_CASE_TABLE_CONT_MERGE", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
 def vl_person_cert_writeback_enabled() -> bool:
     """P1-1（2026-12-07 执行方案）：VL 人员证书写回 PersonRecord.certs。
 
