@@ -805,6 +805,11 @@ def cert_evidence_present(pages: list[tuple[str, str]]) -> tuple[bool, str]:
 
 # 复印件页特征（证书名/编号之外的背书指纹）
 _RE_CERT_COPY_FP = re.compile(r"复印件|证书编号|发证|有效期|认证日期|颁证")
+# P2-2-A/B 共用：证书标题行（「2.7.4 XXX资质证书」小节标题/短证书行，分隔符
+# 可省、行尾证书族后缀、容忍收尾标点）——标题式认证页的形态判据。
+RE_CERT_HEAD_LINE = re.compile(
+    r"^(?:\s*\d+(?:\.\d+)*\s*[、.．]?\s+)?"
+    r"([^\n。；]{2,60}?(?:认证证?[书]?|资质证?[书]?|证书))\s*[；;]?\s*$")
 
 
 def _cert_match_patterns(cert_name: str) -> list:
@@ -863,6 +868,12 @@ def find_cert_copy_pages(
             out.append(("low", idx))
         elif _RE_CERT_COPY_FP.search(t) or src in ("ocr", "ocr_img"):
             out.append(("copy", idx))
+        elif any(RE_CERT_HEAD_LINE.match(ln.strip()) for ln in t.splitlines()[:6]):
+            # P2-2-B：标题式认证页（小节标题+扫描图）不是「声称行」——标题即
+            # 出示，与 _certs_from_pages 标题分支同判据；落 low（backing=None），
+            # 不再被「claim+全文可读→False」（德勤防线）误杀。清单声称行
+            # （「证书清单表：…（声称）」）不匹配标题行正则 → 维持 claim。
+            out.append(("low", idx))
         else:
             out.append(("claim", idx))
     return out

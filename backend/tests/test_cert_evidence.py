@@ -220,6 +220,19 @@ def test_cert_backing_per_cert_claim_only_readable_false() -> None:
     assert fb[normalize_cert("云平台运维培训证书")] is False
 
 
+def test_cert_backing_heading_page_is_not_claim() -> None:
+    """P2-2-B：标题式认证页（小节标题+扫描图）不是声称行——backing=None，
+    不再被「claim+全文可读→False」误杀（科通 p38/速腾 p64 形态）。"""
+    from app.engine.objective import classify_cert_backing, normalize_cert
+
+    pages = [
+        ("text", "《投标文件》\n2.7.1 质量管理体系认证证书\n38"),
+        ("text", "扫描复印件页面图像内容无文字层"),
+    ]
+    fb = classify_cert_backing(_facts_with_certs("质量管理体系认证证书"), pages, None)
+    assert fb[normalize_cert("质量管理体系认证证书")] is None
+
+
 def test_cert_backing_per_cert_low_hit_none() -> None:
     """命中候选页但低证据（扫描图看不清）→ None（德勤式：不可读不许满额，
     同时不误杀——计入+疑问）。"""

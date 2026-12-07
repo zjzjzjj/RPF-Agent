@@ -23,7 +23,7 @@ from decimal import Decimal
 from typing import Any
 
 from app.engine.facts import BidFacts, extract_bid_facts
-from app.engine.objective import normalize_cert
+from app.engine.objective import RE_CERT_HEAD_LINE, normalize_cert
 
 
 @dataclass
@@ -954,12 +954,10 @@ def _certs_from_pages(pages: list[dict]) -> list[CertRecord]:
                 # P2-2-A：候选行两种形态——编号小节标题（「2.7.4 XXX资质证书」，
                 # 分隔符可省）与无编号证书行（速腾 p64「信息技术服务、信息安全
                 # 管理体系认证」续行）。真正的白名单是下方家族正则，行只作候选；
-                # 要求句反例仍被上方禁词拦住。
-                head_line = re.compile(
-                    r"^(?:\s*\d+(?:\.\d+)*\s*[、.．]?\s+)?"
-                    r"([^\n。；]{2,60}?(?:认证证?[书]?|资质证?[书]?|证书))\s*[；;]?\s*$")
+                # 要求句反例仍被上方禁词拦住。（正则与 objective.RE_CERT_HEAD_LINE
+                # 同源，P2-2-B 的标题页判据共用。）
                 for line in text.splitlines()[:6]:
-                    hm = head_line.match(line.strip())
+                    hm = RE_CERT_HEAD_LINE.match(line.strip())
                     if hm:
                         head_names.append(hm.group(1))
             if not head_names:
