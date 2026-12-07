@@ -229,6 +229,104 @@ def test_register_months_not_overwritten_by_vl() -> None:
     assert person.social_security is True
 
 
+# ---- P1-4 人员证明旗标 → 合同侧 -------------------------------------------
+
+def _contract_inv():  # noqa: ANN201
+    from app.engine.material_inventory import ContractRecord
+    from decimal import Decimal
+    rec = ContractRecord(name="某运维项目", amount_yuan=Decimal("1000000"),
+                         pages=[1], person_names=["张三"])
+    return _inv_contracts([rec])
+
+
+def _inv_contracts(contracts):  # noqa: ANN001
+    return MaterialInventory(
+        bidder_id=1, pages=[], full_text="", facts=BidFacts(text=""),
+        contracts=contracts,
+    )
+
+
+def test_person_proof_flags_propagate_to_contract() -> None:
+    """has_work_proof 等旗标 → 所在合同 person_states/person_proofs（P1-4）。"""
+    out = merge_vl_facts(_contract_inv(), [{
+        "kind": "person", "name": "张三", "has_work_proof": True,
+        "has_experience_proof": True,
+        "evidence": [{"document_id": 1, "page_no": 9,
+                      "observation": "第9页：张三的业绩证明，合同金额100万"}],
+    }])
+    rec = out.contracts[0]
+    assert rec.person_states["work_proof"] is True
+    assert rec.person_states["experience_proof"] is True
+    assert rec.person_proofs["张三"]["work_proof"] is True
+
+
+def test_person_proof_requires_name_in_observation() -> None:
+    """护栏①：观察里没有姓名 → 不传播。"""
+    out = merge_vl_facts(_contract_inv(), [{
+        "kind": "person", "name": "张三", "has_work_proof": True,
+        "evidence": [{"document_id": 1, "page_no": 9,
+                      "observation": "第9页：某人员的业绩证明"}],
+    }])
+    rec = out.contracts[0]
+    assert "work_proof" not in rec.person_states
+    assert rec.person_proofs == {}
+
+
+def test_person_proof_only_attaches_to_named_contract() -> None:
+    """护栏④：只挂 person_names 已含该人的合同，不建新记录。"""
+    from app.engine.material_inventory import ContractRecord
+    from decimal import Decimal
+    other = ContractRecord(name="另一项目", amount_yuan=Decimal("500000"),
+                           pages=[2], person_names=["李四"])
+    out = merge_vl_facts(_inv_contracts([other]), [{
+        "kind": "person", "name": "张三", "has_work_proof": True,
+        "evidence": [{"document_id": 1, "page_no": 9,
+                      "observation": "第9页：张三的业绩证明"}],
+    }])
+    assert len(out.contracts) == 1  # 不建新记录
+    assert out.contracts[0].person_proofs == {}
+
+
+def test_person_proof_never_writes_false() -> None:
+    """护栏②：只写 True 不写 False（只升不降）。"""
+    from app.engine.material_inventory import ContractRecord
+    from decimal import Decimal
+    rec = ContractRecord(name="某运维项目", amount_yuan=Decimal("1000000"),
+                         pages=[1], person_names=["张三"],
+                         person_states={"work_proof": False})
+    out = merge_vl_facts(_inv_contracts([rec]), [{
+        "kind": "person", "name": "张三",
+        "evidence": [{"document_id": 1, "page_no": 9,
+                      "observation": "第9页：张三的材料"}],  # 无任何旗标
+    }])
+    assert out.contracts[0].person_states["work_proof"] is False  # 不被改写
+    # 有旗标时翻 True（VL 图上确认，翻案语义）
+    out2 = merge_vl_facts(_inv_contracts([ContractRecord(
+        name="某运维项目", amount_yuan=Decimal("1000000"), pages=[1],
+        person_names=["张三"], person_states={"work_proof": False})]), [{
+        "kind": "person", "name": "张三", "has_work_proof": True,
+        "evidence": [{"document_id": 1, "page_no": 9,
+                      "observation": "第9页：张三的业绩证明"}],
+    }])
+    assert out2.contracts[0].person_states["work_proof"] is True
+
+
+def test_owner_proof_requires_owner_words() -> None:
+    """护栏③：owner_proof 须观察含业主证明字样。"""
+    out = merge_vl_facts(_contract_inv(), [{
+        "kind": "person", "name": "张三", "has_owner_proof": True,
+        "evidence": [{"document_id": 1, "page_no": 9,
+                      "observation": "第9页：张三参与本项目的证明"}],
+    }])
+    assert "owner_proof" not in out.contracts[0].person_proofs.get("张三", {})
+    out2 = merge_vl_facts(_contract_inv(), [{
+        "kind": "person", "name": "张三", "has_owner_proof": True,
+        "evidence": [{"document_id": 1, "page_no": 9,
+                      "observation": "第9页：业主证明载明张三参与"}],
+    }])
+    assert out2.contracts[0].person_proofs["张三"]["owner_proof"] is True
+
+
 # ---- 只升不降 / 派生副本 -------------------------------------------------
 
 def test_existing_table_source_not_overwritten() -> None:

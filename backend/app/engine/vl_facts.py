@@ -340,6 +340,39 @@ def _writeback_person_certs(target: PersonRecord, fact: dict, name: str) -> None
             _attach_cert(target, cert, f"vl:p{int(page)}")
 
 
+def _propagate_person_proofs(contracts: list[ContractRecord], fact: dict) -> None:
+    """P1-4（2026-12-07 执行方案）：kind=person 事实的证明旗标 → 所在合同。
+
+    旧路径只有 kind=contract 事实（带 person_names）才写 person_states/
+    person_proofs；kind=person 事实（扫描页逐人报旗标）整体被丢弃，而
+    _rescore_person_cases 只从 ContractRecord 读——VL 翻案进不了人员重算。
+    护栏：①姓名必须出现在观察文本（与 _merge_contract name_proofs 同口径）；
+    ②只写 True 不写 False（只升不降，VL True 即翻案）；③owner_proof 须
+    观察含业主证明字样；④只挂 person_names 已含该人的合同，不建新记录。
+    """
+    name = str(fact.get("name") or "").strip()
+    if not name:
+        return
+    observed = " ".join(str(ref.get("observation") or "") for ref in fact.get("evidence") or [])
+    if _norm_name(name) not in _norm_name(observed):
+        return
+    flags = {key: True for source, key in _PERSON_STATE_MAP if fact.get(source) is True}
+    if (fact.get("has_owner_proof") is True
+            and any(word in observed for word in ("业主证明", "用户证明", "业主出具"))):
+        flags["owner_proof"] = True
+    if not flags:
+        return
+    key = _norm_name(name)
+    state_keys = {state_key for _, state_key in _PERSON_STATE_MAP}
+    for rec in contracts:
+        if not any(_norm_name(n) == key for n in rec.person_names or []):
+            continue
+        rec.person_proofs.setdefault(key, {}).update(flags)
+        for flag_key in flags:
+            if flag_key in state_keys:
+                rec.person_states[flag_key] = True
+
+
 def _merge_person(persons: list[PersonRecord], fact: dict, ev_pages: list[int]) -> None:
     name = str(fact.get("name") or "").strip()
     if not name:
@@ -460,6 +493,7 @@ def merge_vl_facts(inventory: MaterialInventory,
             observations_of_queries.extend(_merge_certificate_observations(certs, fact))
         elif kind == "person":
             _merge_person(persons, fact, ev_pages)
+            _propagate_person_proofs(contracts, fact)
     for name, families, numbers, document_id in observations_of_queries:
         numbered = {normalize_cert(cert.name) for cert in certs
                     if cert.backing is True and _cert_number_key(cert.certificate_number) in {_cert_number_key(n) for n in numbers}
