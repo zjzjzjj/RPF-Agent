@@ -25,7 +25,7 @@ OUT_DIR = WORK / "_gap"
 # bands（仅主观、细则明示分档处）：区间 [lo,hi]，落间隙归较低档；无 bands 只查 Δ。
 MAPPING = {
     1: {
-        "project": "PRJ-20261204-PYYW",
+        "project": "PRJ-20261205-DX2C",
         "cells": [
             {"code": "c11", "kind": "objective", "manual": ["投标人业绩"]},
             {"code": "c12", "kind": "objective", "manual": ["投标人认证及资质情况"]},
@@ -41,7 +41,7 @@ MAPPING = {
         ],
     },
     3: {
-        "project": "PRJ-20261205-534P",
+        "project": "PRJ-20261205-07EI",
         "cells": [
             {"code": "c20", "kind": "objective", "manual": ["投标人自2022年1月1日"]},
             {"code": "c21", "kind": "objective", "manual": ["投标人具有有效期内的ISO9001"]},
@@ -62,30 +62,33 @@ MAPPING = {
         ],
     },
     4: {
-        "project": "PRJ-20261205-0TBG",
+        "project": "PRJ-20261030-1KJP",
+        # 2026-12-07：12-05 项目（PRJ-20261205-0TBG）已随重导入换代删除，现存
+        # 1KJP 挂包 39——同名条款、不同编号（v1 包 c40-c61 体系）。码表重映射
+        # 以条款名为准（ITSS/ISO/云平台/业绩/驻厂…逐一对上）。
         "cells": [
-            {"code": "c14", "kind": "objective", "manual": ["投标人综合实力（ITSS"]},
-            {"code": "c15", "kind": "objective", "manual": ["投标人综合实力（ISO"]},
-            {"code": "c16", "kind": "objective", "manual": ["投标人综合实力（云平台"]},
-            {"code": "c17", "kind": "objective", "manual": ["投标人业绩"]},
-            {"code": "c24", "kind": "objective", "manual": ["维护服务机构的运维团队及人员配置情况（项目负责人）"]},
-            {"code": "c27", "kind": "objective", "manual": ["维护服务机构的运维团队及人员配置情况（驻厂运维人员）"]},
-            {"code": "c31", "kind": "price", "manual_price": True},
-            {"code": "c18", "kind": "subjective", "manual": ["需求理解"]},
-            {"code": "c19", "kind": "subjective", "manual": ["系统维护服务方案（运维管理理论"]},
-            {"code": "c20", "kind": "subjective", "manual": ["系统维护服务方案（业务场景"]},
-            {"code": "c21", "kind": "subjective", "manual": ["系统维护服务方案（数据上云"]},
-            {"code": "c22", "kind": "subjective", "manual": ["系统维护服务方案（故障处理"]},
-            {"code": "c23", "kind": "subjective", "manual": ["系统维护服务方案（服务计划"]},
-            {"code": "c25", "kind": "subjective", "manual": ["维护服务机构的运维团队及人员配置情况（项目技术负责人）"]},
-            {"code": "c26", "kind": "subjective", "manual": ["维护服务机构的运维团队及人员配置情况（驻厂负责人）"]},
-            {"code": "c28", "kind": "subjective", "manual": ["维护服务机构的运维团队及人员配置情况（远程运维技术支撑团队）"]},
-            {"code": "c29", "kind": "subjective", "manual": ["质量保障措施"]},
-            {"code": "c30", "kind": "subjective", "manual": ["服务承诺"]},
+            {"code": "c40", "kind": "objective", "manual": ["投标人综合实力（ITSS"]},
+            {"code": "c41", "kind": "objective", "manual": ["投标人综合实力（ISO"]},
+            {"code": "c42", "kind": "objective", "manual": ["投标人综合实力（云平台"]},
+            {"code": "c43", "kind": "objective", "manual": ["投标人业绩"]},
+            {"code": "c54", "kind": "objective", "manual": ["维护服务机构的运维团队及人员配置情况（项目负责人）"]},
+            {"code": "c57", "kind": "objective", "manual": ["维护服务机构的运维团队及人员配置情况（驻厂运维人员）"]},
+            {"code": "c61", "kind": "price", "manual_price": True},
+            {"code": "c48", "kind": "subjective", "manual": ["需求理解"]},
+            {"code": "c49", "kind": "subjective", "manual": ["系统维护服务方案（运维管理理论"]},
+            {"code": "c50", "kind": "subjective", "manual": ["系统维护服务方案（业务场景"]},
+            {"code": "c51", "kind": "subjective", "manual": ["系统维护服务方案（数据上云"]},
+            {"code": "c52", "kind": "subjective", "manual": ["系统维护服务方案（故障处理"]},
+            {"code": "c53", "kind": "subjective", "manual": ["系统维护服务方案（服务计划"]},
+            {"code": "c55", "kind": "subjective", "manual": ["维护服务机构的运维团队及人员配置情况（项目技术负责人）"]},
+            {"code": "c56", "kind": "subjective", "manual": ["维护服务机构的运维团队及人员配置情况（驻厂负责人）"]},
+            {"code": "c58", "kind": "subjective", "manual": ["维护服务机构的运维团队及人员配置情况（远程运维技术支撑团队）"]},
+            {"code": "c59", "kind": "subjective", "manual": ["质量保障措施"]},
+            {"code": "c60", "kind": "subjective", "manual": ["服务承诺"]},
         ],
     },
     2: {
-        "project": "PRJ-20261204-2N2H",
+        "project": "PRJ-20261205-TKYF",
         "cells": [
             {"code": "c15", "kind": "objective", "manual": ["投标人资质实力：（1）", "投标人资质实力：（2）"]},
             {"code": "c16", "kind": "objective", "manual": ["投标人业绩实力："]},
