@@ -115,6 +115,52 @@ def test_switch_off_disables_writeback(monkeypatch) -> None:
     assert out.persons[0].certs == []
 
 
+# ---- P1-3 年限 N+ 年形态 -------------------------------------------------
+
+def test_years_n_plus_form_parsed() -> None:
+    """「10+年」「10＋年」取 N 下界（旧正则整串解析失败 → None）。"""
+    for raw, expect in (("10+年", 10), ("10＋年", 10), ("8年以上", 8),
+                        ("十余年", 10), ("12年", 12)):
+        out = merge_vl_facts(_inv([PersonRecord(name="张三")]), [{
+            "kind": "person", "name": "张三", "person_years": raw,
+            "evidence": [{"document_id": 1, "page_no": 1,
+                          "observation": f"张三 {raw}工作经验"}],
+        }])
+        assert out.persons[0].years is not None, raw
+        assert float(out.persons[0].years) == expect, raw
+
+
+def test_years_garbage_stays_none() -> None:
+    out = merge_vl_facts(_inv([PersonRecord(name="张三")]), [{
+        "kind": "person", "name": "张三", "person_years": "长期",
+        "evidence": [{"document_id": 1, "page_no": 1,
+                      "observation": "张三 长期从事运维工作"}],
+    }])
+    assert out.persons[0].years is None
+
+
+def test_years_requires_name_in_observation() -> None:
+    """P1-3 护栏：观察里没有该姓名 → 年限不落（防跨页错挂）。"""
+    out = merge_vl_facts(_inv([PersonRecord(name="张三")]), [{
+        "kind": "person", "name": "张三", "person_years": "10+年",
+        "evidence": [{"document_id": 1, "page_no": 1,
+                      "observation": "某人员 10+年工作经验"}],
+    }])
+    assert out.persons[0].years is None
+
+
+def test_new_person_years_source_marked_vl() -> None:
+    """新建人员的 years_source 溯源 vl（旧路径漏设为空串）。"""
+    out = merge_vl_facts(_inv(), [{
+        "kind": "person", "name": "李四", "person_years": "8+年",
+        "evidence": [{"document_id": 1, "page_no": 1,
+                      "observation": "李四 8+年工作经验"}],
+    }])
+    person = out.persons[0]
+    assert float(person.years) == 8
+    assert person.years_source == "vl"
+
+
 # ---- P1-2 社保三态 -------------------------------------------------------
 
 def _social_fact(name, observation, months, *, page=9):  # noqa: ANN001

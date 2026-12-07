@@ -360,22 +360,38 @@ def _merge_person(persons: list[PersonRecord], fact: dict, ev_pages: list[int]) 
             text = str(raw)
             if re.search(r"十[余多]?年|十余年", text):
                 return Decimal("10")
-            match = re.search(r"([0-9]{1,2})\s*年", text)
+            # P1-3：「10+年」「10＋年」（N+ 年形态）取 N 下界——旧正则要求
+            # 数字后紧跟「年」，加号形态整串落 Decimal 又因「+」解析失败 → None。
+            match = re.search(r"([0-9]{1,2})\s*[+＋]?\s*年", text)
             if match:
                 return Decimal(match.group(1))
             return Decimal(text.replace("年", "").strip())
         except (InvalidOperation, ValueError):
             return None
 
-    years = _years(fact.get("person_years"))
-    if years is None and re.search(r"十[余多]?年|十余年|1[0-9]\s*年",
-                                    _norm_name(observed)):
+    # P1-3 护栏（执行方案 §2.1）：姓名 + 年份文字必须同一观察文本——
+    # 防 VL 把别页/别人的年限、或细则里的年限挂到此人（夸大年限可翻 0 分格）。
+    years_raw = fact.get("person_years")
+    name_in_obs = _norm_name(name) in _norm_name(observed)
+    years_rejected = False
+    years = _years(years_raw) if name_in_obs else None
+    if years is not None and years_raw:
+        raw_text = str(years_raw).strip()
+        year_token = str(int(years))
+        if not (raw_text in observed
+                or re.search(rf"{re.escape(year_token)}\s*\+?\s*年", observed)
+                or (year_token == "10" and re.search(r"十[余多]?年", observed))):
+            years = None  # 年份文字不在观察里 → 不采信
+            years_rejected = True  # 且不得落进观察兜底再赋值
+    if (years is None and not years_rejected and name_in_obs
+            and re.search(r"十[余多]?年|十余年|1[0-9]\s*年", _norm_name(observed))):
         years = Decimal("10")
     target = next((p for p in persons if _norm_name(p.name) == _norm_name(name)), None)
     if target is None:
         target = PersonRecord(
             name=name, role=role, title=str(fact.get("person_title") or "").strip(),
             years=years,
+            years_source="vl" if years is not None else "",
             experience_pages=list(ev_pages), pages=list(ev_pages), social_months=months,
             # P1-2：≥6 个月才算「近六月在缴」（与 _person_social_state 对齐）；
             # months<6 只记事实月份、flag 留 None，避免 verified_social 被低月骗过。

@@ -133,7 +133,10 @@ def test_merge_cert_and_screenshot_flag() -> None:
         {"kind": "certificate", "name": "ISO9001 质量管理体系认证证书",
          "evidence": [{"document_id": 1, "page_no": 32, "observation": "ISO9001 证书原件扫描"}]},
         {"kind": "person", "name": "张三", "person_years": "6",
-         "evidence": [{"document_id": 1, "page_no": 40, "observation": "简历"}]},
+         # P1-3 护栏：姓名+年份文字须同一观察（旧夹具 observation="简历"
+         # 两者皆无，属护栏要拦的形态）。
+         "evidence": [{"document_id": 1, "page_no": 40,
+                       "observation": "张三的简历，载明6年工作经验"}]},
     ])
     assert any((c.normalized or "") == "ISO9001" for c in out.certs), out.certs
     assert out.cert_section_present is True
