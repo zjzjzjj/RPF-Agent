@@ -18,9 +18,11 @@ import re
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 
+from app import config
 from app.engine.material_inventory import (
-    CertRecord, ContractRecord, MaterialInventory, PersonRecord, certificate_families,
-    certificate_numbers, platform_query_details,
+    CertRecord, ContractRecord, MaterialInventory, PersonRecord, _attach_cert,
+    _person_certs, certificate_families, certificate_numbers,
+    platform_query_details,
 )
 from app.engine.objective import normalize_cert
 
@@ -290,6 +292,54 @@ def _merge_certificate_observations(certs: list[CertRecord], fact: dict) -> list
     return queries
 
 
+_NEG_BEFORE_CERT = re.compile(
+    r"(?:未见|未提供|未附|缺少|没有|无)[^，。；;]{0,8}", re.IGNORECASE)
+_NEG_AFTER_CERT = re.compile(
+    r"(?:未见|缺失|未提供|未附)", re.IGNORECASE)
+
+
+def _cert_negated(observation: str, cert: str) -> bool:
+    """观察语境否定该证书（「未见PMP证书」「PMP证书未见」）→ 不写回。
+
+    否定词与证书之间不得跨标点——「未见发票，持有PMP」不误伤。
+    """
+    esc = re.escape(cert)
+    if re.search(rf"(?:未见|未提供|未附|缺少|没有|无)[^，。；;]{{0,8}}{esc}",
+                 observation, re.IGNORECASE):
+        return True
+    return bool(re.search(rf"{esc}[^，。；;]{{0,8}}(?:未见|缺失|未提供|未附)",
+                          observation, re.IGNORECASE))
+
+
+def _writeback_person_certs(target: PersonRecord, fact: dict, name: str) -> None:
+    """P1-1（2026-12-07 执行方案）：VL 人员证书写回 PersonRecord.certs。
+
+    触发：kind=person 事实 has_cert_proof=true（false 已在 sanitize 归一 None）。
+    护栏（执行方案 §2.1）：
+    ① 证书名过 _CERT_TOKENS 白名单（_person_certs，与表格解析同词表）；
+    ② 姓名 + 证书必须出现在**同一条**页级观察（同页，防跨页拼接）；
+    ③ 观察含否定语境（未见/无/未提供…）不写；
+    ④ BID_EVAL_VL_PERSON_CERT_WRITEBACK=0 一键关闭。
+    cert_proofs 来源记 vl:p<页>（与 cert_index/declaration 同格式），只升不降
+    （_attach_cert 内 setdefault，已有的表格来源不被覆盖）。
+    """
+    if fact.get("has_cert_proof") is not True:
+        return
+    if not config.vl_person_cert_writeback_enabled():
+        return
+    for ref in fact.get("evidence") or []:
+        page = ref.get("page_no")
+        if page is None:
+            continue
+        observation = str(ref.get("observation") or "")
+        if _norm_name(name) not in _norm_name(observation):
+            continue  # 护栏②：姓名必须与证书同页
+        for cert in _person_certs(observation):
+            if _cert_negated(observation, cert):
+                continue  # 护栏③
+            _attach_cert(target, cert, f"vl:p{int(page)}")
+
+
 def _merge_person(persons: list[PersonRecord], fact: dict, ev_pages: list[int]) -> None:
     name = str(fact.get("name") or "").strip()
     if not name:
@@ -323,12 +373,14 @@ def _merge_person(persons: list[PersonRecord], fact: dict, ev_pages: list[int]) 
         years = Decimal("10")
     target = next((p for p in persons if _norm_name(p.name) == _norm_name(name)), None)
     if target is None:
-        persons.append(PersonRecord(
+        target = PersonRecord(
             name=name, role=role, title=str(fact.get("person_title") or "").strip(),
             years=years,
             experience_pages=list(ev_pages), pages=list(ev_pages), social_months=months,
             social_security=True if months is not None else None,
-        ))
+        )
+        persons.append(target)
+        _writeback_person_certs(target, fact, name)
         return
     if not target.title and fact.get("person_title"):
         target.title = str(fact["person_title"]).strip()
@@ -346,6 +398,7 @@ def _merge_person(persons: list[PersonRecord], fact: dict, ev_pages: list[int]) 
             target.pages.append(p)
         if p not in target.experience_pages:
             target.experience_pages.append(p)
+    _writeback_person_certs(target, fact, name)
 
 
 def merge_vl_facts(inventory: MaterialInventory,
@@ -365,6 +418,9 @@ def merge_vl_facts(inventory: MaterialInventory,
         p, pages=list(p.pages or []), certs=list(p.certs or []),
         experience_pages=list(p.experience_pages or []),
         project_rows=[dict(row) for row in (getattr(p, "project_rows", None) or [])],
+        # P1-1（2026-12-07）：cert_proofs 是 dict，不复制会与共享缓存同引用——
+        # VL 证书写回（_attach_cert）会直接改到缓存 inventory，越权采信。
+        cert_proofs=dict(p.cert_proofs or {}),
     ) for p in inventory.persons]
     cert_section_present = inventory.cert_section_present
     # Main contract pages establish identity and total before detached proof

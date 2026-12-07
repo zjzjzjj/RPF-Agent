@@ -989,6 +989,18 @@ def vl_facts_enabled() -> bool:
     )
 
 
+def vl_person_cert_writeback_enabled() -> bool:
+    """P1-1（2026-12-07 执行方案）：VL 人员证书写回 PersonRecord.certs。
+
+    开（默认）：kind=person 且 has_cert_proof=true 且同页观察含姓名+白名单
+    证书名 → 只升不降写入 certs（cert_proofs 来源 vl:<页>）。
+    关（置 0）：不写回——回滚开关，见 docs/执行方案-20261207.md §4。
+    """
+    return os.environ.get("BID_EVAL_VL_PERSON_CERT_WRITEBACK", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
 def vl_fallback_max_per_cell() -> int:
     """每格 VL 调用次数上限（默认 3，2026-11-30 恢复链视觉优先后 2→3：
     c58/c59 类案例格候选页 16+，一次 8 图需 2-3 次才覆盖）。"""
