@@ -271,8 +271,11 @@ def build_objective_plan(criterion: dict) -> ObjectivePlan | None:
 # ---------------------------------------------------------------------------
 _RE_AMOUNT_RANGE_CLAUSE = re.compile(
     r"(\d+(?:\.\d+)?)\s*万\s*元?\s*(?:≤|<=|＜=|<)\s*合同(?:金额|价款)?\s*"
-    r"(?:＜|<|≤|<=|不超过|以下)\s*(\d+(?:\.\d+)?)\s*万"
+    r"(不超过|以下|<=|＜=|≤|＜|<)\s*(\d+(?:\.\d+)?)\s*万"
 )
+# 上界含等（P2-4）：「≤/不超过/以下」含本数（民法典「以上以下含本数」口径），
+# 「＜/＜」不含——细则原文为准，不推断。
+_RE_AMOUNT_HI_INCLUSIVE = ("不超过", "以下", "<=", "＜=", "≤")
 _RE_AMOUNT_GE_CLAUSE = re.compile(
     r"合同(?:金额|价款)?\s*(≥|>=|不低于|不少于|达到|超过?)\s*"
     r"(\d+(?:\.\d+)?)\s*万"
@@ -304,12 +307,17 @@ def _amount_bands_from_clauses(text: str) -> list[dict[str, Any]]:
         range_m = _RE_AMOUNT_RANGE_CLAUSE.search(clause)
         if range_m:
             lo = Decimal(range_m.group(1)) * 10_000
-            hi = Decimal(range_m.group(2)) * 10_000
+            hi_marker = str(range_m.group(2) or "")
+            hi = Decimal(range_m.group(3)) * 10_000
             if hi <= lo:
                 continue
             raw.append({
                 "min_amount_yuan": str(lo), "max_amount_yuan": str(hi),
-                "min_inclusive": True, "max_inclusive": False, "per_item": per,
+                "min_inclusive": True,
+                # P2-4：上界符号按细则原文——「≤/不超过/以下」含本数，
+                # 「＜」不含（c17 复合「≥100万」形态不受影响）。
+                "max_inclusive": hi_marker in _RE_AMOUNT_HI_INCLUSIVE,
+                "per_item": per,
             })
             continue
         ge_m = _RE_AMOUNT_GE_CLAUSE.search(clause)
@@ -376,11 +384,45 @@ def _amount_tiers(text: str) -> list[dict[str, Any]]:
         high = Decimal(second.group(1)) * 10_000
         high_per = second.group(2)
         if high > low:
+            # P2-4：「超Y万」不含本数（min_inclusive=False）时上一档须含门槛，
+            # 否则 Y 万整点落空（与主路径 _amount_bands_from_clauses 封顶同口径）。
             return [
-                {"min_amount_yuan": str(low), "max_amount_yuan": str(high), "per_item": low_per},
-                {"min_amount_yuan": str(high), "per_item": high_per},
+                {"min_amount_yuan": str(low), "max_amount_yuan": str(high),
+                 "max_inclusive": True, "per_item": low_per},
+                {"min_amount_yuan": str(high), "min_inclusive": False, "per_item": high_per},
             ]
     return [{"min_amount_yuan": str(low), "per_item": low_per}]
+
+
+def _magnitude_guard_min() -> Decimal:
+    """R47 同源量级阈值（price_limit._MAGNITUDE_GUARD_MIN）——单一事实源，
+    防两处硬编码漂移（P2-4）。"""
+    from app.engine.price_limit import _MAGNITUDE_GUARD_MIN
+
+    return _MAGNITUDE_GUARD_MIN
+
+
+def _ensure_yuan_amount(amount: Decimal | None, tiers: list[dict[str, Any]]) -> Decimal | None:
+    """P2-4（2026-12-07）：万元值被当元的量级自愈（双闸，镜像 R47 量级护栏）。
+
+    只在 ①0<amount<10_000（price_limit._MAGNITUDE_GUARD_MIN 同源阈值，真实
+    业绩额低于 1 万元不合理——疑似「94.976（万元）」错位成「94.976（元）」）
+    且 ②×10000 后落进档位量级（floor_min ≤ healed ≤ floor_min×100）时换算；
+    任一闸不过即原样返回（真小额不误抬）。修复为换算+留痕（amount_corrected），
+    不是静默 0 分。
+    """
+    if amount is None or not tiers:
+        return amount
+    try:
+        floor_min = Decimal(str((tiers[0] or {}).get("min_amount_yuan") or 0))
+    except (InvalidOperation, TypeError, ValueError):
+        return amount
+    if floor_min <= 0 or not (Decimal(0) < amount < _magnitude_guard_min()):
+        return amount
+    healed = amount * 10_000
+    if floor_min <= healed <= floor_min * 100:
+        return healed
+    return amount
 
 
 def _contract_rate(tiers: list[dict[str, Any]], amount: Decimal) -> Decimal:
@@ -704,6 +746,12 @@ def _score_contracts(criterion: dict, inventory: MaterialInventory) -> FastPathR
             except Exception:  # noqa: BLE001
                 pass
         amount = record.amount_yuan
+        # P2-4：万元值被当元的量级自愈（双闸）——修复+留痕，不静默 0 分。
+        healed_amount = _ensure_yuan_amount(amount, tiers)
+        if healed_amount is not amount:
+            amount = healed_amount
+            record.amount_yuan = healed_amount
+            record.amount_corrected = True
         fallback_rate = None
         if amount is None:
             # 宽口径 R1（2026-12-01）：金额未载明但案例有记录（名称/来源）→

@@ -581,3 +581,52 @@ def test_two_group_certification_and_qualification_levels():
     result = score_objective(rule, inventory)
     assert result is not None
     assert result.score == Decimal("2.50")
+
+
+# ---- P2-4（2026-12-07 执行方案 §2.2）金额档边界/单位校验 --------------------
+
+def test_amount_bands_upper_inclusive_marker():
+    """上界含等语义：「≤100万」1000000 落低档；「＜100万」1000000 落高档。"""
+    text_le = (
+        "50万元≤合同金额≤100万元的运维案例，每个得0.5分；"
+        "合同金额超过100万元的运维案例，每个得1分。"
+    )
+    tiers = _amount_tiers(text_le)
+    assert _contract_rate(tiers, Decimal("1000000")) == Decimal("0.5")  # ≤含本数
+
+    text_lt = (
+        "50万元≤合同金额＜100万元的运维案例，每个得0.5分；"
+        "合同金额≥100万元的运维案例，每个得1分。"
+    )
+    tiers2 = _amount_tiers(text_lt)
+    assert _contract_rate(tiers2, Decimal("1000000")) == Decimal("1")  # ＜不含
+
+
+def test_ensure_yuan_amount_heals_wan_values():
+    """万元错位自愈（双闸）：94.976（万当元）→ 949760；真值/真小额不误抬。"""
+    from app.engine.objective_fastpath import _ensure_yuan_amount
+
+    tiers = [{"min_amount_yuan": "500000", "per_item": "0.5"},
+             {"min_amount_yuan": "1000000", "per_item": "1"}]
+    # ① 万值当元 → 自愈进档
+    assert _ensure_yuan_amount(Decimal("94.976"), tiers) == Decimal("949760")
+    # ② 真值（≥1万）不动
+    assert _ensure_yuan_amount(Decimal("949760"), tiers) == Decimal("949760")
+    # ③ 真小额（×10000 仍落档位量级外）不误抬
+    assert _ensure_yuan_amount(Decimal("5"), tiers) == Decimal("5")
+    # ④ 空值/无档不抬
+    assert _ensure_yuan_amount(None, tiers) is None
+    assert _ensure_yuan_amount(Decimal("94.976"), []) == Decimal("94.976")
+
+
+def test_fallback_tier_gt_boundary_inclusive_cap():
+    """回退解析器「超Y万」不含本数、上一档封顶含门槛——100万整落低档。"""
+    from app.engine.objective_fastpath import _amount_tiers
+
+    # 分号把金额与得分切开 → 主路径解析不出、走旧 tier 正则回退
+    text = "合同金额50万元以上;每个得2分;合同金额超100万元;每个得3分"
+    tiers = _amount_tiers(text)
+    assert len(tiers) == 2
+    assert _contract_rate(tiers, Decimal("999999")) == Decimal("2")
+    assert _contract_rate(tiers, Decimal("1000000")) == Decimal("2")   # 「超」不含 → 低档封顶
+    assert _contract_rate(tiers, Decimal("1000001")) == Decimal("3")
