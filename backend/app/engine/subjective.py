@@ -255,23 +255,39 @@ def effective_levels(criterion: dict) -> list[dict]:
 _RE_TIER_CLAUSE = re.compile(
     r"([^；;。]+?)[（(]\s*得\s*(\d+(?:\.\d+)?)(?:\s*[-–—]\s*(\d+(?:\.\d+)?))?\s*分\s*[）)]"
 )
+# E3（run262 c25 实证）：裸分句档位「…且具备3 年及以上…，得2 分」无括注，
+# 逗号后「得N 分」成档；前置逗号把"每提供一个案例得1.5分"（计数语）挡在外。
+_RE_TIER_CLAUSE_BARE = re.compile(
+    r"([^；;。]+?)[，,]\s*得\s*(\d+(?:\.\d+)?)(?:\s*[-–—]\s*(\d+(?:\.\d+)?))?\s*分(?![）)])"
+)
+# 计数/封顶语句不是档位（"每提供一个案例得1.5分，最高6分"）
+_RE_TIER_NOT = re.compile(r"每|最高|封顶")
 
 
 def tier_levels_from_text(description: str | None) -> list[dict]:
     """从细则描述文字生成档位锚（C2，run261 主观偏松对症）。
 
-    形态：判据句（得N 分）/（得X-Y 分）——细则自带的档位表；无此形态返回 []。
-    只读细则原文（判据句+括注分值），不含任何项目答案/人工数值。≥2 档才成表。"""
+    形态：判据句（得N 分）/（得X-Y 分）；E3 追加裸分句「…，得N 分」——细则
+    自带的档位表；无此形态返回 []。只读细则原文（判据句+分值），不含任何
+    项目答案/人工数值。≥2 档且分值互异才成表，计数/封顶语句不入表。"""
     rows: list[dict] = []
-    for m in _RE_TIER_CLAUSE.finditer(description or ""):
-        criteria = re.sub(r"\s+", "", m.group(1)).strip("；;。、,，")
-        lo = Decimal(m.group(2))
-        hi = Decimal(m.group(3)) if m.group(3) else lo
-        if lo > hi:
-            lo, hi = hi, lo
-        rows.append({"label": criteria[:16] or f"{lo}-{hi}分档",
-                     "min": str(lo), "max": str(hi), "criteria": criteria[-40:]})
-    if len(rows) < 2:
+    seen: set[tuple[str, Decimal, Decimal]] = set()
+    for regex in (_RE_TIER_CLAUSE, _RE_TIER_CLAUSE_BARE):
+        for m in regex.finditer(description or ""):
+            criteria = re.sub(r"\s+", "", m.group(1)).strip("；;。、,，")
+            if not criteria or _RE_TIER_NOT.search(criteria):
+                continue
+            lo = Decimal(m.group(2))
+            hi = Decimal(m.group(3)) if m.group(3) else lo
+            if lo > hi:
+                lo, hi = hi, lo
+            key = (criteria, lo, hi)
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append({"label": criteria[:16] or f"{lo}-{hi}分档",
+                         "min": str(lo), "max": str(hi), "criteria": criteria[-40:]})
+    if len(rows) < 2 or len({lv["min"] for lv in rows}) < 2:
         return []
     rows.sort(key=lambda lv: Decimal(str(lv["min"])))
     return rows

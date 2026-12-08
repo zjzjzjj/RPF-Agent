@@ -252,6 +252,22 @@ def test_c2_tier_levels_from_rule_text():
     assert tier_levels_from_text("只有一档（得2 分）。") == []
 
 
+def test_e3_bare_tier_clauses_build_levels():
+    """E3：裸分句「…，得N 分」档位表（run262 c25 项目技术负责人实证）。
+
+    只读细则原文；计数语（"每提供一个案例得1.5分"）不入表。"""
+    from app.engine.subjective import tier_levels_from_text
+
+    desc = ("项目技术负责人具有软考高级证书，且具备1 年及以上信息系统项目实施经验，得1 分；"
+            "项目技术负责人具有软考高级证书，且具备3 年及以上信息系统项目实施经验，得2 分；"
+            "项目技术负责人具有软考高级证书，且具备5 年及以上信息系统项目实施经验，得3 分。")
+    levels = tier_levels_from_text(desc)
+    assert [lv["min"] for lv in levels] == ["1", "2", "3"]
+    assert "3 年及以上" in levels[1]["criteria"] or "3年及以上" in levels[1]["criteria"]
+    # 计数语不入表（无逗号前置 + 每字护栏）
+    assert tier_levels_from_text("每提供一个案例得1.5分，最高6分。") == []
+
+
 def test_c2_effective_levels_prefers_frozen_then_text():
     from app.engine.subjective import effective_levels
 
