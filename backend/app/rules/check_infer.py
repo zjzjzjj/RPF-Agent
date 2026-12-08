@@ -306,9 +306,14 @@ def _clean_checklist_keywords(raw: str) -> list[str]:
     return out
 
 
-def _checklist_name(seg: str, idx: int) -> str:
-    """子项名：子项首个分句（去空白、剥尾部"的/各"，≤24 字）；无可用名时以序号兜底。"""
-    head = re.split(r"[，,。；;：:]|得\s*\d", seg, maxsplit=1)[0]
+def _checklist_name(seg: str, idx: int, clauses: int = 1) -> str:
+    """子项名：子项首个分句（去空白、剥尾部"的/各"，≤24 字）；无可用名时以序号兜底。
+
+    C1（run261 c19 实证）：同名开头子项（"系统维护服务方案，能结合…"×2）用
+    clauses=2 取前两个分句消歧——旧实现首分句重名直接判 None 退回整项判读。
+    """
+    parts = re.split(r"[，,。；;：:]|得\s*\d", seg)
+    head = "".join(parts[:clauses]) if clauses > 1 else parts[0]
     head = re.sub(r"\s+", "", head)
     head = re.sub(r"的各$|各$|的$", "", head).strip()
     return head[:24] or f"第{idx}项"
@@ -336,6 +341,10 @@ def checklist_subitems(text: str) -> list[tuple[str, Decimal]] | None:
                 return None
             cap = max(scores)
         name = _checklist_name(seg, idx)
+        if name in names:
+            # 同名开头子项：取前两个分句消歧（"系统维护服务方案，能结合先进运维
+            # 理论…"vs"系统维护服务方案，能结合项目实际需求…"，run261 c19）。
+            name = _checklist_name(seg, idx, clauses=2)
         if name in names:
             return None
         names.add(name)

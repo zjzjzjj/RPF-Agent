@@ -113,6 +113,37 @@ MAPPING = {
              "bands": [[0, 0], [1, 1], [2, 2]]},
         ],
     },
+    5: {
+        # 测试5（PRJ-20261207-WMAK 卷包系统维护，4 家）：现包 79 冻结码 c14-c31。
+        # 人工 24 行（5 专家均值，_对比工作 测试5.json manual.items）。
+        # kind：c14-c17/c24/c27/c30 客观（计数/档位/value_tier）；c30 服务承诺
+        # 是"4/5/6/7 小时→4/3/2/1 分，其他不得分"档位值，按客观逐格验收。
+        "project": "PRJ-20261207-WMAK",
+        "cells": [
+            {"code": "c14", "kind": "objective", "manual": ["投标人综合实力-ITSS信息技术服务标准符合性证书"]},
+            {"code": "c15", "kind": "objective", "manual": ["投标人综合实力-ISO管理体系认证"]},
+            {"code": "c16", "kind": "objective", "manual": ["投标人综合实力-云平台开发或运维经验"]},
+            {"code": "c17", "kind": "objective", "manual": ["投标人业绩"]},
+            {"code": "c18", "kind": "subjective", "manual": ["需求理解（1.重点难点梳理分析）", "需求理解（2.关键问题识别）"]},
+            {"code": "c19", "kind": "subjective", "manual": ["系统维护服务方案（1.先进运维理论与针对性）", "系统维护服务方案（2.招标人业务特性体现）"]},
+            {"code": "c20", "kind": "subjective", "manual": ["系统维护服务方案（业务场景与操作规范）", "系统维护服务方案（基础运维覆盖与日常报告）"]},
+            {"code": "c21", "kind": "subjective", "manual": ["系统维护服务方案（数据上云Link Edge优化）", "系统维护服务方案（OPC Server采集优化）"]},
+            {"code": "c22", "kind": "subjective", "manual": ["系统故障处理与健康检查方案（1.故障处理流程）", "系统故障处理与健康检查方案（2.差异化路径与复盘机制）", "系统故障处理与健康检查方案（3.系统健康检查方案）"]},
+            {"code": "c23", "kind": "subjective", "manual": ["运维服务计划与总结（1.服务计划与运维总结）", "运维服务计划与总结（2.运维经验总结）"]},
+            {"code": "c24", "kind": "objective", "manual": ["维护服务机构的运维团队及人员配置情况-项目负责人"]},
+            {"code": "c25", "kind": "subjective", "manual": ["维护服务机构的运维团队及人员配置情况-项目技术负责人"],
+             "bands": [[0, 0], [1, 1], [2, 2], [3, 3]]},
+            {"code": "c26", "kind": "subjective", "manual": ["维护服务机构的运维团队及人员配置情况-驻厂负责人"],
+             "bands": [[0, 0], [1, 1], [2, 2], [3, 3]]},
+            {"code": "c27", "kind": "objective", "manual": ["维护服务机构的运维团队及人员配置情况-驻厂运维人员"]},
+            {"code": "c28", "kind": "subjective", "manual": ["维护服务机构的运维团队及人员配置情况-远程运维技术支撑团队"],
+             "bands": [[0, 0], [1, 1]]},
+            {"code": "c29", "kind": "subjective", "manual": ["质量保障措施"],
+             "bands": [[0, 0], [0.5, 1.5], [2, 2]]},
+            {"code": "c30", "kind": "objective", "manual": ["服务承诺"]},
+            {"code": "c31", "kind": "price", "manual_price": True},
+        ],
+    },
 }
 
 SUBJ_TOL = 1.0

@@ -246,6 +246,37 @@ def level_for_score(levels: list[dict], score: Decimal) -> str | None:
     return None
 
 
+def effective_levels(criterion: dict) -> list[dict]:
+    """档位表统一入口：冻结包 levels 优先，缺省回退细则原文生成（C2）。"""
+    return criterion.get("levels") or tier_levels_from_text(criterion.get("description"))
+
+
+# 细则散文档位（"…（得2 分）；…（得0.5-1.5 分）；…（得0 分）"）：判据文本+括注分值。
+_RE_TIER_CLAUSE = re.compile(
+    r"([^；;。]+?)[（(]\s*得\s*(\d+(?:\.\d+)?)(?:\s*[-–—]\s*(\d+(?:\.\d+)?))?\s*分\s*[）)]"
+)
+
+
+def tier_levels_from_text(description: str | None) -> list[dict]:
+    """从细则描述文字生成档位锚（C2，run261 主观偏松对症）。
+
+    形态：判据句（得N 分）/（得X-Y 分）——细则自带的档位表；无此形态返回 []。
+    只读细则原文（判据句+括注分值），不含任何项目答案/人工数值。≥2 档才成表。"""
+    rows: list[dict] = []
+    for m in _RE_TIER_CLAUSE.finditer(description or ""):
+        criteria = re.sub(r"\s+", "", m.group(1)).strip("；;。、,，")
+        lo = Decimal(m.group(2))
+        hi = Decimal(m.group(3)) if m.group(3) else lo
+        if lo > hi:
+            lo, hi = hi, lo
+        rows.append({"label": criteria[:16] or f"{lo}-{hi}分档",
+                     "min": str(lo), "max": str(hi), "criteria": criteria[-40:]})
+    if len(rows) < 2:
+        return []
+    rows.sort(key=lambda lv: Decimal(str(lv["min"])))
+    return rows
+
+
 def levels_text(levels: list[dict]) -> str:
     lines = []
     for lv in levels:
@@ -280,6 +311,13 @@ def suggest_score(
     warnings: list[str] = []
     max_score = Decimal(str(criterion.get("max_score") or 0))
     levels = criterion.get("levels") or []
+    if not levels:
+        # C2（run261 主观偏松）：冻结包未带档位表时从细则描述文字生成档位锚
+        #（"…（得2 分）；…（得0.5-1.5 分）；…（得0 分）"形态）——档位表进
+        # prompt 后模型必须选档落位，杜绝整项印象分漂在 80-95% 满分带。
+        levels = tier_levels_from_text(criterion.get("description"))
+        if levels:
+            warnings.append("档位表由细则原文生成（冻结包未带档位）")
 
     truncated = bid_text
     if len(truncated) > MAX_BID_CHARS:

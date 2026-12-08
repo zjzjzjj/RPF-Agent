@@ -212,3 +212,50 @@ def test_test6_second_run_variants_meet_manual_tolerance(monkeypatch) -> None:
         errors = [abs(got - want) for got, want in zip(actual, expected)]
         assert max(errors) <= Decimal("0.50"), (code, actual, expected)
         assert sum(errors, Decimal(0)) / Decimal(len(errors)) <= Decimal("0.30"), (code, actual, expected)
+
+
+# --- C1/C2（run261 测试5）：同名子项消歧 + 细则档位锚 -----------------------
+
+def test_c1_checklist_same_prefix_items_disambiguated():
+    """C1：同名开头子项（"系统维护服务方案，能结合…"×2）取前两分句消歧。
+
+    run261 c19 实证：旧实现首分句重名判 None → 整项判读丢子项结构。"""
+    from app.rules.check_infer import checklist_subitems
+
+    desc = ("1.系统维护服务方案，能结合先进的运维管理理论与方法，方案有针对性(得2 分)；"
+            "一般(得0.5-1.5 分)；没有(得0 分)。"
+            "2.系统维护服务方案，能结合项目实际需求，精准体现业务特性(得2 分)；"
+            "一般(得0.5-1.5 分)；没有(得0 分)。")
+    items = checklist_subitems(desc)
+    assert items is not None
+    assert len(items) == 2
+    assert items[0][0] != items[1][0]
+
+
+def test_c2_tier_levels_from_rule_text():
+    """C2：细则散文档位（"…（得2 分）；…（得0.5-1.5 分）；…（得0 分）"）生成档位锚。
+
+    只读细则原文，无任何人工数值（no-fitting）。"""
+    from app.engine.subjective import tier_levels_from_text
+
+    desc = ("质量保障措施详细，人员按需精准配备（得2 分）；"
+            "质量保障措施不清晰，培训没有针对性（得0.5-1.5 分）；"
+            "无质量保障措施和运维人员培训计划（得0 分）。")
+    levels = tier_levels_from_text(desc)
+    assert len(levels) == 3
+    assert Decimal(str(levels[0]["min"])) == Decimal("0")
+    assert Decimal(str(levels[1]["min"])) == Decimal("0.5")
+    assert Decimal(str(levels[1]["max"])) == Decimal("1.5")
+    assert Decimal(str(levels[2]["min"])) == Decimal("2")
+    # 单档或无括注分值 → 空
+    assert tier_levels_from_text("无任何档位括注的描述") == []
+    assert tier_levels_from_text("只有一档（得2 分）。") == []
+
+
+def test_c2_effective_levels_prefers_frozen_then_text():
+    from app.engine.subjective import effective_levels
+
+    frozen = [{"label": "优", "min": 0, "max": 5, "criteria": "x"}]
+    assert effective_levels({"levels": frozen, "description": "（得1 分）（得2 分）"}) == frozen
+    derived = effective_levels({"description": "甲（得1 分）；乙（得2 分）。"})
+    assert len(derived) == 2
