@@ -539,6 +539,20 @@ def test_rule_quote_candidates_excluded() -> None:
     assert value == Decimal("7"), snippet
 
 
+def test_e2_rule_quote_with_interrupted_score_still_excluded() -> None:
+    """评标表列把档位句打断成「得 2   服务承诺   分」——「得+数字」即可判定
+    规则句，不要求紧跟「分」字（run262 德勤 p24 实证：6/7 小时档位句曾借
+    E2 拼窗后的完整语境压过真承诺 8 小时）。"""
+    text = (
+        "评分表：当系统发生驻厂人员不能解决的重大故障时，承诺远程服务团 队在 4 小时内"
+        "到达现场得 4   分,承诺 5 小时内到达现场得 3  分,承诺 6 小时内到达现场得 2   "
+        "服务承诺  分,承诺 7 小时内到达现场得 1  16  见投标文件  分，其他不得分。\n"
+        "现场支持服务响应时间从招标人正式提出现场支持服务要求时算起，提供8 小时内到达现场服务支持。"
+    )
+    value, snippet = _extract_response_hours(text, rule_text=_RULE_C30)
+    assert value == Decimal("8"), snippet
+
+
 def test_rule_subject_weighting_prefers_real_promise() -> None:
     """规则主语加权：真承诺（照抄细则主语"重大故障/远程服务团队"）压过
     一般服务条款（"节假日2小时内到达现场"）。"""
