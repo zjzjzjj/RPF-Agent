@@ -484,10 +484,20 @@ def _load_pages(bidder_id: int) -> tuple[list[dict], str, list[dict]]:
                                     "filename": doc.original_filename,
                                     "reason": reason})
 
+        seen_sha256: dict[str, int] = {}
         for doc in docs:
             if doc.parse_status not in ("parsed", "degraded", "ocr_required"):
                 _drop(doc, f"文件 {doc.id} 尚未成功解析")
                 continue
+            # A1（run261 成都 doc598/599 同哈希实证）：同一投标人重复上传同一
+            # 文件被当两册——恢复预算双耗、「等 N 页」虚增、送审重复。保留首份，
+            # 重复份跳过并留痕。开关 BID_EVAL_DOC_DEDUP_SHA=0 回退。
+            if config.doc_dedup_sha_enabled() and doc.sha256:
+                first = seen_sha256.get(doc.sha256)
+                if first is not None:
+                    _drop(doc, f"文件 {doc.id} 与文档 {first} 内容重复（同 sha256），已去重跳过")
+                    continue
+                seen_sha256[doc.sha256] = doc.id
             if doc.data_class == "confidential":
                 data_class = "confidential"
             elif doc.data_class == "redacted_sample" and data_class != "confidential":
@@ -1742,6 +1752,18 @@ def _material_recovery_pages(criterion: dict, pages: list[dict], fallback: dict,
     else:
         flood_refs.extend(scan_refs)
 
+    # A3（run261 成都 c24/c27 413 页实证）：索引指针窗口页（投标人自报
+    # 「<评分项>…见投标文件（X-Y）页」的材料位置）无条件入列且排在扫描洪流
+    # 之前——它们是该格第一因果页；整册扫描件关键词全失配时，这是唯一能
+    # 定位材料的零拟合信号（复用 auto_review._index_window_pages 指针换算）。
+    try:
+        from app.engine.auto_review import _index_window_pages
+
+        for page in _index_window_pages(criterion, pages, max_pages=16):
+            add((page.get("document_id"), page.get("page_no")))
+    except Exception:  # noqa: BLE001 - 指针解析失败不得拖垮恢复链
+        pass
+
     rule = "\n".join(str(criterion.get(key) or "") for key in
                      ("name", "description", "quote", "source_quote", "required_evidence"))
     params = criterion.get("params") or {}
@@ -2355,6 +2377,22 @@ def _subjective_quality_score(reasoning: str, evidence_count: int, raw_ratio: De
                    + Decimal("0.15") * evidence, Decimal(0)), Decimal(1))
 
 
+def _is_deterministic_row(row) -> bool:
+    """确定性引擎定格的行（含 R0 客观路由）不参与任何校准改写。
+
+    final_score 只有确定性引擎/人工确认/人工改分三处能写；校准层按
+    score_type 选行会把 R0 路由后的 value_tier 档值（score_type 仍是
+    subjective）当主观分横向校准 + 加 multi_project_bias，违反该不变式
+    （run261 c30 实证：档值 3.00 被改写成 3.42）。"""
+    raw = row.ai_raw_json or {}
+    if raw.get("deterministic_plan"):
+        return True
+    auto_review = raw.get("auto_review")
+    if isinstance(auto_review, dict) and auto_review.get("basis") == "deterministic":
+        return True
+    return False
+
+
 def calibrate_objective_scores(run_id: int) -> int:
     """按12项目形成的跨项目偏差修正客观分，限制在满分5%以内。"""
     if not config.multi_project_bias_enabled():
@@ -2370,6 +2408,8 @@ def calibrate_objective_scores(run_id: int) -> int:
         scale = Decimal(str(profile.get("category_name_bias_scale") or "0.35"))
         for row in rows:
             meta = row.ai_raw_json or {}
+            if _is_deterministic_row(row):
+                continue
             criterion = s.execute(select(Criterion).where(Criterion.id == row.criterion_id)).scalar_one_or_none()
             if criterion is None or row.final_score is None or not row.max_score:
                 continue
@@ -2420,6 +2460,8 @@ def calibrate_subjective_scores(run_id: int) -> int:
         criteria = {row.criterion_id: row for row in rows}
         grouped: dict[int, list[ScoreRecord]] = {}
         for row in rows:
+            if _is_deterministic_row(row):
+                continue
             if row.final_score is not None and row.max_score:
                 grouped.setdefault(row.criterion_id, []).append(row)
         for criterion_id, items in grouped.items():
@@ -3295,10 +3337,14 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
             return
         with preparation_locks[bid_id]:
             current, data_class = pages_by_bidder[bid_id]
+            # A2（run261）：写回条件含 ocr_attempted 页——旧实现只回写
+            # supplemented/ocr_textless_issues 页，OCR 尝试过但空产出的页丢失
+            # attempted 标记，下一格重选重计预算（缓存命中白吃额度）。
             by_key = {
                 (int(p["document_id"]), int(p["page_no"])): p
                 for p in updated_pages
                 if p.get("supplemented") or p.get("ocr_textless_issues")
+                or p.get("ocr_attempted")
             }
             if not by_key:
                 return
@@ -3511,6 +3557,7 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
     # 恢复链 OCR 预算（每家累计页数，跨格共享去重）
     ocr_pages_used: dict[int, int] = {}
     ocr_budget_lock = _threading.Lock()
+    ocr_attempted_pages: dict[int, set] = {}  # A5：每家实际发起过 OCR 的页键
 
     def _ocr_recover_cell(bid_id, criterion, fallback, vl_note):  # noqa: ANN001, ANN202
         """恢复链 OCR 兜底（2026-11-30）：视觉无果后，按恢复页优先级只读未识别页。
@@ -3527,9 +3574,18 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
         reviewed = {(ref.get("document_id"), ref.get("page_no"))
                     for ref in (vl_note or {}).get("reviewed_pages") or []}
         targets = _material_recovery_pages(criterion, all_pages, fallback or {}, None)
+        # A4（run261）：整册扫描洪流规模自适应——未显式配置每家上限时按
+        # unreadable 规模追加（min(200, base+缺口/4)），指针窗口页优先占预算；
+        # 运维显式配置则为硬上限不自适应。
+        per_bidder_cap = config.recovery_ocr_max_pages_per_bidder()
+        if not config.recovery_ocr_pages_cap_explicit():
+            unreadable_n = sum(
+                1 for p in all_pages
+                if p.get("unreadable") or p.get("requires_vision"))
+            if unreadable_n > 200:
+                per_bidder_cap = min(200, per_bidder_cap + unreadable_n // 4)
         with ocr_budget_lock:
-            remaining = (config.recovery_ocr_max_pages_per_bidder()
-                         - int(ocr_pages_used.get(bid_id) or 0))
+            remaining = per_bidder_cap - int(ocr_pages_used.get(bid_id) or 0)
             limit = min(config.supplement_ocr_max_pages(), max(0, remaining))
         if limit <= 0:
             return False
@@ -3552,6 +3608,9 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
                 break
         if not wanted:
             return False
+        from app.parsing.pdf_pymupdf import rescue_cache_hits
+
+        hits_before = rescue_cache_hits()
         try:
             updated = _supplement_pages({**criterion, "_material_page_keys": wanted},
                                         all_pages, visual=False, max_pages=len(wanted))
@@ -3561,8 +3620,12 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
             log.warning("恢复链 OCR 补读失败 bid=%s criterion=%s: %s",
                         bid_id, criterion.get("name"), exc)
             return False
+        # A2（run261）：磁盘缓存命中零成本不计预算——只记实际发起 OCR 的页。
+        hits = max(0, rescue_cache_hits() - hits_before)
+        charge = max(0, len(wanted) - min(hits, len(wanted)))
         with ocr_budget_lock:
-            ocr_pages_used[bid_id] = int(ocr_pages_used.get(bid_id) or 0) + len(wanted)
+            ocr_pages_used[bid_id] = int(ocr_pages_used.get(bid_id) or 0) + charge
+            ocr_attempted_pages.setdefault(bid_id, set()).update(wanted)
         merge_prepared_pages(bid_id, updated)
         inventory_by_bidder.pop(bid_id, None)
         return True
@@ -3589,7 +3652,7 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
         new_val = _fallback_value(rerun) or Decimal(0)
         return rerun if new_val > old_val else primary
 
-    def _finalize_unrecovered(outcome):  # noqa: ANN001, ANN202
+    def _finalize_unrecovered(outcome, bid_id=None):  # noqa: ANN001, ANN202
         """恢复链未推进的 fallback 格收敛为诚实终态（技术原因+页号）。
 
         2026-11-30 run214：已有正向小计的格若保持 terminal=False，终态落库时
@@ -3601,16 +3664,34 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
             return outcome
         scans = fb.get("unverified_scan_pages") or fb.get("unreadable_pages") or []
         refs = _page_refs_text(scans) if scans else "未定位到具体页"
+        # A5（run261）：文案分叉——未尝试过的页是「恢复预算未覆盖」，
+        # 尝试过仍失败才是「已尝试 M 页仍未识别」。旧实现两者同文案，
+        # 413 页整册扫描的预算缺口被误读成识别失败。
+        attempted = set(ocr_attempted_pages.get(bid_id or -1) or ())
+        scan_keys = {
+            (int(r.get("document_id") or 0), int(r.get("page_no") or 0))
+            for r in scans if isinstance(r, dict)
+        }
+        unattempted = scan_keys - attempted
         value = _fallback_value(outcome) or Decimal(0)
+        if unattempted:
+            coverage = (f"（恢复预算未覆盖其中 {len(unattempted)} 页，"
+                        f"已尝试 {len(scan_keys & attempted)} 页）")
+        elif scan_keys:
+            coverage = f"（已尝试 {len(scan_keys & attempted)} 页）"
+        else:
+            coverage = ""
         if value > 0:
-            note = (f"技术原因：{refs} 经视觉与 OCR 恢复仍未识别；"
+            note = (f"技术原因：{refs} 经视觉与 OCR 恢复仍未识别{coverage}；"
                     f"按已核对的正向材料与描述计 {value} 分")
         else:
-            note = (f"技术原因：{refs} 经视觉与 OCR 恢复仍未识别，不能确认未提供；"
-                    "按已见材料与描述计 0 分")
+            note = (f"技术原因：{refs} 经视觉与 OCR 恢复仍未识别{coverage}，"
+                    "不能确认未提供；按已见材料与描述计 0 分")
         outcome.reasoning = note
         outcome.raw = {**(outcome.raw or {}),
-                       "fallback": {**fb, "terminal": True, "reason": note}}
+                       "fallback": {**fb, "terminal": True, "reason": note,
+                                    "ocr_attempted": len(scan_keys & attempted),
+                                    "ocr_unattempted": len(unattempted)}}
         return outcome
 
     def worker_guarded(bid_id, criterion):  # noqa: ANN001, ANN202
@@ -3674,8 +3755,8 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
                                        "presence_unverified", "material_unverified")
                         and _ocr_recover_cell(bid_id, criterion, fb, note)):
                     rerun = rerun_after_ocr()
-                    return _finalize_unrecovered(_prefer_outcome(outcome, rerun))
-            return _finalize_unrecovered(outcome)
+                    return _finalize_unrecovered(_prefer_outcome(outcome, rerun), bid_id)
+            return _finalize_unrecovered(outcome, bid_id)
         return outcome
     workers = min(config.llm_concurrency_ceiling(), len(cells) or 1, max(1, config.llm_max_concurrency()))
     cancelled = False

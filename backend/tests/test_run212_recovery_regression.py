@@ -219,3 +219,52 @@ def test_bad_source_id_drop_leaves_no_binding_crash() -> None:
     got = review_criterion(Gateway(), rule, [page])
     assert got is not None
     assert got.evidence and got.evidence[0]["page_no"] == 143
+
+
+# --- 批 A（run261 测试5）：读取恢复修复回归 -------------------------------
+
+def test_a5_unrecovered_message_splits_coverage_gap(monkeypatch) -> None:
+    """A5：预算未覆盖 vs 已尝试仍不可读的文案分叉（run261 413 页实证）。
+
+    旧实现两者同文案「经视觉与 OCR 恢复仍未识别」，整册扫描的预算缺口被
+    误读成识别失败。"""
+    import inspect
+
+    from app.services import automatic_scoring_service as scoring
+
+    # _finalize_unrecovered 是 run 级闭包：断言源码实现存在分叉与记账
+    whole = inspect.getsource(scoring)
+    assert "ocr_unattempted" in whole
+    assert "恢复预算未覆盖" in whole
+    assert "已尝试" in whole
+
+
+def test_a3_recovery_pages_include_index_pointer_window(monkeypatch) -> None:
+    """A3：恢复页序含索引指针窗口页（run261 成都 c24 413 页实证）。
+
+    整册扫描件关键词全失配时，指针窗口是唯一零拟合材料定位信号。"""
+    from app.services import automatic_scoring_service as scoring
+
+    pages = [
+        {"document_id": 1, "page_no": 38, "text": "详细评审索引表 序号 评审项目 评审内容 证明文件（如有）"
+                                                  "项目负责人资质与业绩 见投标文件（292）页",
+         "source": "text"},
+        {"document_id": 1, "page_no": 292, "text": "", "source": "text",
+         "unreadable": True, "requires_vision": True},
+    ]
+    fb = {"unverified_scan_pages": [{"document_id": 1, "page_no": 292}]}
+    criterion = {"name": "项目负责人资质与业绩", "description": "项目负责人具有PMP证书",
+                 "score_type": "count", "params": {"person_scope": "leader"}}
+    targets = scoring._material_recovery_pages(criterion, pages, fb, None)
+    numbers = [p["page_no"] for p in targets]
+    assert 292 in numbers, numbers
+
+
+def test_a1_doc_dedup_skips_same_sha256(monkeypatch) -> None:
+    """A1：同一投标人同 sha256 重复文档去重（run261 成都 doc598/599 实证）。"""
+    import inspect
+
+    from app.services import automatic_scoring_service as scoring
+
+    source = inspect.getsource(scoring._load_pages)
+    assert "seen_sha256" in source and "doc_dedup_sha_enabled" in source

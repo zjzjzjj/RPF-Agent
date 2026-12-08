@@ -1137,7 +1137,22 @@ def _valid_person_name(name: str) -> bool:
         return False
     if name in _BAD_PERSON_NAMES:
         return False
-    return not any(part in name for part in _BAD_PERSON_NAME_PARTS)
+    if any(part in name for part in _BAD_PERSON_NAME_PARTS):
+        return False
+    # 证明材料套话幻影（run261 c27/c28 实证）：「能体现加分人员姓名及相关服务内容」
+    # 的「姓名」后紧接连词/功能字，_RE_LEADER_NAME 会把「及相关服」抽成人名并
+    # 参与逐人计数。中文人名不以连词/介词/助词/代词开头——按字类结构拒绝，
+    # 非项目拟合。
+    if name[0] in _NON_NAME_LEADING_CHARS:
+        return False
+    return True
+
+
+# 不能开头的中文功能字（连/介/助/代/副/否定/数量指代）——排除套话误抽
+_NON_NAME_LEADING_CHARS = set(
+    "与和及或的了在是有跟同从向对把被让给以因由而且但如若则所之其也"
+    "就都并不没无未可应该这种各类某什么怎样我你他她它们个"
+)
 
 
 _RE_LEADER_NAME = re.compile(r"姓名[：:\s]*([一-龥]{2,4})")
@@ -1605,10 +1620,10 @@ def _persons_from_pages(pages: list[dict]) -> list[PersonRecord]:
         # Leader form: "姓名 翁士教 ... 职称 中级" has no adjacent 男/女 token.
         for match in _RE_LEADER_NAME.finditer(text):
             name = match.group(1)
-            if name not in _BAD_PERSON_NAMES:
+            if _valid_person_name(name):
                 candidates.append((name, text[max(0, match.start() - 80):match.end() + 320]))
         for name, window in candidates:
-            if name in _BAD_PERSON_NAMES or len(name) < 2:
+            if not _valid_person_name(name) or len(name) < 2:
                 continue
             compact = re.sub(r"\s+", "", window)
             person = records.get(name)

@@ -529,12 +529,23 @@ def _rescue_ocr_page_text(doc, page, engine: str, min_image_ratio: float) -> str
     return _rescue_ocr_text(pix.tobytes("png"), engine)
 
 
+# 恢复链 OCR 磁盘缓存命中计数（A2，run261）：命中零成本，不计入每家预算。
+_RESCUE_CACHE_LOCK = threading.Lock()
+_RESCUE_CACHE_HITS = 0
+
+
+def rescue_cache_hits() -> int:
+    with _RESCUE_CACHE_LOCK:
+        return _RESCUE_CACHE_HITS
+
+
 def _rescue_ocr_text(png_bytes: bytes, engine: str) -> str:
     from app.errors import AppError
     from app.jobs.queue import JobCancelled
     from app.parsing import paddle_client
     from app.parsing.pdf_runtime import OCRNoTextError, OCRProcessingError, artifact_lock, atomic_json, run_pdf_task
 
+    global _RESCUE_CACHE_HITS
     engines = ["remote_paddle", "rapidocr"] if engine == "remote_paddle" else ["rapidocr"]
     attempts = []
 
@@ -551,6 +562,12 @@ def _rescue_ocr_text(png_bytes: bytes, engine: str) -> str:
             pass
         return None
 
+    def _cache_return(text):
+        global _RESCUE_CACHE_HITS
+        with _RESCUE_CACHE_LOCK:
+            _RESCUE_CACHE_HITS += 1
+        return text
+
     # A prior successful fallback is already a complete reading of these exact
     # image bytes. Reuse it before retrying a remote engine that failed earlier.
     # Empty, partial, corrupt or differently configured results cannot qualify.
@@ -560,13 +577,13 @@ def _rescue_ocr_text(png_bytes: bytes, engine: str) -> str:
             with artifact_lock(path.with_suffix(".lock")):
                 text = cached_text(path, actual_engine)
                 if text is not None:
-                    return text
+                    return _cache_return(text)
     for actual_engine in engines:
         path = _ocr_cache_path(png_bytes, actual_engine, "rescue-complete")
         with artifact_lock(path.with_suffix(".lock")):
             text = cached_text(path, actual_engine)
             if text is not None:
-                return text
+                return _cache_return(text)
             try:
                 # The strict client rejects a truncated segment too; no partial output is published.
                 text = (paddle_client.remote_ocr_page(png_bytes) if actual_engine == "remote_paddle"

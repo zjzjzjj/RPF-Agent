@@ -553,6 +553,7 @@ def _validate_evidence(decision: AutoReviewDecision, pages: list[dict], *, use_v
     for page in pages:
         source.setdefault(_page_key(page), []).append(page)
     verified: list[dict] = []
+    dropped_visual: list[str] = []
     for item in decision.evidence:
         try:
             key = int(item["document_id"]), int(item["page_no"])
@@ -565,14 +566,24 @@ def _validate_evidence(decision: AutoReviewDecision, pages: list[dict], *, use_v
         kind = str(item.get("kind") or "text")
         if kind == "visual":
             observation = str(item.get("observation") or "").strip()
-            if not use_vision or not page.get("image_url") or not observation:
+            # 未开视觉通道 / 页无图可核验时的"视觉观察"是模型凭空捏造
+            # （文本 ID 冒充视觉证据）——必须失败进修复轮，不得静默丢弃
+            # （test_source_id_feedback 反降级契约）。
+            if not use_vision or not page.get("image_url"):
                 raise LLMError("视觉证据未绑定实际送审页图及观察内容")
+            # A6（run261）：仅 schema 容错——观察文本缺失/图像哈希不可解码的
+            # 单条观察丢弃留痕，合格观察保留；旧实现单条坏观察 raise 整批
+            # 作废连坐整格（run106「必须返回实际图像观察证据」批失败实证）。
+            if not observation:
+                dropped_visual.append(str(item.get("quote") or "")[:60])
+                continue
             digest = page.get("image_sha256")
             if not digest:
                 try:
                     image_bytes = base64.b64decode(str(page["image_url"]).split(",", 1)[1], validate=True)
-                except (binascii.Error, ValueError, IndexError) as exc:
-                    raise LLMError("视觉页图不是有效的内嵌图像，无法核验图像哈希") from exc
+                except (binascii.Error, ValueError, IndexError):
+                    dropped_visual.append(observation[:60])
+                    continue
                 digest = hashlib.sha256(image_bytes).hexdigest()
             verified.append({**item, "kind": "visual", "quote": "", "observation": observation,
                              "image_sha256": digest})
@@ -585,6 +596,9 @@ def _validate_evidence(decision: AutoReviewDecision, pages: list[dict], *, use_v
             verified.append({**item, "document_id": key[0], "page_no": key[1], "kind": "text", "quote": quote})
         else:
             raise LLMError("自动评审证据类型无效")
+    if dropped_visual:
+        logging.getLogger(__name__).warning("丢弃 %d 条不合格视觉观察：%s",
+                                            len(dropped_visual), dropped_visual[:3])
     decision.evidence = verified
 
 

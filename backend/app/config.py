@@ -839,7 +839,7 @@ def llm_prompt_version() -> str:
     2026-12-01：宽口径计分（R1-R4）——材料/描述任一即计分、四链只标注、
     类型歧义偏向给分、简历/人员表项目经历算描述，升版作废旧缓存。
     """
-    return os.environ.get("BID_EVAL_PROMPT_VERSION", "2026-12-01.2")
+    return os.environ.get("BID_EVAL_PROMPT_VERSION", "2026-12-08.1")
 
 
 def value_extract_llm_enabled() -> bool:
@@ -1041,11 +1041,28 @@ def recovery_visual_first_enabled() -> bool:
 
 
 def recovery_ocr_max_pages_per_bidder() -> int:
-    """恢复链 OCR 每家总页数上限（默认 80 = 40 页/格 × 2 个失败格余量）。"""
+    """恢复链 OCR 每家总页数上限（默认 80 = 40 页/格 × 2 个失败格余量）。
+
+    A4（run261）：显式配置时为硬上限；未显式配置时由调用点按整册扫描洪流
+    规模自适应（_ocr_recover_cell：min(200, base + unreadable//4)）。
+    """
+    raw = os.environ.get("BID_EVAL_RECOVERY_OCR_MAX_PAGES_PER_BIDDER")
     try:
-        return max(0, int(os.environ.get("BID_EVAL_RECOVERY_OCR_MAX_PAGES_PER_BIDDER", "80")))
+        return max(0, int(raw if raw is not None else "80"))
     except ValueError:
         return 80
+
+
+def recovery_ocr_pages_cap_explicit() -> bool:
+    """恢复链每家 OCR 上限是否为运维显式配置（显式=不自适应）。"""
+    return os.environ.get("BID_EVAL_RECOVERY_OCR_MAX_PAGES_PER_BIDDER") is not None
+
+
+def doc_dedup_sha_enabled() -> bool:
+    """同一投标人重复上传同一文件（同 sha256）去重（2026-12-08 run261）。"""
+    return os.environ.get("BID_EVAL_DOC_DEDUP_SHA", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
 
 
 def stop_cell_isolation_enabled() -> bool:
