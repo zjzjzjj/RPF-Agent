@@ -1885,9 +1885,11 @@ def score_count(criterion: dict, params: dict, facts: BidFacts) -> CountResult:
             # 回退宽口径（任一材料/描述即计）。
             _strict_rule = (str(criterion.get("description") or "")
                             + "\n" + str(criterion.get("source_quote") or ""))
+            # B3（run261 c27/c28）：严格措辞触发语含「不能提供有效证明」变体
+            # （细则原句"不提供或者不能提供有效证明的，不得分"）。
             strict_proof = (bool(required_flags) and not person_scope
                             and config.strict_material_proof_enabled()
-                            and re.search(r"不得分|不全|不提供", _strict_rule))
+                            and re.search(r"不得分|不全|不提供|不能提供", _strict_rule))
             # 宽口径证据分级（2026-12-01 用户拍板 R1/R2）：三件套/人员材料布尔
             # 只作材料完整度标注，不再剔除案例——任一材料 True，或投标文件有该
             # 案例的文字描述（描述证据），即全额计入；只有「无材料且无描述」
@@ -2403,6 +2405,29 @@ def _units_to_months(value: Decimal, unit: str) -> Decimal:
 _RE_COMMIT_CTX = re.compile(r"承诺|保证|书面承诺")
 _RE_CLAUSE_SPLIT = re.compile(r"[。；;！!？?\n]")
 
+# 规则句排除（B1，run261 c30 实证）：细则档位句「4小时内到达现场得4分」被
+# 投标文件（索引表/响应表）整段抄回，语境分还带「承诺」+2，压过真正的
+# 承诺函值（带内取最短时 5 小时规则句挤掉 7 小时真承诺）。判据=匹配后
+# 16 字内出现「得N分」（排除最高/最低封顶句，同 check_infer._RE_SCORE_CLAUSE
+# 口径）——细则引文而非投标人承诺。
+_RE_SCORE_MENTION = re.compile(r"(?<![高低])得\s*\d+(?:\.\d+)?\s*分")
+# 细则「其他不得分/否则不得分/超出不得分」零分款（档位不命中时引此款确定性 0）
+_RE_OTHER_NO_SCORE = re.compile(r"(?:其他|其它|其余|否则|超出)[^。；\n]{0,10}不得分")
+
+
+def _rule_subject_terms(rule_text: str | None) -> tuple[str, ...]:
+    """从细则原文提取主语词（结构性：规则里出现才启用加权，非项目拟合）。
+
+    细则「当系统发生驻厂人员不能解决的重大故障时，承诺远程服务团队在X小时
+    内到达现场得N分」——被评分的事实是**该主语**的到达承诺；投标人承诺函
+    照抄主语（重大故障/远程服务团队），一般服务条款（节假日2小时到达）不带。
+    无规则文本（直接调用抽取）时不启用，保持既有语义。"""
+    if not rule_text:
+        return ()
+    pool = ("远程", "服务团队", "重大故障", "驻厂", "驻场", "不能解决", "用户现场")
+    return tuple(t for t in pool if t in rule_text)
+
+
 
 def _deviation_regions(text: str) -> list[tuple[int, int]]:
     """偏离表/偏差表所在区间（表题起 4000 字符内到下一章节标题），同
@@ -2419,6 +2444,7 @@ def _deviation_regions(text: str) -> list[tuple[int, int]]:
 def _value_candidates(
     text: str, labeled: re.Pattern, plain: re.Pattern, to_value,
     extra: tuple[re.Pattern, object] | None = None,
+    rule_text: str | None = None,
 ) -> list[tuple[Decimal, str, int, int]]:
     """全量收集候选值：(值, 原文片段, 位置, 语境分)。
 
@@ -2427,9 +2453,16 @@ def _value_candidates(
     （"承诺远程服务团队在4 小时到达现场"）被无视 → 0 分误判。改为全量收集 +
     语境分排序：带标签 +3；与"承诺/保证"同句（句读切分）+2；落在偏离表
     区间内 −5（偏离表行是逐条响应格式文本，不是承诺函）。
+
+    B1（run261 c30 实证）追加两级：①**规则句排除**——匹配后 16 字内出现
+    「得N分」是细则档位句引文（投标文件常整段抄回评分办法），−10 沉底不参与
+    取值；②**规则主语加权**——同句命中细则主语词（远程/服务团队/重大故障等，
+    从规则文本提取）+3，同句「到达/到现场」+2。
     """
     out: list[tuple[Decimal, str, int, int]] = []
     regions = _deviation_regions(text)
+    subject_terms = _rule_subject_terms(rule_text)
+    arrival_boost = bool(rule_text and re.search(r"到达|到现场|到场", rule_text))
     seen: set[tuple[Decimal, int]] = set()
     pairs = [(labeled, to_value, 3), (plain, to_value, 0)]
     if extra is not None:
@@ -2446,13 +2479,25 @@ def _value_candidates(
             if key in seen:
                 continue
             seen.add(key)
+            # ① 规则句排除：细则档位句引文（"…在4 小时内到达现场得4 分"）
+            # 是评分办法被投标文件抄回，不是投标人承诺——不进候选。
+            tail = text[m.end(): m.end() + 16]
+            if _RE_SCORE_MENTION.search(tail):
+                continue
             score = base
             # 承诺同句：从上一个句读到本匹配的区间含"承诺/保证"
             prev = max(
                 (mm.end() for mm in _RE_CLAUSE_SPLIT.finditer(text[: m.start()])),
                 default=0,
             )
-            if _RE_COMMIT_CTX.search(text[prev : m.start() + len(m.group(0))]):
+            clause = text[prev : m.start() + len(m.group(0))]
+            if _RE_COMMIT_CTX.search(clause):
+                score += 2
+            # ② 规则主语加权：同句命中细则主语词（真承诺照抄细则主语，
+            # 一般服务条款不带）；细则为到达类时同句「到达/到现场」再 +2。
+            if subject_terms and any(t in clause for t in subject_terms):
+                score += 3
+            if arrival_boost and re.search(r"到达|到现场|到场", clause):
                 score += 2
             if any(lo <= m.start() < hi for lo, hi in regions):
                 score -= 5
@@ -2478,35 +2523,38 @@ def _pick_value(cands: list[tuple[Decimal, str, int, int]]) -> tuple[Decimal | N
 def _scan_value(
     src: str, labeled: re.Pattern, plain: re.Pattern, to_value, anchor: re.Pattern,
     extra: tuple[re.Pattern, object] | None = None,
+    rule_text: str | None = None,
 ) -> list[tuple[Decimal, str, int, int]]:
     """锚词预筛后再跑候选正则（包A 性能闸）：无承诺语境词的文本直接跳过。"""
     if not src or not anchor.search(src):
         return []
-    return _value_candidates(src, labeled, plain, to_value, extra=extra)
+    return _value_candidates(src, labeled, plain, to_value, extra=extra, rule_text=rule_text)
 
 
 def _pick_response_value(cands: list[tuple[Decimal, str, int, int]]) -> tuple[Decimal | None, str]:
-    """响应时间承诺取值：语境最优带内取**最短**承诺（2026-12-05 测试4 c30）。
+    """响应时间承诺取值：语境分优先，**带内最短仅作最终平手裁决**（B1）。
 
-    响应小时数是“越短越优”的承诺；同一投标文件常并存承诺函 4 小时、一般故障
-    8 小时、恢复 24 小时。语境分最优带（-1）内取最小值，避免一般条款的宽松值
-    压过正式承诺；带外低分候选不参与。多值分歧留痕。
+    响应小时数是“越短越优”的承诺；同一投标文件常并存承诺函承诺、一般服务
+    条款（节假日 2 小时）与抄回的细则档位句。取值先按语境分（承诺同句/规则
+    主语/标签），同分才取最短——旧"带内最短优先"曾让细则档位句的 5 小时挤掉
+    承诺函的 7 小时真承诺（run261 c30）。带外低分候选不参与。多值分歧留痕。
     """
     if not cands:
         return None, ""
     best_score = max(c[3] for c in cands)
     band = [c for c in cands if c[3] >= best_score - 1]
-    best = min(band, key=lambda c: (c[0], -c[3]))
+    best = min(band, key=lambda c: (-c[3], c[0]))
     value, snippet = best[0], best[1]
     distinct = sorted({c[0] for c in cands})
     if len(distinct) > 1:
         alts = "、".join(f"{v}（{s[:16]}）" for v, s, _p, _sc in cands[:4])
-        snippet = f"{snippet}｜多值分歧：{alts}，取承诺带内最短 {value}"
+        snippet = f"{snippet}｜多值分歧：{alts}，取语境最优承诺 {value}"
     return value, snippet
 
 
 def _extract_response_hours(
-    text: str, window: str | None = None, fulltext: str | None = None
+    text: str, window: str | None = None, fulltext: str | None = None,
+    rule_text: str | None = None,
 ) -> tuple[Decimal | None, str]:
     """投标人响应时间承诺（小时）。
 
@@ -2514,19 +2562,20 @@ def _extract_response_hours(
     索引表自报"服务承诺…见投标文件（N-M）页"，窗口是材料自声明位置，权威且零拟合；
     窗口无匹配回退全文；``fulltext``（服务层注入的该家全文文本层语料，包A）是
     第三级兜底，前两级都抽不到且锚词命中时才扫。返回 (值, 原文片段)。
+    ``rule_text``（细则原文）非空时启用规则句排除与规则主语加权（B1）。
     """
     text_n = _norm_value_text(text)
     window_n = _norm_value_text(window)
     full_n = _norm_value_text(fulltext)
     src = window_n if window_n.strip() else text_n
     cands = _scan_value(src, _RE_HOURS_LABELED, _RE_HOURS, _hours_from_match,
-                        _RE_HOURS_ANCHOR)
+                        _RE_HOURS_ANCHOR, rule_text=rule_text)
     if not cands and window_n.strip() and text_n:
         cands = _scan_value(text_n, _RE_HOURS_LABELED, _RE_HOURS, _hours_from_match,
-                            _RE_HOURS_ANCHOR)
+                            _RE_HOURS_ANCHOR, rule_text=rule_text)
     if not cands and full_n and full_n not in (src, text_n):
         cands = _scan_value(full_n, _RE_HOURS_LABELED, _RE_HOURS, _hours_from_match,
-                            _RE_HOURS_ANCHOR)
+                            _RE_HOURS_ANCHOR, rule_text=rule_text)
     return _pick_response_value(cands)
 
 
@@ -2832,6 +2881,10 @@ def score_value_tier(
     _window = criterion.get("value_window_text") if isinstance(criterion, dict) else None
     # 全文语料（包A）：服务层注入的该家全文文本层（source=='text' 页），第三级兜底
     _corpus = criterion.get("fulltext_corpus") if isinstance(criterion, dict) else None
+    # 细则原文（B1）：驱动规则句排除与规则主语加权；档位不命中时引「其他不得分」款
+    _rule = None
+    if isinstance(criterion, dict):
+        _rule = str(criterion.get("description") or criterion.get("source_quote") or "") or None
     verified = criterion.get("verified_facts") or {}
     value, snippet = None, ""
     if verified.get(field) is not None:
@@ -2850,7 +2903,7 @@ def score_value_tier(
     if value is None:
         if field == "response_hours":
             value, snippet = _extract_response_hours(
-                facts.text or "", window=_window, fulltext=_corpus)
+                facts.text or "", window=_window, fulltext=_corpus, rule_text=_rule)
         else:
             value, snippet = _extract_warranty_months(
                 facts.text or "", window=_window, fulltext=_corpus)
@@ -2876,6 +2929,16 @@ def score_value_tier(
         if best is None or score_t > best:
             best = score_t
     if best is None:
+        # B1：档位不命中且细则明示「其他不得分」→ 确定性 0 引该款
+        #（免 conflict 转人工；run261 恒朴/德勤 8 小时承诺实证）。
+        m_zero = _RE_OTHER_NO_SCORE.search(_rule or "")
+        if m_zero:
+            return CountResult(
+                Decimal(0),
+                f"抽取到 {field}={value}（依据：{snippet[:40]}），不落入任何档位"
+                f"；按细则「{m_zero.group(0).strip()}」计 0 分",
+                False, zero_reason="rule_zero",
+            )
         return CountResult(
             Decimal(0),
             f"抽取到 {field}={value}（依据：{snippet[:40]}），但不落入任何档位 → 0 分",

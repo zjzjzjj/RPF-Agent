@@ -1320,14 +1320,69 @@ def _person_title_score(criterion: dict, inventory: MaterialInventory) -> FastPa
     mid_match = _RE_MID_SCORE.search(text)
     senior_value = _decimal(senior_match.group(1)) if senior_match else Decimal(1)
     mid_value = _decimal(mid_match.group(1)) if mid_match else Decimal("0.5")
+    # B4（run261 c28 实证）：①角色排除——细则「（技术负责人除外）」把被点名
+    # 角色剔出计数（德勤把技术负责人姜小华计入）。②阈值形态「N名及以上…
+    # 得M分」是人数门槛（≥N 合格→M 分），不是逐人加分求和。
+    exclusions = tuple(
+        word for word in re.findall(r"[（(]([^）)]{2,12})除外[）)]", text)
+        for word in re.split(r"[或和、/]", word) if word.strip()
+    )
+    threshold = re.search(
+        r"([一二两三四五六七八九十\d]+)\s*名及以上[^。；]{0,80}?得\s*(\d+(?:\.\d+)?)\s*分", text)
+    # 阈值形态点名的证书族（"软考高级证书（系统分析师或系统架构设计师…）"）
+    cert_targets = []
+    if threshold:
+        for group in re.findall(r"[（(]([^）)]{2,60})[）)]", text):
+            cert_targets.extend(t.strip() for t in re.split(r"或|、|/", group)
+                                if 2 <= len(t.strip()) <= 12)
+
+    def _excluded(p) -> bool:
+        role = str(p.role or "")
+        return any(word.strip() and word.strip() in role for word in exclusions)
+
     senior = []
     mid = []
+    qualified = []
     for p in inventory.persons:
+        if _excluded(p):
+            continue
         title = p.title or _title_claim_near_name(p, inventory)
+        if threshold:
+            hit = (title == "高级工程师"
+                   or any(t and t in "、".join(str(c) for c in (p.certs or [])) for t in cert_targets))
+            if hit:
+                qualified.append(p)
+            continue
         if title == "高级工程师":
             senior.append(p)
         elif title == "工程师":
             mid.append(p)
+    if threshold:
+        need = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5}.get(threshold.group(1))
+        if need is None:
+            try:
+                need = int(threshold.group(1))
+            except ValueError:
+                need = 1
+        value = _decimal(threshold.group(2)) or Decimal(0)
+        score = value if len(qualified) >= need else Decimal(0)
+        score = _cap(score, criterion)
+        names = "、".join(p.name for p in qualified)
+        detail = (f"满足规则证书/职称的成员 {len(qualified)} 人（门槛 {need} 名）：{names}"
+                  if qualified else f"未检出满足规则证书/职称的成员（门槛 {need} 名）")
+        if exclusions:
+            detail += f"（已排除 {'、'.join(w.strip() for w in exclusions if w.strip())}）"
+        zero_reason = None if score > 0 else (
+            "confirmed_absent" if inventory.personnel_table_found else "no_facts")
+        return FastPathResult(
+            score=score, detail=detail + f"；合计 {score} 分",
+            verdict="pass" if score > 0 else ("fail" if inventory.personnel_table_found else "concern"),
+            facts={"persons": [{"name": p.name, "title": p.title} for p in qualified]},
+            pages=sorted({page for p in qualified for page in p.pages}),
+            zero_reason=zero_reason,
+            complete=inventory.personnel_table_found and any(p.title for p in inventory.persons),
+            confidence=_confidence_from(inventory, inventory.personnel_table_found),
+        )
     score = min(maximum, Decimal(len(senior)) * (senior_value or Decimal(0))
                 + Decimal(len(mid)) * (mid_value or Decimal(0)))
     detail = (
@@ -2063,13 +2118,37 @@ def _person_cert_score(criterion: dict, inventory: MaterialInventory,
             if getattr(p, "in_personnel_table", False)
             and any(_cert_list_has(p, _norm_material_text(t)) for t in targets)
         ]
-        case_units = sum(len(getattr(p, "project_rows", None) or [])
-                         for p in cert_people)
+        # B4（run261 恒朴 c24 实证）：计数对象是**项目负责人本人**的项目实施
+        # 经验——旧实现 sum(cert_people 全体的 project_rows)，把团队成员简历
+        # 混入。细则点名「项目负责人具有…N 个及以上信息系统项目实施经验」。
+        leader_people = [p for p in cert_people
+                         if re.search(r"项目负责|项目经理|项目总监",
+                                      str(p.role or ""))] or cert_people
+        # 实施经验类型过滤：细则限定「项目**实施**经验」，纯运维/维保类
+        # 项目名（"…运维项目/运行维护项目"）不属实施经验（恒朴 7 行简历
+        # 实证：2 个实施类（信创化改/App 建设）恰为人工的「2 个实施经验」）。
+        # 仅当细则点名「实施经验」时启用；「运维案例」类细则不过滤。
+        rule_says_impl = "实施经验" in _rule_text(criterion)
+
+        def _is_impl_case(name: str) -> bool:
+            compact = _norm_material_text(name)
+            if re.search(r"实施|建设|开发|改造|升级|新建|部署|信创化", compact):
+                return True
+            return not re.search(r"运维|运行维护|维保|维护|保养", compact)
+
+        case_rows: list = []
+        for p in leader_people:
+            for row in (getattr(p, "project_rows", None) or []):
+                if rule_says_impl and not _is_impl_case(str(row.get("name") or "")):
+                    continue
+                case_rows.append(row)
+        case_units = len(case_rows)
         tier_score = _tier_score(tiers, Decimal(case_units))
         score = _cap(tier_score if tier_score is not None else Decimal(0), criterion)
         detail = (
-            f"证书门槛：{len(cert_people)} 人持证；经验案例 {case_units} 个 → "
-            f"{score} 分" if cert_people else "团队人员情况表中未检出规则点名的证书"
+            f"证书门槛：{len(cert_people)} 人持证（负责人 {len(leader_people)} 人）；"
+            f"经验案例 {case_units} 个 → {score} 分"
+            if cert_people else "团队人员情况表中未检出规则点名的证书"
         )
         complete = inventory.personnel_table_found and bool(persons)
         return FastPathResult(

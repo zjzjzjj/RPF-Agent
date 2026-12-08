@@ -512,3 +512,82 @@ def test_infer_deviation_deduct_chinese_numerals_and_missing_one() -> None:
     p2 = infer_engine_params("提供第三方计量检校证书，缺一个扣0.5 分，最高得4 分，最低得0 分。")
     assert p2["engine"] == "deviation_deduct_table"
     assert p2["per_missing"] == "0.5"
+
+
+# --- B1 规则句排除 + 规则主语加权 + 「其他不得分」款（run261 c30 实证回归） -----
+
+_RULE_C30 = (
+    "针对本项目的服务承诺、服务响应，当系统发生驻厂人员不能解决的重大故障时，"
+    "承诺远程服务团队在4小时内到达现场得4分,承诺5小时内到达现场得3分,"
+    "承诺6小时内到达现场得2分,承诺7小时内到达现场得1分，其他不得分。"
+)
+
+
+def test_rule_quote_candidates_excluded() -> None:
+    """投标文件抄回的细则档位句（"…到达现场得N分"）不得当承诺值。
+
+    run261 c30：北京索引表整段抄了档位句，带内取最短抽出 5（规则句）挤掉
+    承诺函真承诺 7。修复后规则句不进候选。"""
+    text = (
+        "详细评审索引表：服务承诺 见投标文件（298）页 评分办法："
+        "承诺远程服务团队在4 小时内到达现场得4 分,承诺5 小时内到达现场得3 分,"
+        "承诺6 小时内到达现场得2 分,承诺7 小时内到达现场得1 分，其他不得分。\n"
+        "2.11.4 服务承诺：我公司承诺当系统发生驻厂人员不能解决的重大故障时，"
+        "承诺远程服务团队在7 小时内到达现场。"
+    )
+    value, snippet = _extract_response_hours(text, rule_text=_RULE_C30)
+    assert value == Decimal("7"), snippet
+
+
+def test_rule_subject_weighting_prefers_real_promise() -> None:
+    """规则主语加权：真承诺（照抄细则主语"重大故障/远程服务团队"）压过
+    一般服务条款（"节假日2小时内到达现场"）。"""
+    text = (
+        "运维服务方式：节假日提供24 小时电话技术支持，2 小时内到达现场。\n"
+        "服务承诺：我公司承诺当系统发生驻厂人员不能解决的重大故障时，"
+        "承诺远程服务团队在8 小时内到达现场。"
+    )
+    value, _ = _extract_response_hours(text, rule_text=_RULE_C30)
+    assert value == Decimal("8")
+
+
+def test_response_hours_shortest_is_final_tiebreak_only() -> None:
+    """带内最短仅作同分平手裁决：语境分更高的长承诺不再被低分短值挤掉。"""
+    from app.engine.objective import _pick_response_value
+
+    # 语境分 5 的 8 小时（承诺+主语+到达） vs 语境分 2 的 2 小时（仅到达）
+    cands = [
+        (Decimal("8"), "承诺远程服务团队在8 小时内到达现场", 10, 5),
+        (Decimal("2"), "2 小时内到达现场", 50, 2),
+    ]
+    value, _ = _pick_response_value(cands)
+    assert value == Decimal("8")
+    # 同分平手仍取最短
+    cands2 = [
+        (Decimal("6"), "承诺6 小时内到达现场", 10, 5),
+        (Decimal("4"), "承诺4 小时内到达现场", 50, 5),
+    ]
+    value2, _ = _pick_response_value(cands2)
+    assert value2 == Decimal("4")
+
+
+def test_value_tier_out_of_tier_cites_other_no_score() -> None:
+    """档位不命中且细则含「其他不得分」→ 确定性 0 引该款（免 conflict 转人工）。"""
+    r = score_value_tier(
+        {"max_score": Decimal("4"), "description": _RULE_C30},
+        _TIERS, _facts("承诺远程服务团队在8 小时内到达现场"),
+    )
+    assert r.score == Decimal("0")
+    assert r.conflict is False
+    assert "其他不得分" in r.detail
+    assert r.zero_reason == "rule_zero"
+
+
+def test_value_tier_out_of_tier_without_clause_keeps_conflict() -> None:
+    """细则无「其他不得分」款时维持原语义（conflict 转人工复核）。"""
+    r = score_value_tier(
+        {"max_score": Decimal("4")},
+        _TIERS, _facts("承诺远程服务团队在9 小时内到达现场。"),
+    )
+    assert r.score == Decimal("0")
+    assert r.conflict is True
