@@ -3017,6 +3017,21 @@ def _price_stage(run_id: int, manifest: dict, criteria: list[dict], prices: dict
             raise
 
 
+def _recovery_ocr_cap(all_pages: list[dict], *, explicit: bool, base: int) -> int:
+    """恢复链 OCR 每家上限（E1，run262 c24 中科实证）。
+
+    旧实现触发线写死 200：187 页整册扫描压在阈值下，cap 停在基线 80、
+    107 页永远轮不到（「恢复预算未覆盖其中 107 页，已尝试 80 页」）。
+    覆盖式自适应：缺口超过基线就按缺口补齐，最高 200（成本闸不变）；
+    运维显式配置则为硬上限不自适应。"""
+    if explicit:
+        return base
+    unreadable_n = sum(1 for p in all_pages if p.get("unreadable") or p.get("requires_vision"))
+    if unreadable_n <= base:
+        return base
+    return min(200, max(base, unreadable_n))
+
+
 def execute_automatic_run(run_id: int, *, ctx=None) -> dict:
     """Execute a managed run. Completed cells survive model outages and restarts."""
     from app.services.run_execution_lock import exclusive_run
@@ -3574,16 +3589,11 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
         reviewed = {(ref.get("document_id"), ref.get("page_no"))
                     for ref in (vl_note or {}).get("reviewed_pages") or []}
         targets = _material_recovery_pages(criterion, all_pages, fallback or {}, None)
-        # A4（run261）：整册扫描洪流规模自适应——未显式配置每家上限时按
-        # unreadable 规模追加（min(200, base+缺口/4)），指针窗口页优先占预算；
-        # 运维显式配置则为硬上限不自适应。
-        per_bidder_cap = config.recovery_ocr_max_pages_per_bidder()
-        if not config.recovery_ocr_pages_cap_explicit():
-            unreadable_n = sum(
-                1 for p in all_pages
-                if p.get("unreadable") or p.get("requires_vision"))
-            if unreadable_n > 200:
-                per_bidder_cap = min(200, per_bidder_cap + unreadable_n // 4)
+        # A4/E1（run261→run262）：整册扫描洪流规模自适应（_recovery_ocr_cap），
+        # 指针窗口页优先占预算；运维显式配置则为硬上限不自适应。
+        per_bidder_cap = _recovery_ocr_cap(
+            all_pages, explicit=config.recovery_ocr_pages_cap_explicit(),
+            base=config.recovery_ocr_max_pages_per_bidder())
         with ocr_budget_lock:
             remaining = per_bidder_cap - int(ocr_pages_used.get(bid_id) or 0)
             limit = min(config.supplement_ocr_max_pages(), max(0, remaining))

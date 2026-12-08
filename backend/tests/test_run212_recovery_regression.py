@@ -268,3 +268,19 @@ def test_a1_doc_dedup_skips_same_sha256(monkeypatch) -> None:
 
     source = inspect.getsource(scoring._load_pages)
     assert "seen_sha256" in source and "doc_dedup_sha_enabled" in source
+
+
+def test_e1_ocr_cap_covers_flood_below_old_threshold() -> None:
+    """E1：187 页整册扫描洪流要被上限覆盖（run262 c24 中科实证）。
+
+    旧实现触发线 >200：187 页卡在线下，cap 停 80、107 页永远轮不到。"""
+    from app.services.automatic_scoring_service import _recovery_ocr_cap
+
+    flood = [{"unreadable": True}] * 187
+    assert _recovery_ocr_cap(flood, explicit=False, base=80) == 187
+    # 成本闸不变：400 页洪流封顶 200，溢出走 A5 诚实文案
+    assert _recovery_ocr_cap([{"unreadable": True}] * 400, explicit=False, base=80) == 200
+    # 小缺口不放大基线
+    assert _recovery_ocr_cap([{"unreadable": True}] * 30, explicit=False, base=80) == 80
+    # 显式配置 = 硬上限
+    assert _recovery_ocr_cap(flood, explicit=True, base=80) == 80
