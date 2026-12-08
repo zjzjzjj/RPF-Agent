@@ -24,6 +24,15 @@ PAGE = {"document_id": 7, "page_no": 3, "text": QUOTE, "source": "text"}
 RULE = {"name": "质量管理体系认证证书", "score_type": "veto", "max_score": None}
 
 
+@pytest.fixture(autouse=True)
+def _serial_batches(monkeypatch):
+    """批次串行执行：run_batches 线程池并发时共享 Replies mock 的固定应答序
+    会被打乱（交叉取答→校验失败→修复轮多耗应答，全量下 flake：IndexError /
+    不抛预期错误）。本文件是证据绑定契约，不是并发契约——同 test_automatic_scoring
+    口径显式锁 1 路并发保证确定性。"""
+    monkeypatch.setenv("BID_EVAL_LLM_CONCURRENCY", "1")
+
+
 class Replies:
     def __init__(self, *replies):
         self.replies = list(replies)
