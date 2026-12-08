@@ -2421,11 +2421,39 @@ def _rule_subject_terms(rule_text: str | None) -> tuple[str, ...]:
     细则「当系统发生驻厂人员不能解决的重大故障时，承诺远程服务团队在X小时
     内到达现场得N分」——被评分的事实是**该主语**的到达承诺；投标人承诺函
     照抄主语（重大故障/远程服务团队），一般服务条款（节假日2小时到达）不带。
-    无规则文本（直接调用抽取）时不启用，保持既有语义。"""
+    无规则文本（直接调用抽取）时不启用，保持既有语义。
+
+    E2（run262 云锦 15 分钟实证）：「驻厂/驻场」是**触发语境**词不是承诺
+    主语词——「驻厂工程师15 分钟内到达现场」这类应急流程句只带触发词，旧
+    池把它抬成主语承诺压过真承诺函（7 小时）。主语池只留承诺主语族。"""
     if not rule_text:
         return ()
-    pool = ("远程", "服务团队", "重大故障", "驻厂", "驻场", "不能解决", "用户现场")
+    pool = ("远程", "服务团队", "重大故障", "不能解决", "用户现场")
     return tuple(t for t in pool if t in rule_text)
+
+
+_RE_CJK_IDEO = re.compile(r"[一-鿿]")
+
+
+def _is_soft_break(text: str, pos: int) -> bool:
+    """pos 处的 \\n 是排版折行（前后皆汉字）而非段落/表行换行。"""
+    return (0 < pos < len(text) - 1 and text[pos] == "\n"
+            and bool(_RE_CJK_IDEO.match(text[pos - 1]))
+            and bool(_RE_CJK_IDEO.match(text[pos + 1])))
+
+
+def _clause_window(text: str, end: int) -> str:
+    """匹配尾端 end 所在句的语境窗口（E2，run262 云锦 c30 实证）。
+
+    旧实现按 [。；;！!?？\\n] 切句：PDF 折行「承诺远\\n程服务团队」被 \\n 断成
+    两句，窗口从「程服务团队」起算、丢「承诺/远程」语境。软换行不作句界，
+    且窗口内折行拼回。"""
+    prev = 0
+    for mm in _RE_CLAUSE_SPLIT.finditer(text[:end]):
+        if mm.group() == "\n" and _is_soft_break(text, mm.start()):
+            continue
+        prev = mm.end()
+    return re.sub(r"(?<=[一-鿿])\n(?=[一-鿿])", "", text[prev:end])
 
 
 
@@ -2486,11 +2514,8 @@ def _value_candidates(
                 continue
             score = base
             # 承诺同句：从上一个句读到本匹配的区间含"承诺/保证"
-            prev = max(
-                (mm.end() for mm in _RE_CLAUSE_SPLIT.finditer(text[: m.start()])),
-                default=0,
-            )
-            clause = text[prev : m.start() + len(m.group(0))]
+            # （E2：软换行不作句界、窗口内折行拼回——见 _clause_window）
+            clause = _clause_window(text, m.start() + len(m.group(0)))
             if _RE_COMMIT_CTX.search(clause):
                 score += 2
             # ② 规则主语加权：同句命中细则主语词（真承诺照抄细则主语，

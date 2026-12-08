@@ -551,6 +551,30 @@ def test_rule_subject_weighting_prefers_real_promise() -> None:
     assert value == Decimal("8")
 
 
+def test_e2_clause_window_joins_soft_line_breaks() -> None:
+    """E2：PDF 折行「承诺远\\n程服务团队」不得断句丢「承诺/远程」语境。"""
+    from app.engine.objective import _RE_HOURS, _clause_window
+
+    text = ("当系统发生驻厂人员不能解决的重大故障时，"
+            "承诺远\n程服务团队在7 小时内到达现场。")
+    match = _RE_HOURS.search(text)
+    window = _clause_window(text, match.end())
+    assert "承诺远程服务团队" in window, window
+
+
+def test_e2_resident_process_clause_not_boosted_as_promise() -> None:
+    """E2：「驻厂工程师15 分钟内到达现场」是应急流程句不是承诺主语句——
+    「驻厂」出主语池后不再与真承诺同分抢位（run262 云锦 c30 实证：15 分钟
+    挤掉承诺函 7 小时）。"""
+    text = (
+        "应急响应流程：告警触发（Zabbix 监控告警）→驻厂工程师15 分钟内到达现场。\n"
+        "2.11.4 服务承诺：当系统发生驻厂人员不能解决的重大故障时，"
+        "承诺远\n程服务团队在7 小时内到达现场。"
+    )
+    value, snippet = _extract_response_hours(text, rule_text=_RULE_C30)
+    assert value == Decimal("7"), snippet
+
+
 def test_response_hours_shortest_is_final_tiebreak_only() -> None:
     """带内最短仅作同分平手裁决：语境分更高的长承诺不再被低分短值挤掉。"""
     from app.engine.objective import _pick_response_value
