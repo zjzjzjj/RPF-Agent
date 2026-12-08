@@ -3577,7 +3577,8 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
     def _ocr_recover_cell(bid_id, criterion, fallback, vl_note):  # noqa: ANN001, ANN202
         """恢复链 OCR 兜底（2026-11-30）：视觉无果后，按恢复页优先级只读未识别页。
 
-        上限：≤40 页/格、≤80 页/家；同一页同一 run 只 OCR 一次（ocr_attempted）；
+        上限：每家 ≤80 页（E1 覆盖式自适应最高 200，E1b 去每格 40 旧限——
+        每家预算是唯一成本闸）；同一页同一 run 只 OCR 一次（ocr_attempted）；
         VL 已审页不重复送 OCR。返回是否实际执行（执行后调用方需重跑该格）。
         """
         if not config.scoring_ocr_enabled():
@@ -3596,7 +3597,12 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
             base=config.recovery_ocr_max_pages_per_bidder())
         with ocr_budget_lock:
             remaining = per_bidder_cap - int(ocr_pages_used.get(bid_id) or 0)
-            limit = min(config.supplement_ocr_max_pages(), max(0, remaining))
+            # E1b（run268 c24 中科实证）：每格 40 页旧限是隐性第二道闸——187 页
+            # 洪流下 3 个恢复格只各烧 40、120 页后 67 页永远轮不到（与 E1 的
+            # 覆盖语义冲突）。恢复路径以**每家预算**为唯一成本闸（≤80 基线/
+            # ≤200 洪流，run137 防线不变）；BID_EVAL_SUPPLEMENT_OCR_MAX_PAGES
+            # 仍管常规补检路径（_supplement_pages 缺省上限）。
+            limit = max(0, remaining)
         if limit <= 0:
             return False
         min_chars = config.ocr_supplement_min_chars()

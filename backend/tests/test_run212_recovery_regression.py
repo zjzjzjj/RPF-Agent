@@ -284,3 +284,16 @@ def test_e1_ocr_cap_covers_flood_below_old_threshold() -> None:
     assert _recovery_ocr_cap([{"unreadable": True}] * 30, explicit=False, base=80) == 80
     # 显式配置 = 硬上限
     assert _recovery_ocr_cap(flood, explicit=True, base=80) == 80
+
+
+def test_e1b_recovery_call_limit_follows_bidder_budget() -> None:
+    """E1b：恢复路径 OCR 上限跟随每家预算，不再被每格 40 旧限截断
+    （run268 c24 中科实证：187 页洪流 3 格×40=120 尝试后 67 页仍轮不到；
+    直接 OCR 实测同批页有产出——预算记账问题非识别问题）。"""
+    import inspect
+
+    from app.services import automatic_scoring_service as scoring
+
+    source = inspect.getsource(scoring)
+    assert "limit = max(0, remaining)" in source
+    assert "min(config.supplement_ocr_max_pages(), max(0, remaining))" not in source
