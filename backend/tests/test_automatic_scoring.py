@@ -923,9 +923,14 @@ def _person_contract_criterion():
     }
 
 
-def test_person_scope_contract_gap_counts_with_material_note():
-    """R1：name_reflected=False（确认缺）不再剔除案例——照计并把缺项写进
-    材料完整度标注（部分材料：未见人员姓名体现）。"""
+def test_person_scope_contract_gap_dropped_when_pages_fully_read():
+    """S-1（2026-12-09 用户拍板）：读全了就严——关联页全部读到时，细则点名的
+    证明材料缺一即不计入。
+
+    run1 致成 c20 实证：204 页全部可读，团队案例的合同/验收里只有项目负责人
+    姓名、未见团队成员姓名，模型自己判 0、人工 0，确定性计数却把 4 个
+    「仅见描述未见原件」全计入得 6.00——测试1 排名翻转的最大单因。
+    """
     decision = AutoReviewDecision(
         verdict="fail", reasoning="合同未体现人员", coverage_complete=True,
         facts={"verified_cases": [{
@@ -934,8 +939,29 @@ def test_person_scope_contract_gap_counts_with_material_note():
         }]})
     pages = [{"page_no": 1, "text": "某运维项目 合同复印件 张三", "source": "text"}]
     score, detail, values = scoring._verified_count(_person_contract_criterion(), decision, pages)
+    assert score == Decimal("0.00")
+    note = str(values["verified_cases"][0].get("material_note") or "")
+    assert "不计入" in note and "未见人员姓名体现" in note
+
+
+def test_person_scope_contract_gap_counts_when_reading_incomplete():
+    """S-1 的另一半：读不全才宽——仍有未核验扫描页时按已见描述计入并标注。
+
+    这是不冤枉「提供了材料但系统没读到」的投标人的保护。
+    """
+    decision = AutoReviewDecision(
+        verdict="fail", reasoning="合同未体现人员", coverage_complete=False,
+        facts={"verified_cases": [{
+            "name": "某运维项目", "person": "张三", "role": "member",
+            "contract": True, "name_reflected": False, "work_proof": True,
+        }]})
+    pages = [
+        {"page_no": 1, "text": "某运维项目 合同复印件 张三", "source": "text"},
+        {"page_no": 2, "text": "第2页", "source": "text", "unreadable": True,
+         "requires_vision": True},
+    ]
+    score, detail, values = scoring._verified_count(_person_contract_criterion(), decision, pages)
     assert score == Decimal("1.00")
-    assert "1 个部分材料" in detail
     note = str(values["verified_cases"][0].get("material_note") or "")
     assert "部分材料" in note and "未见人员姓名体现" in note
 

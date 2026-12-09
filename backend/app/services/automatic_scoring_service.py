@@ -922,6 +922,30 @@ def _inject_deterministic_cert_backing(criterion: dict, decision, pages: list[di
             decision.facts["cert_section_present"] = bool(section[0])
 
 
+def _pages_fully_read(pages) -> bool:
+    """关联页是否全部机器可见——判「严格」的前提。
+
+    S-1（2026-12-09 用户拍板「读不全才宽，读全了就严」）：与
+    engine/vl_rescore._has_unverified_scan_pages 同一口径。扫描/补读/待视觉页、
+    文字层只剩页码的图片页都算「没读到」；source=ocr 已出字算读到；无页不算读到。
+    """
+    pages = list(pages or [])
+    if not pages:
+        return False
+    for page in pages:
+        if not isinstance(page, dict):
+            continue
+        if (page.get("unreadable") or page.get("requires_vision")
+                or page.get("scan_unverified") or page.get("supplemented")):
+            return False
+        if str(page.get("source") or "text") == "ocr":
+            continue
+        text = re.sub(r"第?\s*\d+\s*页?", "", str(page.get("text") or ""))
+        if len(re.sub(r"\s+", "", text)) < 5:
+            return False
+    return True
+
+
 def _verified_count(criterion: dict, decision, pages: list[dict]) -> tuple[Decimal, str, dict]:
     """AI supplies evidence-backed facts; existing rule engines supply arithmetic."""
     values = dict(decision.facts or {})
@@ -936,6 +960,10 @@ def _verified_count(criterion: dict, decision, pages: list[dict]) -> tuple[Decim
         return score, detail, values
     params = dict(criterion.get("params") or {})
     _validate_objective_rule(criterion, params)
+    # S-1（2026-12-09 用户拍板）：关联页全部读到 → 走细则严格口径（点名证明
+    # 材料缺一即不计入）；仍有未核验扫描/补读页 → 宽口径（按已见描述计入并
+    # 标注「未读原件」）。传给 score_count 决定案例是否计入。
+    params["_pages_fully_read"] = _pages_fully_read(pages)
     amount_tiers = any(isinstance(t, dict) and ("min_amount_yuan" in t or "max_amount_yuan" in t)
                        for t in params.get("tiers") or [])
     facts = BidFacts(text=_page_text(pages))
@@ -3027,8 +3055,13 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
             f"该投标人存在未能读取的附件文档：{listed}。材料完整性判断受限："
             "凡未能在送审页面定位到证据的条款，不得断定『未提供/不存在』——"
             "confirmed_absent 一律为 false，reasoning 注明『未能读取的附件中可能存在该材料』；"
-            "资格/符合性条款不得因未能定位而否决，按存疑结项；主观分按较低档给分并注明存疑。"
+            "资格/符合性条款不得因未能定位而否决，按存疑结项。"
             "已定位到证据的条款照常评审，不受此限制影响。"
+            # 2026-12-09（B-3，run2 速腾实证）：删去「主观分下调档位」的指令。
+            # 该提示此前对该投标人**全部**主观格生效（速腾 6 格合计 −5.09、
+            # 西川 6 格 +0.46——方向与幅度不一，证明它与单格证据无关），且与
+            # 同段「已定位到证据的条款照常评审」自相矛盾。改为不降档、如实评审。
+            "主观项按送审页面实际可见内容评审，不得因系统未读取的页面压低档位。"
         )
     inventory_by_bidder: dict[int, Any] = {}
     inventory_locks = {bid: threading.Lock() for bid in bidder_ids}

@@ -1887,9 +1887,16 @@ def score_count(criterion: dict, params: dict, facts: BidFacts) -> CountResult:
                             + "\n" + str(criterion.get("source_quote") or ""))
             # B3（run261 c27/c28）：严格措辞触发语含「不能提供有效证明」变体
             # （细则原句"不提供或者不能提供有效证明的，不得分"）。
-            strict_proof = (bool(required_flags) and not person_scope
-                            and config.strict_material_proof_enabled()
-                            and re.search(r"不得分|不全|不提供|不能提供", _strict_rule))
+            # S-1（2026-12-09 用户拍板「读不全才宽，读全了就严」）：关联页全部
+            # 读到时，细则点名的证明材料缺一即不计入——不再受「措辞触发语」与
+            # person_scope 限制。run1 致成 c20 的 4 个「仅见描述未见原件」案例
+            # 曾全计入得 6.00（模型自己判 0、人工 0），是测试1 排名翻转的最大单因。
+            # 仍有未核验扫描/补读页时才走宽口径（按已见描述计入并标注「未读原件」）。
+            _fully_read = bool(params.get("_pages_fully_read"))
+            strict_proof = (bool(required_flags) and (
+                _fully_read
+                or (not person_scope and config.strict_material_proof_enabled()
+                    and re.search(r"不得分|不全|不提供|不能提供", _strict_rule))))
             # 宽口径证据分级（2026-12-01 用户拍板 R1/R2）：三件套/人员材料布尔
             # 只作材料完整度标注，不再剔除案例——任一材料 True，或投标文件有该
             # 案例的文字描述（描述证据），即全额计入；只有「无材料且无描述」

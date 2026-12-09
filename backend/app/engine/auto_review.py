@@ -1729,7 +1729,9 @@ def _call(gateway: Gateway, criterion: dict, pages: list[dict], *, data_class: s
         payload["direct_subjective_policy"] = (
             "本项按直接评审模式执行：必须给出 0 到满分的确定分数；"
             "证据引文、冻结子项和 missing_evidence 只用于说明，不得因材料不足、"
-            "子项缺失或部分页面不可读而拒绝给分。材料不足时按较低档位给分并说明。"
+            "子项缺失或部分页面不可读而拒绝给分。按送审页面实际可见内容给分并说明。"
+            # 2026-12-09（B-3）：删去「材料不足时下调档位」的指令——它让读取缺口
+            # 变成主观分压低的理由，与「按可见内容评审」矛盾（run2 速腾 6 格 −5.09）。
             "不得因模型或读取故障给满分或最低分。"
         )
         if payload.get("frozen_subitems"):
@@ -2822,6 +2824,15 @@ def _finish_decision(decision: AutoReviewDecision, criterion: dict, pages: list[
         decision.verdict = "pass" if (decision.score or 0) > 0 else "fail"
         decision.reasoning += "；模型未能引用具体原文，按直接评分结论记录"
         decision.missing_evidence = []
+    if direct_subjective and decision.confirmed_absent and not decision.coverage_complete:
+        # B-2（2026-12-09，run3 派克 c23 0/4、航天 c23 0/6 实证，合计 −10）：
+        # 直评路径此前没有覆盖守卫——非直评分支有「confirmed_absent 且
+        # coverage_complete=False 即抛错」，直评没有等价检查，模型可直接输出
+        # confirmed_absent=true 得 0 分。而系统提示第 5 条本就要求「读取不清、
+        # 证据尚缺，不能推定已提供或已缺失」。只有本格送审页确实覆盖该条内容
+        # 且已读到，才允许判缺失。
+        raise LLMError("材料缺失结论未覆盖本格全部送审页，不得据此判 0；"
+                       "请按送审页面实际可见内容评分")
     if decision.verdict == "unverifiable" and not direct_subjective:
         if not is_external_requirement(criterion) or criterion.get("score_type") not in ("veto", "match"):
             raise LLMError("非外部事实条款不能以无法证实代替自动评审")
@@ -2873,10 +2884,13 @@ def _finish_decision(decision: AutoReviewDecision, criterion: dict, pages: list[
             for page in pages if not _readable(page, use_vision and _page_key(page) in imaged)
         ]
         raise err
+    # B-4（2026-12-09）：读缺补注按**本格送审页**判定，不再看整家页面列表。
+    # 此前用 pages（该投标人全部页）判缺口 → 近乎每格都带这句（实测 86/93 格），
+    # 与该格实际送审了什么无关，成为误导性信号。
     if direct_subjective and any(
-            not _readable(page, use_vision and _page_key(page) in imaged) for page in pages):
+            not _readable(page, use_vision and _page_key(page) in imaged) for page in selected):
         decision.coverage_complete = False
-        decision.reasoning += "；部分材料页存在读取缺口，已按可见内容直接评分"
+        decision.reasoning += "；本格送审页存在读取缺口，已按可见内容直接评分"
     if (is_price_limit_requirement(criterion) and decision.verdict == "fail"
             and decision.confirmed_absent and decision.coverage_complete and decision.missing_evidence):
         # Models sometimes repeat the genuinely absent annual documents in the
