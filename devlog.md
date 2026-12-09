@@ -13,7 +13,7 @@
 | 项 | 状态 |
 |---|---|
 | 主分支 | `main`（2026-12-04 项目包 RAR 导入 **已提交并部署 18200**；此前 2026-12-02 测试8 run233 跨单位误否决修复批次） |
-| 测试基线 | **2045 passed**（全离线不依赖模型，2026-12-04 实测 4 分 32 秒） |
+| 测试基线 | **2207 passed**（2026-12-09 实测 9 分 27 秒，`--deselect tests/test_rar_intake.py` 排除 11 项 RAR 环境债；2026-12-04 时为 2045） |
 | 数据库 | SQLite + SQLAlchemy 2.0，**24 张表**（2026-11-10 实测 `models.py` `__tablename__` 计数），create_all 自动建表 |
 | 部署 | 服务器 Docker 容器 `rpf-agent`（0.0.0.0:18200，`--restart unless-stopped`） |
 | LLM | 云端硅基流动 `deepseek-ai/DeepSeek-V4.1-Flash`（本地 Qwen3-8B 已于 10-21 下线停容器） |
@@ -505,6 +505,22 @@
 **F-3 第三层校准一并移除（2026-12-09 用户拍板「删」）**：`data/calibration/default.json` 的 `subjective_models` 是 **ridge 回归拟合系数**（`standardized_pairwise_ridge`、15 样本、`source_runs: [175,176,177]`、拟合脚本不在仓库），套在主观分子项合计上，属评分后第三层改写。实测 runs 1-3 触发 0 次（子项签名 `["1","1","2","2","2","1"]` 不匹配，休眠），但与另两层同类、拟合目标无从考证，一并删除。保留 `scale_text`（纯文字评分标尺 0/25/50/75/100% 档位描述，注入 prompt 用，**不改任何分数**）。连同 `_calibrate_subjective_total`/`_legacy_subjective_calibration`/`_subjective_calibration_features`/`_model_maxima_match` 及 `calibration_profile().subjective_models` 一并移除；删旧 `test_subjective_subitem_calibration` 里 5 项校准测试（含 `test_test6_subitem_calibration_meets_manual_tolerance`——**直接断言校准后与人工分的容差，属对答案拟合**），改为禁词扫描。三层评分后校准至此**全部清零**。
 
 **批次二/三未做**：读取与定位（A-1~A-7、L-1~L-5）、口径与送审（S-1~S-3、B-1~B-4、E-1 .doc），见执行方案。
+
+### 2.29 规则编译链路加固批次一（2026-12-09，P0-1…P0-7，西奥001 实证）
+
+> 西奥001（151 页、评分表无表头）编译只出 71 分、否决项静默丢失、价格公式被确定性层改写。执行方案 `docs/执行方案-编译加固-20261209.md`，证据快照 `_scratch/xiao001/`。四层根因（两轮真实编译+线上对照实证）：①30k 关键词选段把 p45-47 挤掉（29 分，TOTAL 71 与入选分精确吻合）；②类别回扫命中 p44 表格折行残片「置报价评分标」（含「报价评分」）→ 两条技术项误归 price，副作用 PRICE_WEIGHT_RANGE 报 4.50（旧口径取价格类第一条）；③`enrich_extracted` 无条件覆盖，把模型正确的 deviation_deduct+average_trimmed 改成 benchmark_ratio+average（仅 warn）；④分块返回字面 `{"criteria": []}` 无任何告警，9 条否决项静默丢失而 TOTAL 只统计计分项查不出（分块边界探针：营业执照@10898∈块1/4、委托代理人@13278∈块2/4）。
+
+**批次一七提交（验收全量绿，2026-12-09 实测 2207 passed，`--deselect tests/test_rar_intake.py` 排除 RAR 环境债）**：
+
+- **P0-1**（`93e6e07`）评分章强制入选（第X章结构识别，不参与 30k 关键词竞争）+ 保护区间改章级锚定（弃「末次出现」）+ 丢页 `COVERAGE_WARN`；
+- **P0-2**（`7c45c6d`）评分相关块抽空 → 强调重试一次（提示词变化绕开 LLM 磁盘缓存），仍空落 `EXTRACTION_EMPTY`；
+- **P0-3**（`f748893`）回扫候选 = 整行 + 首空格段（因素名与明细空格拼接的超长行）+ 相邻短行折行合并，遇章节编号行止扫（不跨分部借标题）；
+- **P0-4**（`09a85d8`）价格措辞通用解析：「每增/减 X% 扣 Y 分」双向、「去掉六分之一…最低价和相同家数最高价」→ average_trimmed + trim_ratio=1/N（中文数字家数门槛）、「最高报价即为评标基准价」→ highest（间隙 30 字容单元格交错）；按条目名回查 2.2.2 基准句并入 `_price_source` 供冻结前仲裁；强截尾信号解析不出时禁止降级 average；
+- **P0-5**（`d168633`）`enrich_extracted` 只补缺不覆盖（`BID_EVAL_ENRICH_FILL_ONLY` 默认开、置 0 回退）；窗口解析冲突留 `_label_mismatch` 交 `PRICE_FORMULA_SOURCE_MISMATCH` 人工裁决，**名称回查的基准句（本条目名下明示定义）仍权威覆盖**；
+- **P0-6**（`c76d5cb`）分部声明正则括号可选（「（1）技术部分10 分」形态）+ 0 分声明跳过 + 扫描限评分章文本；新增 `VETO_ITEMS_MISSING`（文档有资格/否决内容而包内零否决零资格）；`PRICE_WEIGHT_RANGE` 改价格类**公式项合计**；
+- **P0-7**（`dc0e1d7`）引擎 `highest` 基准法 + strict 白名单（此前非 strict 路径会静默落平均值）。
+
+**西奥001 run3 真实编译验收**：TOTAL 71→**100**、否决 0→**27**、p45-47 回补（forced=42-52、dropped_scoring=∅）、更新实施方案/安全环保=technical、电梯报价 deviation_deduct+average_trimmed+0.5/0.25、旧电梯 **highest**+0.5（模型 average → 名称回查归一并留痕）、EXTRACTION_EMPTY（块1/4、2/4 重试后仍空）与价格权重合计 65 告警均生效。残余（非本批次范围）：业绩/安装供货期/电梯性能的类别桶仍靠模型自报（p46/47 页内无可回扫标题，待批次三骨架对账）；LEVEL_OVERLAP×12 为原文档位「（不含）」边界设计行为。**未部署**；批次二 P1-1（报价字段告警）、批次三 P2（无表头骨架+闭合对账）未做。
 
 ## 三、技术债登记（当前已知欠账）
 
