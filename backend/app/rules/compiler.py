@@ -1077,15 +1077,127 @@ def _load_tender_pages(document_id: int) -> list[tuple[int, str]]:
     return [(int(no), clean_ocr_tags(txt or "")) for no, txt in rows]
 
 
+# ── P0-1 评分章识别与强制入选（2026-12-09，西奥001 实证：30k 关键词竞争把评分表
+# 续页 p45-47 挤掉，29 分不进 LLM，TOTAL 只有 71）────────────────────────────
+_RE_CHAPTER_HEAD = re.compile(r"^第\s*[一二三四五六七八九十百零〇\d]+\s*[章节部分]")
+_RE_PAGE_NUM_TAIL = re.compile(r"[\s\.…·]*\d{1,3}\s*$")   # 目录行尾页码
+_RE_DOT_LEADER = re.compile(r"\.{3,}|…{1,}")               # 目录点线
+_RE_XREF = re.compile(r"见第?\s*\d")                       # 「评标办法见第90页」交叉引用
+_RE_SCORE_PAREN = re.compile(r"[（(]\s*\d+(?:\.\d+)?\s*分\s*[）)]")  # 「（4.5 分）」因素行
+_SCORING_TITLE_KWS = ("评标细则", "评分细则", "评标办法", "评分办法")
+_STRONG_SCORING_KWS = ("评标细则", "评分细则", "评分标准", "评审因素", "分值构成", "评分内容")
+_HEAD_MAX_LEN = 16   # 真章头短（「第三章」「第六部分」）；表格交叉引用行长（>16）
+_TITLE_HEAD_WINDOW = 5  # 标题向上找章头的行数窗口（含同行）
+
+
+def _is_clean_scoring_title(line: str) -> bool:
+    """干净的评分章标题行（非目录行、非交叉引用、非正文句）。"""
+    t = line.strip()
+    if not t or len(t) > 40 or any(mark in t for mark in ("。", "，", "；")):
+        return False
+    if not any(k in t for k in _SCORING_TITLE_KWS):
+        return False
+    return not (_RE_PAGE_NUM_TAIL.search(t) or _RE_DOT_LEADER.search(t) or _RE_XREF.search(t))
+
+
+def _is_clean_chapter_head(line: str) -> bool:
+    """干净的「第X章/节/部分」章头行（章起点/终点信号）。"""
+    t = line.strip()
+    if not t or len(t) > _HEAD_MAX_LEN or not _RE_CHAPTER_HEAD.match(t):
+        return False
+    return not (_RE_PAGE_NUM_TAIL.search(t) or _RE_DOT_LEADER.search(t))
+
+
+def _page_has_scoring_content(text: str) -> bool:
+    """页含实质评分内容（丢页告警判据）。
+
+    目录页/投标格式页只零星提及「评标办法」（单关键词命中）不算；强关键词命中、
+    评分档关键词 ≥2、或「（N 分）」因素行 ≥2 才算实质评分内容。
+    """
+    t = text or ""
+    if any(k in t for k in _STRONG_SCORING_KWS):
+        return True
+    if sum(1 for k in COMPILE_TIERS[0][1] if k in t) >= 2:
+        return True
+    return len(_RE_SCORE_PAREN.findall(t)) >= 2
+
+
+def _scoring_chapter_pages(pages: list[tuple[int, str]]) -> set[int]:
+    """评分章（评标办法/评分细则…）覆盖的页码集合；识别失败返回空集。
+
+    章起点 = 干净评分标题行且其上 _TITLE_HEAD_WINDOW 行内（含同行）有干净章头；
+    章终点 = 其后第一个干净章头页（不含）；直到文末无章头时回退到最后一个含
+    实质评分内容的页（防无章结构的文档把整本强制入选）。
+    TOC 行（尾页码/点线）与「见第90 页」交叉引用由标题/章头清洗排除。
+    """
+    forced: set[int] = set()
+    n = len(pages)
+    for i, (_no, text) in enumerate(pages):
+        lines = (text or "").split("\n")
+        candidate = False
+        for idx, line in enumerate(lines):
+            if not _is_clean_scoring_title(line):
+                continue
+            if any(
+                _is_clean_chapter_head(lines[j])
+                for j in range(max(0, idx - _TITLE_HEAD_WINDOW + 1), idx + 1)
+            ):
+                candidate = True
+                break
+        if not candidate:
+            continue
+        end = n - 1
+        for j in range(i + 1, n):
+            if any(_is_clean_chapter_head(ln) for ln in (pages[j][1] or "").split("\n")):
+                end = j - 1
+                break
+        else:
+            last = i
+            for j in range(i, n):
+                if _page_has_scoring_content(pages[j][1]):
+                    last = j
+            end = last
+        forced.update(no for no, _t in pages[i:end + 1])
+    return forced
+
+
+def _forced_spans(
+    selected: list[tuple[int, str]], forced: set[int]
+) -> list[tuple[int, int]]:
+    """强制入选页在输出文本中的连续字符区间（供 split_for_extraction 分块保护）。"""
+    spans: list[tuple[int, int]] = []
+    start: int | None = None
+    end = 0
+    off = 0
+    for no, t in selected:
+        if no in forced:
+            if start is None:
+                start = off
+            end = off + len(t)
+        elif start is not None:
+            spans.append((start, end))
+            start = None
+        off += len(t) + 1  # 页间 join 换行
+    if start is not None:
+        spans.append((start, end))
+    return spans
+
+
 def select_compile_text(pages: list[tuple[int, str]], budget: int = MAX_COMPILE_CHARS) -> tuple[str, dict]:
     """章节感知选取：预算内优先保住评分办法，再补资格与否决依据。
 
     输出始终按页序拼接，页间以换行相连——与 ``_load_tender_text`` 同源同序，
     因此 LLM 给出的 quote 仍能在 document_pages 上逐字定位核验。
 
+    P0-1（2026-12-09）：评分章页**强制入选**、不参与关键词档竞争（西奥001 实证：
+    30k 竞争把评分表续页 p45-47 挤掉，29 分不进 LLM）。meta 额外记录
+    forced_pages（强制页）、scoring_spans（评分章字符区间，分块保护）、
+    dropped_scoring_pages（丢弃的实质评分页，COVERAGE_WARN 素材）。
+
     返回 (text, meta)，meta 记录各档入选页数与是否发生裁剪，便于审计与排查。
     """
     full = "\n".join(t for _no, t in pages)
+    forced = _scoring_chapter_pages(pages)
     if len(full) <= budget:
         return full, {
             "truncated": False,
@@ -1093,12 +1205,16 @@ def select_compile_text(pages: list[tuple[int, str]], budget: int = MAX_COMPILE_
             "total_chars": len(full),
             "pages": [no for no, _t in pages],
             "tiers": {},
+            "forced_pages": sorted(forced),
+            "scoring_spans": _forced_spans(pages, forced),
+            "dropped_scoring_pages": [],
         }
 
     by_page = dict(pages)
-    chosen: set[int] = set()
-    used = 0
-    tier_hits: dict[str, int] = {}
+    # P0-1：评分章强制入选先占预算（宁可挤掉低信息量页，不丢评分表）
+    chosen: set[int] = set(forced)
+    used = sum(len(by_page[no]) + 1 for no in forced)
+    tier_hits: dict[str, int] = {"forced": len(forced)}
     for name, keywords in COMPILE_TIERS:
         # 关键词只出现在章节首页是常态：续页（如"符合性审查"否决情形 (2)-(15)）自身零命中，
         # 若只按本页命中排序，续页会被同档位里低信息量的页挤掉。这里给相邻页半个权重，
@@ -1147,12 +1263,19 @@ def select_compile_text(pages: list[tuple[int, str]], budget: int = MAX_COMPILE_
         tier_hits["fill"] = len(chosen) - sum(tier_hits.values())
 
     selected = [(no, t) for no, t in pages if no in chosen]
+    dropped = [no for no, _t in pages if no not in chosen]
     meta = {
         "truncated": True,
         "chars": sum(len(t) + 1 for _no, t in selected),
         "total_chars": len(full),
         "pages": [no for no, _t in selected],
         "tiers": tier_hits,
+        "forced_pages": sorted(forced),
+        "forced_over_budget": used > budget,
+        "scoring_spans": _forced_spans(selected, forced),
+        "dropped_scoring_pages": [
+            no for no in dropped if _page_has_scoring_content(by_page[no])
+        ],
     }
     return "\n".join(t for _no, t in selected), meta
 
@@ -1376,8 +1499,12 @@ def _persist_criterion(
     return crit.id, citation_id
 
 
-def run_validations(package_id: int) -> list[dict]:
-    """跑 12 条校验器并把 findings 落库（confirm/freeze 前置）。"""
+def run_validations(package_id: int, selection_meta: dict | None = None) -> list[dict]:
+    """跑 12 条校验器并把 findings 落库（confirm/freeze 前置）。
+
+    selection_meta：编译期选段元数据（P0-1）。仅编译路径传入；后续 confirm/编辑
+    重跑不传 → COVERAGE_WARN 不复现（丢页事实仍留在 Job.result_json 审计里）。
+    """
     from app.rules.validators import run_validators as run_checks
     from app.services.rule_service import load_criteria_for_snapshot
 
@@ -1418,7 +1545,8 @@ def run_validations(package_id: int) -> list[dict]:
                 select(DocNode.id).where(DocNode.document_id == source_doc, DocNode.node_id == node_id)
             ).first() is not None
 
-    findings = run_checks(snapshot, node_exists=_node_exists, document_text=doc_text)
+    findings = run_checks(snapshot, node_exists=_node_exists, document_text=doc_text,
+                          selection_meta=selection_meta)
     # Finding.subject_id 是 criterion code（字符串）；落库列是 Integer，
     # 解析成数据库 id，前端才能把 issue 定位到具体规则。
     code_to_id = {c["code"]: c.get("id") for c in criteria}
@@ -1449,10 +1577,35 @@ def run_validations(package_id: int) -> list[dict]:
 def _protected_scoring_span(text: str) -> tuple[int, int] | None:
     """评标细则章节在选段文本中的字符区间（分块时不切开）。
 
-    取最后一个章节标题（评标细则/评分细则/评标办法/评分办法）到文本尾——
-    评标办法通常在文档尾部，标题之前是目录等干扰项；报价段/证明材料都在
-    该区间内，整段原子化即可保证细则表不被 chunk 边界切开。
+    章级锚定（P0-1）：取第一个「干净评分标题行且上 _TITLE_HEAD_WINDOW 行内有
+    干净章头」的位置，到下一个章头行（或文本尾）。旧实现取**末次**关键词出现，
+    后文提及（西奥001 实证：投标格式页 p132 提及「评标办法」）会把保护区间带到
+    错误位置，真正的评分表反而失去保护被 chunk 切开。
+    无章结构时回退旧行为（末次关键词出现 → 文本尾）。
     """
+    lines = text.split("\n")
+    offsets: list[int] = []
+    off = 0
+    for ln in lines:
+        offsets.append(off)
+        off += len(ln) + 1
+    for idx, line in enumerate(lines):
+        if not _is_clean_scoring_title(line):
+            continue
+        head_idx = None
+        for j in range(idx, max(-1, idx - _TITLE_HEAD_WINDOW), -1):
+            if _is_clean_chapter_head(lines[j]):
+                head_idx = j
+                break
+        if head_idx is None:
+            continue
+        end = len(text)
+        for j in range(idx + 1, len(lines)):
+            if _is_clean_chapter_head(lines[j]):
+                end = offsets[j]
+                break
+        return (offsets[head_idx], end)
+    # 回退：无章结构（与旧行为一致）——末次关键词出现 → 文本尾
     title = None
     for m in re.finditer(r"评标细则|评分细则|评标办法|评分办法", text):
         title = m.start()
@@ -1497,7 +1650,17 @@ def compile_rules(
     # 分块抽取：长招标文件的规则集合可能远超单次输出上限（99 页文档实测 12000
     # tokens 仍被截断）。按字符预算切块分别抽取，再合并去重——每块输入小，
     # 输出空间充足，模型不会中途被截断。
-    chunks = split_for_extraction(text, protected_spans=[s] if (s := _protected_scoring_span(text)) else None)
+    # P0-1：优先用选段期算好的评分章区间（页级，准确）；无则回退文本级章锚定。
+    # 超长 span（>2× 分块尺寸）放弃保护，避免整章塞进单块导致输出 JSON 截断。
+    spans = sel.get("scoring_spans") or (
+        [s] if (s := _protected_scoring_span(text)) else None
+    )
+    if spans:
+        _span_limit = int(config.compile_chunk_chars() * 2)
+        spans = [
+            s for s in spans if 0 <= s[0] < s[1] <= len(text) and s[1] - s[0] <= _span_limit
+        ] or None
+    chunks = split_for_extraction(text, protected_spans=spans)
     criteria_acc: list[ExtractedCriterion] = []
     result_model: str | None = None
     for idx, chunk in enumerate(chunks, start=1):
@@ -1575,7 +1738,7 @@ def compile_rules(
     apply_category_from_nodes(package_id)
     enrich_descriptions_from_nodes(package_id)
 
-    run_validations(package_id)
+    run_validations(package_id, selection_meta=sel)
     return package_id
 
 

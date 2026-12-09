@@ -174,6 +174,7 @@ def run_validators(
     total_max: Decimal | str | int | None = None,
     price_weight_range: tuple[Decimal | str | int, Decimal | str | int] | None = None,
     document_text: str | None = None,
+    selection_meta: dict | None = None,
 ) -> list[Finding]:
     """按顺序跑全部校验器，返回 findings（error 在前）。
 
@@ -181,6 +182,7 @@ def run_validators(
     缺省时保持原行为：total_max 取 snapshot.package.total_max 或 100，
     price_weight_range 取 (10, 60)。
     document_text 为招标文件全文（提供时启用 ⑬ 分部覆盖检查；模板/法条包不传）。
+    selection_meta 为编译期选段元数据（提供时启用 ⑭ 选段丢页告警；仅编译路径传）。
     """
     findings: list[Finding] = []
     criteria = snapshot.get("criteria", [])
@@ -498,6 +500,18 @@ def run_validators(
     # ⑬ 分部覆盖（document_text 提供时启用，见 _check_part_coverage）
     if document_text:
         findings += _check_part_coverage(document_text, criteria)
+
+    # ⑭ 选段丢页告警（P0-1）：截断选段丢弃了含实质评分内容的页——评分细则可能
+    # 不完整（西奥001 实证丢 29 分）。仅编译期传 selection_meta 时判定。
+    _dropped = (selection_meta or {}).get("dropped_scoring_pages") or []
+    if _dropped:
+        findings.append(Finding(
+            "COVERAGE_WARN", "warn",
+            f"编译选段截断，含评分内容的页未送入抽取：第 {'、'.join(str(p) for p in _dropped)} 页",
+            "package", None,
+            hint="评分细则可能不完整：核对 TOTAL_SCORE 与分部覆盖，必要时检查章识别"
+                 "（无「第X章」结构的文档靠关键词档兜底）并人工补录评分项",
+        ))
 
     # ④ 已并入 ①（闭合检查包含连续性）；这里保留 code 稳定性说明
     errors = [f for f in findings if f.severity == "error"]
