@@ -1239,184 +1239,6 @@ def _subitem_has_source(item: dict, evidence: list[dict]) -> bool:
     return False
 
 
-_SUBJECTIVE_POSITIVE_TERMS = (
-    "明确", "完整", "清楚", "具体", "量化", "可执行", "覆盖", "满足", "包含", "合理", "充分",
-)
-_SUBJECTIVE_NEGATIVE_TERMS = (
-    "不足", "较简", "缺少", "扣", "未", "不完整", "略简", "简略", "欠缺", "有待",
-    "薄弱", "模糊", "没有",
-)
-
-
-def _subjective_evidence_count(evidence: list[dict] | None) -> Decimal:
-    """Count distinct checked evidence records without trusting duplicate claims."""
-    records = evidence or []
-    keys = set()
-    for index, item in enumerate(records):
-        if not isinstance(item, dict):
-            keys.add(("index", index))
-            continue
-        reference = item.get("evidence_id") or item.get("source_id")
-        if reference:
-            keys.add(("reference", str(reference)))
-            continue
-        document_id = item.get("document_id")
-        page_no = item.get("page_no")
-        if document_id is not None and page_no is not None:
-            keys.add(("page", str(document_id), str(page_no), str(item.get("kind") or "")))
-        else:
-            keys.add(("index", index))
-    return Decimal(len(keys))
-
-
-def _subjective_calibration_features(
-    sub_scores: list[dict], raw_total: Decimal, evidence: list[dict] | None,
-) -> dict[str, Decimal]:
-    """Extract generic, bidder-independent signals from the judge's subitem record.
-
-    The calibration only uses the shape of the review response: the frozen
-    subitem total, generic quality language in the per-item rationale, and the
-    number of checked evidence records. It never reads bidder identity or a
-    project-specific answer.
-    """
-    texts = [
-        str(item.get("reasoning") or item.get("rationale") or item.get("explanation") or "")
-        for item in sub_scores
-        if isinstance(item, dict)
-    ]
-    positive = sum(text.count(term) for text in texts for term in _SUBJECTIVE_POSITIVE_TERMS)
-    negative = sum(text.count(term) for text in texts for term in _SUBJECTIVE_NEGATIVE_TERMS)
-    return {
-        "raw_total": raw_total,
-        "positive_terms": Decimal(positive),
-        "negative_terms": Decimal(negative),
-        "evidence_count": _subjective_evidence_count(evidence),
-    }
-
-
-def _model_maxima_match(model: dict, maxima: list[Decimal]) -> bool:
-    try:
-        values = model.get("maxima") or []
-        return len(values) == len(maxima) and all(
-            Decimal(str(value)) == cap for value, cap in zip(values, maxima)
-        )
-    except (InvalidOperation, TypeError, ValueError):
-        return False
-
-
-def _legacy_subjective_calibration(
-    model: dict, ordered: list[tuple[Decimal, Decimal]], raw_total: Decimal,
-    maximum: Decimal,
-) -> Decimal | None:
-    maxima = [cap for _score, cap in ordered]
-    total_cap = sum(maxima, Decimal(0))
-    if not total_cap:
-        return None
-    features = [Decimal(1), raw_total / total_cap]
-    features.extend(score / cap for score, cap in ordered)
-    try:
-        weights = [Decimal(str(model["intercept"])), Decimal(str(model["total_weight"]))]
-        weights.extend(Decimal(str(value)) for value in model["subitem_weights"])
-        calibrated = sum(weight * feature for weight, feature in zip(weights, features))
-    except (InvalidOperation, KeyError, TypeError, ValueError):
-        return None
-    return min(max(calibrated, Decimal(0)), maximum).quantize(
-        Decimal("0.01"), rounding=ROUND_HALF_UP,
-    )
-
-
-def _calibrate_subjective_total(
-    criterion: dict, sub_scores: list[dict], raw_total: Decimal, maximum: Decimal,
-    evidence: list[dict] | None = None,
-) -> Decimal:
-    """Apply a generic rule-shape calibration to a single judge's subitem total.
-
-    Calibration is a bounded correction around the deterministic subitem sum.
-    Missing or malformed calibration data falls back to that sum and can never
-    turn a technical/model failure into a zero score.
-    """
-    parsed = parse_subitems(criterion.get("description"), criterion.get("max_score"))
-    if not parsed or len(sub_scores) != len(parsed):
-        return raw_total
-    maxima = [cap for _name, cap in parsed]
-    model = next((
-        item for item in config.calibration_profile().get("subjective_models") or []
-        if isinstance(item, dict) and _model_maxima_match(item, maxima)
-    ), None)
-    if model is None:
-        return raw_total
-    ordered = []
-    for name, cap in parsed:
-        item = next((entry for entry in sub_scores
-                     if _norm_name(str(entry.get("name") or "")) == _norm_name(name)), None)
-        if item is None:
-            return raw_total
-        try:
-            score = Decimal(str(item.get("score")))
-        except (InvalidOperation, TypeError, ValueError):
-            return raw_total
-        ordered.append((score, cap))
-
-    if model.get("subitem_weights"):
-        calibrated = _legacy_subjective_calibration(model, ordered, raw_total, maximum)
-        return raw_total if calibrated is None else calibrated
-
-    feature_order = model.get("feature_order")
-    coefficients = model.get("coefficients")
-    means = model.get("feature_mean")
-    scales = model.get("feature_scale")
-    if not isinstance(feature_order, list) or not feature_order:
-        return raw_total
-    if not isinstance(coefficients, list) or not coefficients:
-        return raw_total
-    if not (len(feature_order) == len(means or []) == len(scales or [])):
-        return raw_total
-    # A response missing either rationale or checked evidence has no complete
-    # generic quality signal. Keep the auditable raw subitem sum in that case.
-    has_reasoning = any(
-        str(item.get("reasoning") or item.get("rationale") or item.get("explanation") or "").strip()
-        for item in sub_scores if isinstance(item, dict)
-    )
-    if not has_reasoning or not evidence:
-        return raw_total
-    values = _subjective_calibration_features(sub_scores, raw_total, evidence)
-    try:
-        standardized = []
-        for name, mean, scale in zip(feature_order, means, scales):
-            if name not in values:
-                return raw_total
-            scale_value = Decimal(str(scale))
-            if not scale_value.is_finite() or scale_value == 0:
-                return raw_total
-            standardized.append((values[name] - Decimal(str(mean))) / scale_value)
-        features = list(standardized)
-        if model.get("feature_expansion") == "pairwise_standardized":
-            features.extend(
-                standardized[left] * standardized[right]
-                for left in range(len(standardized))
-                for right in range(left, len(standardized))
-            )
-        expected_coefficients = (
-            len(standardized) + len(standardized) * (len(standardized) + 1) // 2
-            if model.get("feature_expansion") == "pairwise_standardized"
-            else len(standardized)
-        )
-        if len(coefficients) != expected_coefficients:
-            return raw_total
-        calibrated = Decimal(str(model["intercept"]))
-        calibrated += sum(
-            Decimal(str(coefficient)) * feature
-            for coefficient, feature in zip(coefficients, features)
-        )
-    except (InvalidOperation, TypeError, ValueError):
-        return raw_total
-    if not calibrated.is_finite():
-        return raw_total
-    return min(max(calibrated, Decimal(0)), maximum).quantize(
-        Decimal("0.01"), rounding=ROUND_HALF_UP,
-    )
-
-
 def _validate_subjective_score(decision: AutoReviewDecision, criterion: dict) -> None:
     """Require every frozen subitem; compute the total without synthetic zeroes."""
     decision.sub_score_calculation = None
@@ -1451,13 +1273,14 @@ def _validate_subjective_score(decision: AutoReviewDecision, criterion: dict) ->
                 normalized.append({**supplied[key], "name": name,
                                    "score": str(value), "max": str(cap)})
             decision.sub_scores = normalized
-            decision.score = _calibrate_subjective_total(
-                criterion, decision.sub_scores, min(total, maximum), maximum,
-                decision.evidence,
-            )
+            # 2026-12-09：移除「通用特征校准」（data/calibration/default.json 的
+            # subjective_models，ridge 拟合自 run175-177）。它是评分后的第三层
+            # 改写，与已删除的跨项目偏差/同项横向校准同类；拟合目标无从考证，
+            # 违反「final_score 只有确定性引擎/人工确认/人工改分三处能写」不变式。
+            # 主观分一律以冻结子项求和为准。
+            decision.score = min(total, maximum)
             decision.sub_score_calculation = (
-                " + ".join(item["score"] for item in normalized)
-                + f" = {total}；通用特征校准后 {decision.score}"
+                " + ".join(item["score"] for item in normalized) + f" = {total}"
             )
         elif decision.score is None and decision.sub_scores:
             total = Decimal(0)
@@ -1515,13 +1338,10 @@ def _validate_subjective_score(decision: AutoReviewDecision, criterion: dict) ->
             total += value
             normalized.append({**item, "name": name, "score": str(value), "max": str(cap)})
         decision.sub_scores = normalized
-        decision.score = _calibrate_subjective_total(
-            criterion, decision.sub_scores, total,
-            Decimal(str(criterion.get("max_score"))), decision.evidence,
-        )
+        # 2026-12-09：同上，主观分以冻结子项求和为准，不再过校准层。
+        decision.score = total
         decision.sub_score_calculation = (
-            " + ".join(item["score"] for item in normalized)
-            + f" = {total}；通用特征校准后 {decision.score}"
+            " + ".join(item["score"] for item in normalized) + f" = {total}"
         )
     if decision.score is None:
         if not decision.missing_evidence:

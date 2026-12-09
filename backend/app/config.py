@@ -410,12 +410,17 @@ def job_workers() -> int:
 
 
 def calibration_profile() -> dict:
-    """主观档位校准参数（data/calibration/<name>.json，2026-10-27 训练集校准）。
+    """评分标尺文本（data/calibration/<name>.json）。
 
     env `BID_EVAL_CALIBRATION_PROFILE` 选文件名（默认 "default"）。文件缺失/坏
     JSON → 空 profile（纯细则文本驱动，不注入任何尺度提示）。返回
-    {"version":..., "scale_text":..., "subjective_models":...}，version 落
-    ai_raw_json 供审计还原。
+    {"version":..., "scale_text":...}，version 落 ai_raw_json 供审计还原。
+
+    2026-12-09：原先还带 `subjective_models`（ridge 拟合自 run175-177 的系数，
+    评分后改写主观分子项合计），已随三层评分后校准一并移除——它与跨项目偏差、
+    同项横向校准同类，都会在落库后改写 final_score，且拟合目标无从考证。
+    现在只保留 `scale_text`：纯文字评分标尺（0/25/50/75/100% 档位描述），
+    注入 prompt 用，不改任何分数。
     """
     import json as _json
 
@@ -424,11 +429,10 @@ def calibration_profile() -> dict:
     try:
         data = _json.loads(path.read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001 —— 缺失/坏文件都不阻断评分
-        return {"version": "", "scale_text": "", "subjective_models": []}
+        return {"version": "", "scale_text": ""}
     return {
         "version": str(data.get("version") or ""),
         "scale_text": str(data.get("scale_text") or ""),
-        "subjective_models": data.get("subjective_models") or [],
     }
 
 

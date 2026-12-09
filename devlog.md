@@ -500,7 +500,9 @@
 
 **运维**：①取证期 `docker exec printenv` 把 `BID_EVAL_LLM_API_KEY`/`BID_EVAL_VISION_API_KEY` 明文打进日志，**需轮换**；②扫描页文本写入会改 `parsed_pages_sha256` → **必须重解析 + 新建运行**，run1/2/3 不能续跑；③`_scratch/run123/forensics/` 的取证脚本在 `backend/app/__pycache__` 留下 12 个 `.pyc`（未删，删除同属写操作）。
 
-**本轮不修（挂起）**：授权书落款日期 2099-12-31/2047-05-24 的核验；无效标剔出基准价；run1/2/3 存量 3 格显式重算（新建运行自然重算）。另有第三层校准 `data/calibration/default.json`（`subjective_models`，ridge 拟合自 run175-177）**待用户裁定**——实测 runs 1-3 触发 0 次（子项签名不匹配），当前休眠。
+**本轮不修（挂起）**：授权书落款日期 2099-12-31/2047-05-24 的核验；无效标剔出基准价；run1/2/3 存量 3 格显式重算（新建运行自然重算）。
+
+**F-3 第三层校准一并移除（2026-12-09 用户拍板「删」）**：`data/calibration/default.json` 的 `subjective_models` 是 **ridge 回归拟合系数**（`standardized_pairwise_ridge`、15 样本、`source_runs: [175,176,177]`、拟合脚本不在仓库），套在主观分子项合计上，属评分后第三层改写。实测 runs 1-3 触发 0 次（子项签名 `["1","1","2","2","2","1"]` 不匹配，休眠），但与另两层同类、拟合目标无从考证，一并删除。保留 `scale_text`（纯文字评分标尺 0/25/50/75/100% 档位描述，注入 prompt 用，**不改任何分数**）。连同 `_calibrate_subjective_total`/`_legacy_subjective_calibration`/`_subjective_calibration_features`/`_model_maxima_match` 及 `calibration_profile().subjective_models` 一并移除；删旧 `test_subjective_subitem_calibration` 里 5 项校准测试（含 `test_test6_subitem_calibration_meets_manual_tolerance`——**直接断言校准后与人工分的容差，属对答案拟合**），改为禁词扫描。三层评分后校准至此**全部清零**。
 
 **批次二/三未做**：读取与定位（A-1~A-7、L-1~L-5）、口径与送审（S-1~S-3、B-1~B-4、E-1 .doc），见执行方案。
 

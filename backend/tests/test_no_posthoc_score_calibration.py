@@ -29,10 +29,17 @@ FORBIDDEN_SYMBOLS = (
     "multi_project_bias_enabled",
     "multi_project_bias_profile",
     "subjective_relative_calibration_enabled",
+    # 第三层（2026-12-09 一并移除）：data/calibration/default.json 的
+    # subjective_models，ridge 拟合自 run175-177，套在主观分子项合计上
+    "_calibrate_subjective_total",
+    "_legacy_subjective_calibration",
+    "_subjective_calibration_features",
+    "_model_maxima_match",
 )
 FORBIDDEN_AUDIT_KEYS = (
     "multi_project_bias",
     "subjective_relative_calibration",
+    "subjective_models",
 )
 FORBIDDEN_FILES = (
     REPO / "data" / "calibration" / "multi_project_bias.json",
@@ -86,6 +93,18 @@ def test_no_calibration_audit_keys_anywhere_in_app():
 def test_calibration_artifacts_are_gone():
     for path in FORBIDDEN_FILES:
         assert not path.exists(), f"拟合产物仍在仓库：{path}"
+
+
+def test_shipped_scale_profile_has_no_fitted_models():
+    """随包发布的 data/calibration/default.json 只留评分标尺文本，不带拟合系数。"""
+    import json
+
+    path = REPO / "data" / "calibration" / "default.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert "subjective_models" not in data, "default.json 仍带 ridge 拟合模型"
+    assert set(data) <= {"version", "scale_text"}
+    # scale_text 是纯文字评分标尺（0/25/50/75/100% 档位描述），注入 prompt 用
+    assert data.get("scale_text"), "scale_text 是合法的评分标尺文本，应保留"
 
 
 def test_multi_project_bias_env_is_ignored():

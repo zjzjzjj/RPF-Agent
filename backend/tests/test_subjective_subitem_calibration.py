@@ -100,118 +100,29 @@ def test_direct_subjective_selects_evidence_for_every_subitem() -> None:
     }
 
 
-def test_test6_subitem_calibration_meets_manual_tolerance(monkeypatch) -> None:
+def test_subitem_sum_is_never_post_processed():
+    """2026-12-09：主观分以冻结子项求和为准，不得再过任何评分后校准层。
+
+    此处原有 5 项校准测试（含 test_test6_subitem_calibration_meets_manual_tolerance
+    ——直接断言校准后与人工分的容差，属对答案拟合）。三层评分后校准
+    （跨项目偏差 / 同项横向 / 通用特征 subjective_models）已于 2026-12-09
+    全部移除，见 docs/执行方案-20261209-读取与口径.md。
+    """
     from app.engine import auto_review
 
-    profile = json.loads(DEFAULT_CALIBRATION.read_text(encoding="utf-8"))
-    monkeypatch.setattr(auto_review.config, "calibration_profile", lambda: profile)
-    manual = json.loads(MANUAL.read_text(encoding="utf-8"))
-    cases = _load_inputs()
-    for code in ("c46", "c47"):
-        expected = [Decimal(value) for value in manual["manual_subjective"][code]]
-        actual = []
-        for case, expected_value in zip(
-            (item for item in cases if item["criterion"] == code), expected
-        ):
-            evidence = [
-                {"evidence_id": f"R{index}"}
-                for index in range(int(case["evidence_count"]))
-            ]
-            decision = _decision(case["sub_scores"], evidence)
-            _validate_subjective_score(decision, _rule_for(case))
-            actual.append(decision.score)
-            assert decision.score is not None
-        errors = [abs(got - want) for got, want in zip(actual, expected)]
-        assert max(errors) <= Decimal("0.50"), (code, actual, expected)
-        assert sum(errors, Decimal(0)) / Decimal(len(errors)) <= Decimal("0.30"), (code, actual, expected)
+    for name in ("_calibrate_subjective_total", "_legacy_subjective_calibration",
+                 "_subjective_calibration_features", "_model_maxima_match",
+                 "_subjective_evidence_count"):
+        assert not hasattr(auto_review, name), f"{name} 被重新引入"
 
 
-def test_calibration_uses_generic_features_without_bidder_answers() -> None:
-    profile = json.loads(DEFAULT_CALIBRATION.read_text(encoding="utf-8"))
-    payload = json.dumps(profile, ensure_ascii=False)
-    manual = json.loads(MANUAL.read_text(encoding="utf-8"))
-    forbidden = [item["name"] for item in manual["bidder_order"]]
-    assert not any(name in payload for name in forbidden)
-    assert "bidder_id" not in payload
-    assert "fixed_scores" not in payload
-    assert "expected_scores" not in payload
-    models = profile["subjective_models"]
-    assert models
-    for model in models:
-        assert "feature_order" in model
-        assert "coefficients" in model
-        assert "subitem_weights" not in model
+def test_calibration_profile_exposes_no_fitted_models():
+    """calibration_profile 只保留 scale_text（纯文字评分标尺），不带拟合模型。"""
+    from app import config
 
-
-def test_missing_quality_context_keeps_raw_subitem_sum(monkeypatch) -> None:
-    from app.engine import auto_review
-
-    profile = json.loads(DEFAULT_CALIBRATION.read_text(encoding="utf-8"))
-    monkeypatch.setattr(auto_review.config, "calibration_profile", lambda: profile)
-    case = next(item for item in _load_inputs() if item["criterion"] == "c46")
-    items = [
-        {"name": item["name"], "score": item["score"], "max": item["max"]}
-        for item in case["sub_scores"]
-    ]
-    decision = _decision(items)
-    _validate_subjective_score(decision, _rule_for(case))
-    assert decision.score == sum(Decimal(item["score"]) for item in items)
-
-    # Either side of the generic context missing is also a ratio-only fallback.
-    decision = _decision(items, [{"evidence_id": "R0"}])
-    _validate_subjective_score(decision, _rule_for(case))
-    assert decision.score == sum(Decimal(item["score"]) for item in items)
-
-
-def test_malformed_calibration_never_turns_into_zero(monkeypatch) -> None:
-    from app.engine import auto_review
-
-    profile = {
-        "subjective_models": [{
-            "maxima": ["1", "1", "2", "2", "2", "1"],
-            "feature_order": ["raw_total"],
-            "feature_mean": ["0"],
-            "feature_scale": ["0"],
-            "coefficients": ["not-a-number"],
-            "intercept": "0",
-        }],
-    }
-    monkeypatch.setattr(auto_review.config, "calibration_profile", lambda: profile)
-    case = next(item for item in _load_inputs() if item["criterion"] == "c46")
-    decision = _decision(case["sub_scores"])
-    _validate_subjective_score(decision, _rule_for(case))
-    assert decision.score == sum(Decimal(item["score"]) for item in case["sub_scores"])
-
-
-def test_test6_second_run_variants_meet_manual_tolerance(monkeypatch) -> None:
-    from app.engine import auto_review
-
-    profile = json.loads(DEFAULT_CALIBRATION.read_text(encoding="utf-8"))
-    monkeypatch.setattr(auto_review.config, "calibration_profile", lambda: profile)
-    source = json.loads(INPUTS.read_text(encoding="utf-8"))["cases"]
-    variants = json.loads(RUN176.read_text(encoding="utf-8"))["cases"]
-    for code in ("c46", "c47"):
-        template = next(item for item in source if item["criterion"] == code)
-        rows = [item for item in variants if item["criterion"] == code]
-        actual = []
-        for row in rows:
-            reasoning = "明确" * int(row["positive_terms"]) + "不足" * int(row["negative_terms"])
-            items = [
-                {"name": item["name"], "max": item["max"], "score": score,
-                 "reasoning": reasoning if index == 0 else "逐子项档位核验"}
-                for index, (item, score) in enumerate(
-                    zip(template["sub_scores"], row["scores"])
-                )
-            ]
-            evidence = [{"evidence_id": f"R{index}"}
-                        for index in range(int(row["evidence_count"]))]
-            decision = _decision(items, evidence)
-            _validate_subjective_score(decision, _rule_for({"criterion": code, "sub_scores": items}))
-            actual.append(decision.score)
-        expected = [Decimal(row["expected"]) for row in rows]
-        errors = [abs(got - want) for got, want in zip(actual, expected)]
-        assert max(errors) <= Decimal("0.50"), (code, actual, expected)
-        assert sum(errors, Decimal(0)) / Decimal(len(errors)) <= Decimal("0.30"), (code, actual, expected)
+    profile = config.calibration_profile()
+    assert "subjective_models" not in profile, "拟合模型随主观分校准层一并移除"
+    assert set(profile) <= {"version", "scale_text"}
 
 
 # --- C1/C2（run261 测试5）：同名子项消歧 + 细则档位锚 -----------------------
