@@ -32,7 +32,11 @@ _METRIC_LOCK = threading.Lock()
 _METRICS = {"attempts": 0, "completed": 0, "failed": 0, "active": 0, "peak_active": 0,
             "queue_ms": 0, "service_ms": 0, "pdf_tasks": 0, "pdf_failed": 0,
             "pdf_worker_ms": 0, "pdf_queue_wait_ms": 0, "pdf_prepare_ms": 0,
-            "ocr_ms": 0, "ocr_local_ms": 0, "ocr_network_ms": 0, "render_ms": 0}
+            "ocr_ms": 0, "ocr_local_ms": 0, "ocr_network_ms": 0, "render_ms": 0,
+            # A-7（2026-12-09）：成功/失败分开计时，避免「总耗时 / 成功写缓存条数」
+            # 这种口径不一致的比值被当单页耗时用。
+            "ocr_success_ms": 0, "ocr_failed_ms": 0,
+            "ocr_success_attempts": 0, "ocr_failed_attempts": 0}
 _RECENT: deque[dict] = deque(maxlen=256)
 # Legacy read-only diagnostic alias; never used to enforce the budget.
 _BUDGET_STATE: dict[str, object] = {"day": "", "calls": 0}
@@ -262,6 +266,16 @@ def http_attempt(*, provider: str = "unknown", model: str = "unknown", images: i
                 if provider == "remote_paddle":
                     _METRICS["ocr_network_ms"] += service_ms
                     _METRICS["ocr_ms"] += service_ms
+                    # A-7（2026-12-09）：旧实现 finally 里无论成败都累加 service_ms，
+                    # 而消费方的分母只取「成功新写缓存」条数——run1 的
+                    # ocr_network_ms=121,990 / 19 条新写缓存 = 6.4 s/页 是口径
+                    # 不一致的比值，不能当单页实测耗时。分开计时后可直接相除。
+                    if error_type:
+                        _METRICS["ocr_failed_ms"] += service_ms
+                        _METRICS["ocr_failed_attempts"] += 1
+                    else:
+                        _METRICS["ocr_success_ms"] += service_ms
+                        _METRICS["ocr_success_attempts"] += 1
             event = {**base, "event": "finished", "service_ms": service_ms,
                      "queue_ms": queue_ms, "error_type": error_type,
                      "tokens_in": attempt.tokens_in, "tokens_out": attempt.tokens_out}

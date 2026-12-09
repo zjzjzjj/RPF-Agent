@@ -202,3 +202,102 @@ def test_team_certificate_pages_still_gates_non_cert_clause():
     pages += [_doc_page(n, "人员证书页 软考证书 社会保险缴纳证明")
               for n in range(100, 110)]
     assert auto_review._team_certificate_pages(crit, pages) == []
+
+
+# ---- L-2/L-3/L-5 定位层（2026-12-09，run3 派克 c23 / 航天 c24 / run1 龙即 c15）----
+
+def _rec(no, text):
+    return PageRec(no, text, "text")
+
+
+def test_l2_tied_pointer_candidates_all_enter_the_window():
+    """L-2：平局候选全部进窗口，不再取「文本序最前」。
+
+    run3 派克 c23 实证：索引里「故障响应流程、应急预案」与「运维方案」两行到
+    关键词距离都是 4 行，先出现的 133（属运维方案行）胜出、正确的 145 被丢弃
+    → 该格 0 分（人工 4）。指针窗口页允许多条，平局不靠顺序猜。
+    """
+    index = _rec(19, (
+        "详细评审索引表\n"
+        "2.11.3.9 故障响应流程、应急预案 见投标文件（145）页\n"
+        "2.11.3.9 故障响应流程、应急预案 见投标文件（166）页\n"
+        "第19页\n"
+    ))
+    got = collect_index_pointer_ranges([index], ["故障响应流程、应急预案"], line_window=12)
+    assert (145, 145) in got, got
+    assert (166, 166) in got, "平局候选被丢弃（旧实现只取文本序最前）"
+
+
+def test_l3_pointer_split_across_lines_with_label_row_is_recovered():
+    """L-3：「（172-」与「173）页」被换行和条目序号打断，须拼回。
+
+    run3 航天 c24 实证：`_RE_INDEX_RANGE_PAREN` 要求整段范围同一行，
+    匹配不到 → 该格指针窗口为空。
+    """
+    index = _rec(20, (
+        "详细评审索引表\n"
+        "质量保证方案和措施  见投标文件（172-\n"
+        "5\n"
+        "173）页\n"
+        "第20页\n"
+    ))
+    got = collect_index_pointer_ranges([index], ["质量保证方案和措施"], line_window=12)
+    assert (172, 173) in got, got
+
+
+def test_l5_window_ranks_keyword_hit_pages_first():
+    """L-5：窗口按细则关键词命中度排序后截断，不按页码顺序硬截。
+
+    run1 龙即 c15 实证：72 页可读指针页被 16 页上限按页码顺序截掉 56 页，
+    与相关度无关；派克 c23 的正确页 145 排在 134 之后被截。
+    """
+    criterion = {
+        "code": "c23", "name": "故障响应流程、应急预案", "score_type": "subjective",
+        "max_score": "6",
+        "description": "投标人制定故障响应流程、应急预案情况。",
+    }
+    pages = [{"document_id": 1, "page_no": 19,
+              "text": "详细评审索引表\n故障响应流程、应急预案 见投标文件（140-152）页\n第19页",
+              "source": "text"}]
+    pages += [
+        {"document_id": 1, "page_no": n,
+         "text": ("故障响应流程 重大故障应急预案 分级响应\n" * 20) if n == 145
+                 else ("其它章节正文内容\n" * 20),
+         "source": "text"}
+        for n in range(140, 153)
+    ]
+    window = auto_review._index_window_pages(
+        criterion, pages, max_pages=3)
+    got = [int(p["page_no"]) for p in window]
+    assert 145 in got, f"含关键词的内容页被截掉：{got}"
+
+
+def test_l4_keyword_matches_across_synonyms_and_line_breaks():
+    """L-4：关键词命中容忍 、/与/和 与换行切断。
+
+    run1 龙即 c16：细则「故障响应流程**与**应急预案」vs 索引
+    「故障响应流程**、**应急预案」且被断成「应急预/案」——逐字匹配不中，
+    指针窗口为空（Δ−1.10）。run2 速腾 c19 同理（关键词被拆到两行）。
+    """
+    index = _rec(30, (
+        "详细评审索引表\n"
+        "11.3 故障响应流程、应急预\n"
+        "案 见投标文件（603-622）页\n"
+        "第30页\n"
+    ))
+    got = collect_index_pointer_ranges(
+        [index], ["故障响应流程与应急预案"], line_window=12)
+    assert (603, 622) in got, got
+
+
+def test_l4_index_table_split_keyword_still_finds_window():
+    """run2 速腾 c19：索引把「服务质量管理体系及运维方案」断开，窗口须非空。"""
+    index = _rec(40, (
+        "详细评审索引表\n"
+        "服务质量管理体系\n"
+        "及运维方案 见投标文件（294-313）页\n"
+        "第40页\n"
+    ))
+    got = collect_index_pointer_ranges(
+        [index], ["服务质量管理体系及运维方案"], line_window=12)
+    assert (294, 313) in got, got

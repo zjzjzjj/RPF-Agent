@@ -618,11 +618,39 @@ _MATERIAL_HINTS = (
 )
 
 
-def _ocr_priority(item: dict) -> tuple[int, int]:
-    """材料页优先：标题/正文命中证明材料关键词的扫描页先占 OCR 预算。"""
+def _neighbor_material_pages(records: list[dict], span: int = 2) -> set[int]:
+    """邻页命中证明材料关键词的页号（供扫描页补判归属）。
+
+    2026-12-09（A-1，run1 诚道 c12 实证）：扫描页自己的文字层常只剩「第45页」，
+    按本页文字层判「是不是证明页」在最需要它的地方失效。改为看 ±span 邻页的
+    文字层——合同/发票/验收/证书通常成组出现，邻页标题足以给扫描页定性。
+    """
+    hits: set[int] = set()
+    for idx, item in enumerate(records):
+        sample = " ".join(item["texts"])[:400]
+        if not any(hint in sample for hint in _MATERIAL_HINTS):
+            continue
+        for j in range(max(0, idx - span), min(len(records), idx + span + 1)):
+            hits.add(int(records[j]["page_no"]))
+    return hits
+
+
+def _ocr_priority(item: dict, neighbor_hits: set[int] | None = None) -> tuple[int, int]:
+    """材料页优先：证明材料关键词命中页先占 OCR 预算。
+
+    本页命中 → 0；邻页命中（扫描页靠邻页定性）→ 1；其余 → 2。
+    """
     sample = " ".join(item["texts"])[:400]
-    hit = any(hint in sample for hint in _MATERIAL_HINTS)
-    return (0 if hit else 1, item["page_no"])
+    if any(hint in sample for hint in _MATERIAL_HINTS):
+        return (0, item["page_no"])
+    if neighbor_hits and int(item["page_no"]) in neighbor_hits:
+        return (1, item["page_no"])
+    return (2, item["page_no"])
+
+
+def _is_proof_candidate(item: dict, neighbor_hits: set[int] | None = None) -> bool:
+    """本页或邻页命中证明材料关键词 → 算证明类候选页。"""
+    return _ocr_priority(item, neighbor_hits)[0] <= 1
 
 
 def extract_pdf(path: str, on_progress: Callable[[int, int], None] | None = None) -> ExtractedDocument:
@@ -711,15 +739,30 @@ def extract_pdf(path: str, on_progress: Callable[[int, int], None] | None = None
     selected: list[dict] = []
     candidates = [r for r in records if r["need_ocr"]]
     if candidates and ocr_budget > 0 and ocr_available:
+        # A-1（2026-12-09 用户拍板「只 OCR 证明类页 + 自动回退」）：
+        # ①证明类页（本页或邻页命中材料关键词）优先；②定位到的证明类页少于
+        # 阈值 = 定位层不可靠（目录写得差的投标公司），自动回退为全部扫描页
+        # OCR，宁慢不漏；③页数上限不再截断证明页（下限语义，与 A-3 一致）。
+        neighbor_hits = _neighbor_material_pages(records)
         if config.ocr_prioritize_material():
-            candidates.sort(key=_ocr_priority)
-        selected = candidates[:ocr_budget]
-        for r in candidates[ocr_budget:]:
+            candidates.sort(key=lambda r: _ocr_priority(r, neighbor_hits))
+        proof = [r for r in candidates if _is_proof_candidate(r, neighbor_hits)]
+        auto_fallback = len(proof) < config.ocr_proof_min_pages()
+        selected = list(candidates) if auto_fallback else proof
+        picked = {id(r) for r in selected}
+        for r in candidates:
+            if id(r) in picked:
+                continue
             r["need_ocr"] = False
             ocr_skipped_pages += 1
-            warnings.append(f"第 {r['page_no']} 页疑似扫描件，已超出 OCR 页数上限（"
-                            f"{config.ocr_max_pages()}），跳过")
-            degraded = True
+            warnings.append(f"第 {r['page_no']} 页疑似扫描件，本页与邻页均未命中"
+                            "证明材料关键词，本轮不 OCR")
+        if selected:
+            warnings.append(
+                f"扫描页 {len(candidates)} 页，本轮 OCR {len(selected)} 页（"
+                + ("自动回退：定位到的证明类页不足，整册扫描页全读"
+                   if auto_fallback else "证明类材料页优先")
+                + f"；上限 {config.ocr_max_pages()} 页为下限语义不截断）")
     else:
         intentional_off = not config.ocr_enabled()
         for r in candidates:

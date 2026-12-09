@@ -100,29 +100,33 @@ def test_ocr_priority_prefers_material_pages():
     assert [it["page_no"] for it in sorted(items, key=_ocr_priority)] == [5, 2, 9]
 
 
-def test_ocr_budget_prefers_material_pages(monkeypatch, tmp_path):
-    """OCR 预算被截断时，证明材料页先占预算，普通扫描页让位。
+def _fake_scan_pages(n_proof: int, n_plain: int, plain_from: int = 30) -> list[dict]:
+    """证明页连号 1..n_proof；普通页从 plain_from 起（远离证明页，避免被 ±2
+    邻页补判算进证明类）。"""
+    pages = []
+    for i in range(1, n_proof + 1):
+        pages.append({"page_no": i, "width": 595.0, "height": 842.0,
+                      "texts": ["合同 扫描件"], "boxes": [], "warnings": [],
+                      "has_large_image": True, "has_images": True, "tables": []})
+    for i in range(plain_from, plain_from + n_plain):
+        pages.append({"page_no": i, "width": 595.0, "height": 842.0,
+                      "texts": ["普通页"], "boxes": [], "warnings": [],
+                      "has_large_image": False, "has_images": True, "tables": []})
+    return pages
 
-    用伪造 layout（页面文本含中文关键词）而非合成 PDF——PyMuPDF 默认字体
-    写不进中文字形，get_text 读回来是 "···"，测不出材料页判定。
-    """
+
+def _run_extract(monkeypatch, tmp_path, pages):
+    """伪造 layout 跑一遍 extract_pdf（中文关键词写不进合成 PDF，故造假页）。"""
     import pymupdf
 
     from app.parsing import paddle_client
     from app.parsing import pdf_pymupdf as P
 
-    monkeypatch.setenv("BID_EVAL_OCR_ENGINE", "remote_paddle")
-    monkeypatch.setenv("BID_EVAL_OCR_MAX_PAGES", "1")
     paddle_client.reset_probe_cache()
     monkeypatch.setattr(paddle_client, "probe", lambda **kw: True)
-
-    page1 = {"page_no": 1, "width": 595.0, "height": 842.0, "texts": ["普通页"], "boxes": [],
-             "warnings": [], "has_large_image": False, "has_images": True, "tables": []}
-    page2 = {"page_no": 2, "width": 595.0, "height": 842.0, "texts": ["合同 扫描件"], "boxes": [],
-             "warnings": [], "has_large_image": True, "has_images": True, "tables": []}
     monkeypatch.setattr(
         "app.parsing.pdf_runtime.run_pdf_task",
-        lambda op, *a, **k: {"pages": [page1, page2], "page_count": 2},
+        lambda op, *a, **k: {"pages": pages, "page_count": len(pages)},
     )
     monkeypatch.setattr(
         P, "_prepare_ocr_images",
@@ -133,7 +137,6 @@ def test_ocr_budget_prefers_material_pages(monkeypatch, tmp_path):
         P, "_ocr_render_lines",
         lambda png, page, engine, state: [("识别出的证明材料内容", (0.0, 0.0, 10.0, 10.0))],
     )
-
     pdf = tmp_path / "mixed.pdf"
     doc = pymupdf.open()
     try:
@@ -141,12 +144,39 @@ def test_ocr_budget_prefers_material_pages(monkeypatch, tmp_path):
         doc.save(str(pdf))
     finally:
         doc.close()
+    return P.extract_pdf(str(pdf))
 
-    out = P.extract_pdf(str(pdf))
+
+def test_ocr_proof_pages_are_read_even_when_budget_is_tight(monkeypatch, tmp_path):
+    """A-1：证明类页优先且**不受页数上限截断**（上限是下限语义）。
+
+    2026-12-09：旧实现在预算截断时按材料页优先排序——但扫描页的文字层常只剩
+    「第45页」，优先级规则在最需要它的地方失效（run1 诚道 c12）。现在选哪类页
+    由证明类判定决定，页数上限只作下限，不人为截断证明页。
+    """
+    monkeypatch.setenv("BID_EVAL_OCR_ENGINE", "remote_paddle")
+    monkeypatch.setenv("BID_EVAL_OCR_MAX_PAGES", "1")
+    out = _run_extract(monkeypatch, tmp_path, _fake_scan_pages(n_proof=12, n_plain=5))
     by_page = {p.page_no: p for p in out.pages}
-    assert by_page[2].source in ("ocr", "ocr_img"), "命中材料的第 2 页应优先 OCR"
-    assert "识别出的证明材料内容" in by_page[2].text
-    assert any("第 1 页" in w and "超出 OCR 页数上限" in w for w in out.warnings), out.warnings
+    read = {n for n, p in by_page.items() if p.source in ("ocr", "ocr_img")}
+    assert set(range(1, 13)) <= read, f"证明类页被预算截断：只读了 {sorted(read)}"
+    assert 34 not in read, f"窗外普通页不该读：{sorted(read)}"
+    assert any("证明类材料页优先" in w for w in out.warnings), out.warnings
+
+
+def test_ocr_auto_fallback_reads_all_scans_when_few_proof_pages(monkeypatch, tmp_path):
+    """A-1 自动回退：定位到的证明类页不足 → 整册扫描页全读，宁慢不漏。
+
+    用户 2026-12-09 拍板：目录写得差的投标公司会因定位不准而漏页，
+    定位到的证明类页 < 阈值即判定位层不可靠，回退全册。
+    """
+    monkeypatch.setenv("BID_EVAL_OCR_ENGINE", "remote_paddle")
+    monkeypatch.setenv("BID_EVAL_OCR_MAX_PAGES", "1")
+    out = _run_extract(monkeypatch, tmp_path, _fake_scan_pages(n_proof=1, n_plain=1))
+    by_page = {p.page_no: p for p in out.pages}
+    read = [n for n, p in by_page.items() if p.source in ("ocr", "ocr_img")]
+    assert sorted(read) == [1, 30], f"应整册回退，实际只读了 {read}"
+    assert any("自动回退" in w for w in out.warnings), out.warnings
 
 
 def test_ocr_pages_run_in_parallel(monkeypatch, tmp_path):

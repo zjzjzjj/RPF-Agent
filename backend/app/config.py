@@ -618,10 +618,12 @@ def bid_text_min_chars() -> int:
 def ocr_page_concurrency() -> int:
     """解析期同一文档内并行 OCR 的页数。
 
-    服务器有 6 台 PaddleOCR 容器，串行逐页调用是解析慢的主因（单页 2–7 秒）；
-    页间无共享可变状态（各自独立缓存目录 + 原子锁），可安全并行。
+    服务器有 8 个 PaddleOCR 实例（coll-det-managed-ocr-1..6 + 两个 gpu-ocr），
+    串行逐页调用是解析慢的主因（单页 2–7 秒）；页间无共享可变状态（各自独立
+    缓存目录 + 原子锁），可安全并行。2026-12-09（A-1）：硬顶 8→24，运维可按
+    实例数调到 12（用户拍板）。
     """
-    return min(8, max(1, int(os.environ.get("BID_EVAL_OCR_PAGE_CONCURRENCY", "4"))))
+    return min(24, max(1, int(os.environ.get("BID_EVAL_OCR_PAGE_CONCURRENCY", "4"))))
 
 
 def ocr_prioritize_material() -> bool:
@@ -636,8 +638,23 @@ def ocr_prioritize_material() -> bool:
 
 
 def paddle_ocr_concurrency() -> int:
-    """远程 OCR 并发槽位（进程内）。默认 4，可用 BID_EVAL_PADDLE_OCR_CONCURRENCY 调整。"""
-    return min(8, max(1, int(os.environ.get("BID_EVAL_PADDLE_OCR_CONCURRENCY", "4"))))
+    """远程 OCR 并发槽位（进程内）。默认 4，可用 BID_EVAL_PADDLE_OCR_CONCURRENCY 调整。
+
+    2026-12-09（A-1）：硬顶 8→24（服务器 8 个 paddle 实例，运维可调到 12）。
+    """
+    return min(24, max(1, int(os.environ.get("BID_EVAL_PADDLE_OCR_CONCURRENCY", "4"))))
+
+
+def ocr_proof_min_pages() -> int:
+    """证明类页 OCR 的自动回退阈值（2026-12-09 用户拍板）。
+
+    定位到的证明类扫描页少于该值 → 判定定位层不可靠（目录写得差的投标公司），
+    自动回退为**该文档全部扫描页** OCR，宁慢不漏。
+    """
+    try:
+        return max(0, int(os.environ.get("BID_EVAL_OCR_PROOF_MIN_PAGES", "10")))
+    except ValueError:
+        return 10
 
 
 def scoring_ocr_enabled() -> bool:
@@ -995,21 +1012,29 @@ def vl_person_cert_writeback_enabled() -> bool:
 
 
 def vl_fallback_max_per_cell() -> int:
-    """每格 VL 调用次数上限（默认 3，2026-11-30 恢复链视觉优先后 2→3：
-    c58/c59 类案例格候选页 16+，一次 8 图需 2-3 次才覆盖）。"""
+    """每格 VL 调用次数上限（默认 5）。
+
+    2026-11-30 恢复链视觉优先后 2→3（c58/c59 类案例格候选页 16+）。
+    2026-12-09（A-4，run3 云锦 c26 实证）3→5：每格 3 批 × 8 图 = 24 页，对
+    456 页未核验池覆盖率约 5%，且 24 页里约 9 页被服务承诺/运维方案类非证据页
+    占掉。用户拍板接受视觉调用成本，提到 5 批（40 页/格）。
+    """
     try:
-        return max(1, int(os.environ.get("BID_EVAL_VL_FALLBACK_MAX_PER_CELL", "3")))
+        return max(1, int(os.environ.get("BID_EVAL_VL_FALLBACK_MAX_PER_CELL", "5")))
     except ValueError:
-        return 3
+        return 5
 
 
 def vl_fallback_max_per_bidder() -> int:
-    """每家 VL 调用总次数上限（默认 60，2026-11-30 恢复链视觉优先 30→60：
-    材料恢复格与翻案格共用预算，20 格×3 次封顶余量）。"""
+    """每家 VL 调用总次数上限（默认 100）。
+
+    2026-11-30 恢复链视觉优先 30→60；2026-12-09（A-4）随每格 3→5 同步 60→100
+    （材料恢复格与翻案格共用预算，20 格×5 次封顶余量）。
+    """
     try:
-        return max(1, int(os.environ.get("BID_EVAL_VL_FALLBACK_MAX_PER_BIDDER", "60")))
+        return max(1, int(os.environ.get("BID_EVAL_VL_FALLBACK_MAX_PER_BIDDER", "100")))
     except ValueError:
-        return 60
+        return 100
 
 
 def recovery_visual_first_enabled() -> bool:
@@ -1022,21 +1047,19 @@ def recovery_visual_first_enabled() -> bool:
 
 
 def recovery_ocr_max_pages_per_bidder() -> int:
-    """恢复链 OCR 每家总页数上限（默认 80 = 40 页/格 × 2 个失败格余量）。
+    """恢复链 OCR 每家页数**下限**（默认 80 = 40 页/格 × 2 个失败格余量）。
 
-    A4（run261）：显式配置时为硬上限；未显式配置时由调用点按整册扫描洪流
-    规模自适应（_ocr_recover_cell：min(200, base + unreadable//4)）。
+    2026-12-09（A-3，run1 龙即 c20 实证）：语义由「硬上限」改为**下限**。
+    服务器 .env 显式配了 80，把 E1 自适应整个架空——龙即 c20 有 **222 页**
+    非目录页永远轮不到（3 vs 人工 6）。运维可以抬底，但不得压住真实缺口；
+    缺口按需补齐（用户 2026-12-09 拍板「接受变慢，把证明页读全」）。
+    成本闸是每家累计页数（ocr_pages_used），不是这道配置。
     """
     raw = os.environ.get("BID_EVAL_RECOVERY_OCR_MAX_PAGES_PER_BIDDER")
     try:
         return max(0, int(raw if raw is not None else "80"))
     except ValueError:
         return 80
-
-
-def recovery_ocr_pages_cap_explicit() -> bool:
-    """恢复链每家 OCR 上限是否为运维显式配置（显式=不自适应）。"""
-    return os.environ.get("BID_EVAL_RECOVERY_OCR_MAX_PAGES_PER_BIDDER") is not None
 
 
 def doc_dedup_sha_enabled() -> bool:

@@ -110,21 +110,88 @@ def rescore_from_merged_facts(
     """build_objective_plan 不适用的格（证书计数/人员业绩）从合并后 inventory
     构造 score_count 输入重算。返回 None = 无法构造/重算失败（安全态）。"""
     params = dict(criterion.get("params") or {})
+    result = None
     if params.get("person_scope"):
         text = _rule_text(criterion) + str(criterion.get("name") or "")
         # 2026-11-30：c58「每提供一个案例得X分」类描述不含"业绩/类似项目"字面，
         # 旧门槛把这些人员业绩格挡在重算门外 → 放宽到案例/经验措辞。
         if any(k in text for k in ("业绩", "合同金额", "类似项目", "案例",
                                    "实施/服务经验", "项目经验", "类似系统")):
-            return _rescore_person_cases(criterion, inventory, params)
-        return None  # 人员级证书格等：维持放弃（不硬算）
-    if _infer_field(criterion) in ("certificates", "cmmi"):
-        return _rescore_cert(criterion, inventory, params)
-    return None
+            result = _rescore_person_cases(criterion, inventory, params)
+        else:
+            return None  # 人员级证书格等：维持放弃（不硬算）
+    elif _infer_field(criterion) in ("certificates", "cmmi"):
+        result = _rescore_cert(criterion, inventory, params)
+    else:
+        return None
+    return _suppress_confirmed_absence(result, inventory)
+
+
+def _suppress_confirmed_absence(result, inventory: MaterialInventory):
+    """A-2（2026-12-09，run1 诚道 c12 实证）：机器可见性不完备时不得判「确认缺失」。
+
+    score_count 对 0 分一律标 confirmed_absent（objective.py:1394/1497/1528），
+    而它只看得见文字页；扫描/补读页看不见 ≠ 材料不存在。确认缺会触发
+    at_confirmed_zero 提前 break、跳过全部视觉核验——诚道 PDF p46
+    「全国认证认可信息公共服务平台」ISO9001 查询截图（已内存渲染核验、有公章，
+    文字层仅「第45页」）从未被看见即因此落 0（人工 3 分）。与
+    material_inventory._block_pages_readable 同一原则。降级为未确认，
+    交恢复链继续读。
+    """
+    if result is None or getattr(result, "zero_reason", None) != "confirmed_absent":
+        return result
+    if not _has_unverified_scan_pages(inventory):
+        return result
+    result.zero_reason = None
+    result.verdict = "concern"
+    result.complete = False
+    return result
 
 
 # ---------------------------------------------------------------------------
 # 证书格（c44/c45：field=certificates / cmmi）
+
+def _page_text_visible(text: str) -> bool:
+    """去掉页码/页眉页脚后是否还有实质内容。
+
+    扫描页的文字层常只剩「第45页」这类页码（run1 诚道 c12 的 p46 查询截图
+    即如此），机器看不见页内图像里的材料；而 57 字的规则原文（测试6 夹具
+    p92）是真内容，算看得见。阈值取实质字符而非字节数，避免把短而真的
+    文本误判成没读到。
+    """
+    cleaned = re.sub(r"第?\s*\d+\s*页?", "", str(text or ""))
+    cleaned = re.sub(r"\s+", "", cleaned)
+    return len(cleaned) >= 5
+
+
+def _has_unverified_scan_pages(inventory: MaterialInventory) -> bool:
+    """是否存在机器没看见的页——有的话不得判「确认缺失」。
+
+    与 material_inventory._block_pages_readable 同一原则：判「确认缺失」的
+    可见性要求高于普通读取。三类算看不见：
+    ① 明确未读/待视觉标记（unreadable / requires_vision / scan_unverified）；
+    ② 补读回写页（supplemented）——OCR 文本可能漏识材料标题（run245 西川
+       c16 62 页 supplemented 后仍把扫描三件套误判确认缺，人工计满）；
+    ③ 文字层只剩页码/页眉且未 OCR 的图片型页（run1 诚道 c12 的 p46 查询
+       截图即如此，文字层仅「第45页」）。
+
+    两种情形**算看得见**，不得拒绝确认缺：
+    - source=ocr 且已出字（测试6 浩鲸 c44 夹具 p66/76/91 是 OCR 读出的证书页）；
+    - inventory.pages 为空（视觉事实直接驱动结论的路径，如 vl_fallback 的
+      测试桩与 VL 已逐页观察后报「未提供」的场景）。
+    """
+    for page in (getattr(inventory, "pages", None) or []):
+        if not isinstance(page, dict):
+            continue
+        if (page.get("unreadable") or page.get("requires_vision")
+                or page.get("scan_unverified") or page.get("supplemented")):
+            return True
+        if str(page.get("source") or "text") == "ocr":
+            continue  # OCR 已出字 = 机器看得见
+        if not _page_text_visible(page.get("text")):
+            return True
+    return False
+
 
 def _rescore_cert(criterion: dict, inventory: MaterialInventory,
                   params: dict) -> FastPathResult | None:
@@ -245,6 +312,7 @@ def _rescore_cert(criterion: dict, inventory: MaterialInventory,
         # Full-text search found no real platform detail/query page. Titles,
         # requirement clauses, and locator hints are not proof pages, so this is
         # a final confirmed absence rather than another pending review.
+        # （可见性不完备时由 rescore_from_merged_facts 统一降级，见 A-2。）
         wrapped.complete = True
         wrapped.verdict = "fail"
         wrapped.zero_reason = "confirmed_absent"

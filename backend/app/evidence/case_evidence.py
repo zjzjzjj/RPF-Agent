@@ -304,6 +304,42 @@ def _extend_until_boundary(pages: list[PageRec], start: int, max_pages: int) -> 
 _RE_INDEX_GATE = re.compile(r"索引|详细评审|评审索引|见\s*投\s*标\s*文\s*件")
 
 
+def _kw_norm(s: str) -> str:
+    """关键词归一：去掉 、/与/和/空白与换行（只用于命中判定，不改原文）。"""
+    return re.sub(r"[、,，和与\s\n]", "", str(s or ""))
+
+
+def _keyword_lines(lines: list[str], kw: str) -> set[int]:
+    """命中关键词的行号集合。
+
+    L-4（2026-12-09，run1 龙即 c16 / run2 速腾 c19 实证）：细则写
+    「故障响应流程**与**应急预案」，索引写「故障响应流程**、**应急预案」且被
+    断成「应急预/案」；速腾把「服务质量管理体系及运维方案」拆到两行——逐字
+    匹配永远不中，指针窗口为空（龙即 c16 Δ−1.10、速腾 c19 Δ−1.65）。
+    归一后按字符区间反查行号，跨越换行的关键词也能命中其被拆开的各行。
+    """
+    norm_kw = _kw_norm(kw)
+    if not norm_kw:
+        return set()
+    joined = ""
+    owner: list[int] = []
+    for i, ln in enumerate(lines):
+        seg = _kw_norm(ln)
+        joined += seg
+        owner.extend([i] * len(seg))
+    hits: set[int] = set()
+    start = 0
+    while True:
+        pos = joined.find(norm_kw, start)
+        if pos < 0:
+            break
+        for k in range(pos, pos + len(norm_kw)):
+            if k < len(owner):
+                hits.add(owner[k])
+        start = pos + 1
+    return hits
+
+
 def _re_index_range_kw(kw: str) -> re.Pattern:
     """主正则泛化：「<kw>…第X页到第Y页」/「第X页到第Y页…<kw>」双向，同线 40 字符窗。"""
     k = re.escape(kw)
@@ -350,17 +386,30 @@ def _pointer_candidates(t: str, kw: str, line_window: int) -> list[tuple]:
                 lines[j] = probe + "页"
                 lines[i] = ""
                 break
-    order = 0
+    # 2026-12-09（L-3，run3 航天 c24 实证）：表格把「见投标文件（172-」与
+    # 「173）页」拆到两行，中间还夹条目序号「5」，`_RE_INDEX_RANGE_PAREN`
+    # 要求整段范围同一行，永远匹配不到 → 该格指针窗口为空。把「（N-」结尾行
+    # 与下方「N）页」行拼回；只认整行形态的「N）页」，不会把条目序号误拼。
+    # 与上面「页」并回同一套口径：保持 splitlines 行数与行距不变。
     for i, ln in enumerate(lines):
-        if kw in ln:
+        if not re.search(r"[（(]\s*\d{1,4}\s*[-—~～至到]\s*$", ln):
+            continue
+        for j in range(i + 1, min(len(lines), i + 4)):
+            m = re.match(r"^\s*(\d{1,4})\s*[）)]\s*页?\s*$", lines[j] or "")
+            if m:
+                lines[i] = f"{ln.rstrip()}{m.group(1)}）页"
+                lines[j] = ""
+                break
+    order = 0
+    kw_lines = _keyword_lines(lines, kw)
+    for i, ln in enumerate(lines):
+        if i in kw_lines:
             dist = 0
         else:
             dist = None
             for d in range(1, line_window + 1):
-                if any(
-                    0 <= j < len(lines) and kw in lines[j]
-                    for j in (i - d, i + d)
-                ):
+                if any(0 <= j < len(lines) and j in kw_lines
+                       for j in (i - d, i + d)):
                     dist = d
                     break
             if dist is None:
@@ -422,21 +471,30 @@ def collect_index_pointer_ranges(
         offset = (p.page_no - printed_here) if printed_here else 0
         for keyword in keywords:
             kw = (keyword or "").strip()
-            if not kw or kw not in t:
+            # L-4：命中判定走归一（、/与/和 与换行切断都不算差异）
+            if not kw or _kw_norm(kw) not in _kw_norm(t):
                 continue
             cands = _pointer_candidates(t, kw, line_window)
             if not cands:
                 continue
-            _kind, _dist, _order, (printed_start, printed_end) = cands[0]
-            end_fixed = _repair_reversed_pointer(printed_start, printed_end)
-            if end_fixed is None:
-                continue
-            start, end = printed_start + offset, end_fixed + offset
-            if start <= 0 or end < start:
-                continue
-            if (start, end) not in seen:
-                seen.add((start, end))
-                ranges.append((start, end))
+            # L-2（2026-12-09，run3 派克 c23 实证）：平局不再取「文本序最前」。
+            # 索引里「故障响应流程、应急预案」与「运维方案」两行到关键词距离都是
+            # 4 行，先出现的 133（属运维方案行）胜出，正确的 145 被丢弃 → 该格
+            # 0 分（人工 4）。指针窗口页允许多条，平局候选**全部**进窗口，
+            # 由窗口排序（L-5）决定送审优先级，不在这里靠顺序猜。
+            best_key = (cands[0][0], cands[0][1])
+            for kind, dist, _order, (printed_start, printed_end) in cands:
+                if (kind, dist) != best_key:
+                    break  # 已按 (kind, dist, order) 升序
+                end_fixed = _repair_reversed_pointer(printed_start, printed_end)
+                if end_fixed is None:
+                    continue
+                start, end = printed_start + offset, end_fixed + offset
+                if start <= 0 or end < start:
+                    continue
+                if (start, end) not in seen:
+                    seen.add((start, end))
+                    ranges.append((start, end))
     return ranges
 
 
@@ -458,7 +516,7 @@ def resolve_index_pages(
         return SectionGuess(0, 0, "none", 0.0, None)
     for p in pages:
         t = p.text or ""
-        if kw not in t or not _RE_INDEX_GATE.search(t):
+        if _kw_norm(kw) not in _kw_norm(t) or not _RE_INDEX_GATE.search(t):
             continue
         cands = _pointer_candidates(t, kw, line_window)
         if not cands:

@@ -831,11 +831,16 @@ def test_prompt_owner_proof_red_line() -> None:
     assert "业主证明" in vl_fallback.SYSTEM_PROMPT and "不算" in vl_fallback.SYSTEM_PROMPT
 
 
-def test_vl_budget_default_60_per_bidder() -> None:
+def test_vl_budget_defaults() -> None:
+    """视觉复核预算默认值（A-4，2026-12-09 用户拍板 3→5 批/格）。
+
+    run3 云锦 c26 实证：每格 3 批 × 8 图 = 24 页，对 456 页未核验池覆盖率约
+    5%。提到 5 批（40 页/格），每家总预算 60→100 同步（20 格 × 5 次余量）。
+    """
     from app import config
 
-    assert config.vl_fallback_max_per_bidder() == 60
-    assert config.vl_fallback_max_per_cell() == 3
+    assert config.vl_fallback_max_per_bidder() == 100
+    assert config.vl_fallback_max_per_cell() == 5
 
 
 def test_positive_partial_material_subtotal_reaches_fallback(monkeypatch) -> None:  # noqa: ANN001

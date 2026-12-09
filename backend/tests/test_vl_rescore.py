@@ -19,13 +19,20 @@ from app.engine.vl_rescore import rescore_from_merged_facts
 
 
 def _inv(contracts=None, certs=None, persons=None, audit=None,
-         cert_backing=None, cert_present=False, text=""):
+         cert_backing=None, cert_present=False, text="", pages=None):
     return MaterialInventory(
-        bidder_id=1, pages=[], full_text=text, facts=BidFacts(text=text),
+        bidder_id=1, pages=pages if pages is not None else [],
+        full_text=text, facts=BidFacts(text=text),
         contracts=contracts or [], certs=certs or [], persons=persons or [],
         cert_section_present=cert_present, cert_backing=cert_backing or {},
         audit=audit or {}, performance_section_found=True,
     )
+
+
+def _readable_page(no: int, text: str) -> dict:
+    """原生可读页（非扫描/补读/大图/短文字层）——判「确认缺」的前提。"""
+    return {"page_no": no, "text": text, "source": "text",
+            "embedded_image_ratio": 0.0, "unreadable": False}
 
 
 CRIT_CERT = {
@@ -81,12 +88,59 @@ def test_rescore_cert_blind_section_counts_with_concern() -> None:
 
 
 def test_rescore_cert_confirmed_no_screenshot_clears_iso() -> None:
-    """红线：截图节确认无（False）→ ISO 清零（细则'须提供查询结果截图'）。"""
-    inv = _inv(certs=[_cert("ISO9001")], audit={"cert_section_state": False})
+    """红线：截图节确认无（False）→ ISO 清零（细则'须提供查询结果截图'）。
+
+    前提=证书节全部原生可读（机器确实看过了）；A-2 起无页/扫描页不再算「看过」。
+    """
+    pages = [_readable_page(10, "第九章 投标人相关资质文件\nISO9001 质量管理体系认证证书"
+                                "\n证书编号 17421Q21885R1S\n有效期至 2027-09-06\n"
+                                "本页为证书复印件，加盖投标人公章。")]
+    inv = _inv(certs=[_cert("ISO9001")], audit={"cert_section_state": False}, pages=pages)
     res = rescore_from_merged_facts(CRIT_CERT, inv)
     assert res.score == 0
     assert res.complete
     assert res.facts["score_verified_only"] == "0.00"
+
+
+def test_rescore_cert_never_confirms_absence_when_scan_pages_unread() -> None:
+    """A-2（2026-12-09，run1 诚道 c12 实证）：机器可见性不完备不得判「确认缺失」。
+
+    PDF p46 是「全国认证认可信息公共服务平台」ISO9001 查询截图（已内存渲染
+    核验、有公章），文字层仅「第45页」——文字层检索找不到查询页就判
+    confirmed_absent，at_confirmed_zero 随即提前 break 跳过全部视觉核验 →
+    0 分（人工 3 分）。扫描/补读页看不见 ≠ 材料不存在，须交恢复链继续读。
+    """
+    scan_page = {"page_no": 46, "text": "第45页", "source": "text",
+                 "unreadable": True, "requires_vision": True,
+                 "embedded_image_ratio": 0.9}
+    inv = MaterialInventory(
+        bidder_id=1, pages=[scan_page], full_text="", facts=BidFacts(text=""),
+        certs=[_cert("ISO9001")], contracts=[], persons=[],
+        cert_section_present=False, cert_backing={},
+        audit={"cert_section_state": False},
+        performance_section_found=True,
+    )
+    res = rescore_from_merged_facts(CRIT_CERT, inv)
+
+    assert res is not None
+    assert res.zero_reason != "confirmed_absent", "有未核验扫描页时不得判确认缺失"
+    assert res.complete is False, "须交恢复链继续读，不得终态"
+
+
+def test_rescore_cert_short_text_page_counts_as_unverified() -> None:
+    """文字层只剩页码/页眉的页同样不可见，不得用来证明「未提供」。"""
+    thin_page = {"page_no": 7, "text": "第6页", "source": "text",
+                 "embedded_image_ratio": 0.0}
+    inv = MaterialInventory(
+        bidder_id=1, pages=[thin_page], full_text="", facts=BidFacts(text=""),
+        certs=[_cert("ISO9001")], contracts=[], persons=[],
+        cert_section_present=False, cert_backing={},
+        audit={"cert_section_state": False},
+        performance_section_found=True,
+    )
+    res = rescore_from_merged_facts(CRIT_CERT, inv)
+    assert res.zero_reason != "confirmed_absent"
+    assert res.complete is False
 
 
 def test_rescore_cert_uses_deterministic_query_hit_without_ocr_seal_word() -> None:

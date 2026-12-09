@@ -384,7 +384,25 @@ def _index_window_pages(criterion: dict, pages: list[dict], *, max_pages: int = 
                   for n in range(start, end + 1)}
         picked.extend(p for p in doc_pages
                       if int(p["page_no"]) in wanted and not p.get("known_blank"))
-    picked.sort(key=lambda page: (_page_key(page)[0], _page_key(page)[1]))
+    # L-5（2026-12-09，run1 龙即 c15 / run3 派克 c23 实证）：旧实现按 (文档, 页号)
+    # 排序后硬截 max_pages，指针窗口页多于 16 页时按页码顺序丢弃——与相关度无关
+    # （运行1 有 72 页可读指针页没送审；派克 c23 的正确页 145 排在 134 之后被截）。
+    # 改为按细则关键词命中度排序后截断：真正承载该评分项内容的页优先入选，
+    # 指针区间里的续页/邻页殿后。
+    # 相关度按语段计数而非整短语：索引写「故障响应流程、应急预案」，正文页写
+    # 「故障响应流程」「重大故障应急预案」——整短语精确匹配会判 0 命中。
+    relevance_terms = list(dict.fromkeys(
+        term for k in keywords
+        for term in (k, *(p.strip() for p in re.split(r"[、,，和与/]", k)))
+        if len(term) >= 2
+    ))
+
+    def _relevance(page: dict):
+        text = str(page.get("text") or "")
+        hits = sum(text.count(term) for term in relevance_terms)
+        return (-hits, _page_key(page)[0], _page_key(page)[1])
+
+    picked.sort(key=_relevance)
     return picked[:max_pages]
 
 

@@ -2892,19 +2892,21 @@ def _price_stage(run_id: int, manifest: dict, criteria: list[dict], prices: dict
             raise
 
 
-def _recovery_ocr_cap(all_pages: list[dict], *, explicit: bool, base: int) -> int:
-    """恢复链 OCR 每家上限（E1，run262 c24 中科实证）。
+def _recovery_ocr_cap(all_pages: list[dict], *, base: int) -> int:
+    """恢复链 OCR 每家页数（E1 → A-3）。
 
-    旧实现触发线写死 200：187 页整册扫描压在阈值下，cap 停在基线 80、
-    107 页永远轮不到（「恢复预算未覆盖其中 107 页，已尝试 80 页」）。
-    覆盖式自适应：缺口超过基线就按缺口补齐，最高 200（成本闸不变）；
-    运维显式配置则为硬上限不自适应。"""
-    if explicit:
-        return base
-    unreadable_n = sum(1 for p in all_pages if p.get("unreadable") or p.get("requires_vision"))
-    if unreadable_n <= base:
-        return base
-    return min(200, max(base, unreadable_n))
+    E1（run262 c24 中科实证）：旧实现触发线写死 200，187 页整册扫描压在阈值
+    下、cap 停在基线 80、107 页永远轮不到。改覆盖式自适应。
+
+    A-3（2026-12-09，run1 龙即 c20 实证）：服务器 .env 显式配
+    BID_EVAL_RECOVERY_OCR_MAX_PAGES_PER_BIDDER=80 把自适应整个架空（
+    explicit=True 直接 return base），龙即 c20 有 **222 页**非目录页永远
+    轮不到（3 vs 人工 6）。改为 base 只作**下限**，缺口按需补齐、不设人为
+    顶（用户 2026-12-09 拍板「接受变慢，把证明页读全」）；成本闸是每家累计
+    页数 ocr_pages_used，不是这道配置。"""
+    unreadable_n = sum(1 for p in all_pages
+                       if p.get("unreadable") or p.get("requires_vision"))
+    return max(base, unreadable_n)
 
 
 def execute_automatic_run(run_id: int, *, ctx=None) -> dict:
@@ -3466,10 +3468,9 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
                     for ref in (vl_note or {}).get("reviewed_pages") or []}
         targets = _material_recovery_pages(criterion, all_pages, fallback or {}, None)
         # A4/E1（run261→run262）：整册扫描洪流规模自适应（_recovery_ocr_cap），
-        # 指针窗口页优先占预算；运维显式配置则为硬上限不自适应。
+        # 指针窗口页优先占预算。A-3（2026-12-09）：显式配置改为下限不再压顶。
         per_bidder_cap = _recovery_ocr_cap(
-            all_pages, explicit=config.recovery_ocr_pages_cap_explicit(),
-            base=config.recovery_ocr_max_pages_per_bidder())
+            all_pages, base=config.recovery_ocr_max_pages_per_bidder())
         with ocr_budget_lock:
             remaining = per_bidder_cap - int(ocr_pages_used.get(bid_id) or 0)
             # E1b（run268 c24 中科实证）：每格 40 页旧限是隐性第二道闸——187 页
@@ -3563,15 +3564,28 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
             (int(r.get("document_id") or 0), int(r.get("page_no") or 0))
             for r in scans if isinstance(r, dict)
         }
-        unattempted = scan_keys - attempted
+        # A5 修正（2026-12-09，run1 诚道 c12 / run3 云锦 c26 实证）：被噪声规则
+        # （目录/空白/分隔页）排除的页不是「预算没覆盖」，是压根不在材料候选里。
+        # 旧实现 unattempted = scan_keys − attempted 把它们算进预算缺口——
+        # 诚道 c12 显示 161 页未覆盖、**真实缺口 0 页**（全是 toc 误判排掉），
+        # 云锦 c26 显示 112 页、真实缺口 3 页。分开计数，否则会误导成「加预算」。
+        loaded_pages = (pages_by_bidder.get(bid_id) or [[], ])[0] if bid_id else []
+        page_by_key = {
+            (int(p.get("document_id") or 0), int(p.get("page_no") or 0)): p
+            for p in loaded_pages if isinstance(p, dict)
+        }
+        excluded_keys = {k for k in scan_keys if _is_noise_page(page_by_key.get(k) or {})}
+        unattempted = scan_keys - attempted - excluded_keys
         value = _fallback_value(outcome) or Decimal(0)
+        parts: list[str] = []
         if unattempted:
-            coverage = (f"（恢复预算未覆盖其中 {len(unattempted)} 页，"
-                        f"已尝试 {len(scan_keys & attempted)} 页）")
-        elif scan_keys:
-            coverage = f"（已尝试 {len(scan_keys & attempted)} 页）"
-        else:
-            coverage = ""
+            parts.append(f"恢复预算未覆盖 {len(unattempted)} 页")
+        tried = len(scan_keys & attempted)
+        if tried:
+            parts.append(f"已尝试 {tried} 页")
+        if excluded_keys:
+            parts.append(f"另有 {len(excluded_keys)} 页为目录/空白噪声页，不在材料候选内")
+        coverage = f"（{'，'.join(parts)}）" if parts else ""
         if value > 0:
             note = (f"技术原因：{refs} 经视觉与 OCR 恢复仍未识别{coverage}；"
                     f"按已核对的正向材料与描述计 {value} 分")
@@ -3582,7 +3596,8 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
         outcome.raw = {**(outcome.raw or {}),
                        "fallback": {**fb, "terminal": True, "reason": note,
                                     "ocr_attempted": len(scan_keys & attempted),
-                                    "ocr_unattempted": len(unattempted)}}
+                                    "ocr_unattempted": len(unattempted),
+                                    "ocr_excluded_noise": len(excluded_keys)}}
         return outcome
 
     def worker_guarded(bid_id, criterion):  # noqa: ANN001, ANN202

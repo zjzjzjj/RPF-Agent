@@ -42,6 +42,8 @@ _RE_TOC_LINE = re.compile(
     r"|(?:见\s*投标\s*文件)"
     r"|(?:详见\s*第?\s*\d)"
 )
+# 强判据：目录点线/省略号 + 行尾页码（真正的目录行形态）
+_RE_TOC_LEADER = re.compile(r"[.。…·]{3,}\s*\d{1,3}\s*$")
 
 CONF_STRONG = 0.85
 CONF_NODE = 0.9
@@ -51,6 +53,10 @@ CONF_INHERIT = 0.7
 CONF_SEGMENT = 0.75
 # 目录行占比 ≥ 该值判目录页
 _TOC_FRAC = 0.4
+# L-1（2026-12-09）：单行/短页不可能是目录；「详见N」「见投标文件」两支只是
+# 交叉引用，不足以定性目录（须由点线+页码强判据佐证）。
+_TOC_MIN_LINES = 5
+_TOC_MIN_LEADERS = 2
 
 
 @dataclass
@@ -85,9 +91,24 @@ class TagRow:
 
 
 def is_toc_page(text: str) -> bool:
-    """目录/索引页：目录点线/页码引用行占比过半。"""
+    """目录/索引页：目录点线/页码引用行占比过半。
+
+    2026-12-09（L-1，run1 诚道 c12 实证）：扫描页文字层常只剩「第45页」页脚，
+    单行命中「第N页」支即 100% ≥ _TOC_FRAC 被判目录 → 被排除出恢复 OCR、补检
+    与视觉复核排序垫底（三项目 1731 个扫描样式页中 **347 页**被误判：诚道
+    161/182、云锦 108/138、安保 78/82）。诚道 PDF p46 是「全国认证认可信息
+    公共服务平台」ISO9001 查询截图（有公章），文字层仅「第45页」，被此判据
+    排除后判「未见认证平台查询结果截图」→ 0 分（人工 3 分）。诚道 p211
+    「5.案例证明」页因「详见5.x」两支同判。
+
+    收紧为三条**同时**满足：①非空行数 ≥ _TOC_MIN_LINES（目录页必然成列表）；
+    ②点线+页码强判据命中 ≥ _TOC_MIN_LEADERS（「详见N」「见投标文件」只是
+    交叉引用，不足以定性）；③命中占比 ≥ _TOC_FRAC。
+    """
     lines = [ln.strip() for ln in (text or "").split("\n") if ln.strip()]
-    if not lines:
+    if len(lines) < _TOC_MIN_LINES:
+        return False
+    if sum(1 for ln in lines if _RE_TOC_LEADER.search(ln)) < _TOC_MIN_LEADERS:
         return False
     hits = sum(1 for ln in lines if _RE_TOC_LINE.search(ln))
     return hits / len(lines) >= _TOC_FRAC
