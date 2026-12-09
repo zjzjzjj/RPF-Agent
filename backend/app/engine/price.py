@@ -86,6 +86,11 @@ def compute_benchmark(
             ordered[1] if len(ordered) > 1 else ordered[0]
         )
         return _q(base * k, 2), f"基准价=次低有效报价{_fmt(base)}×{k}={_fmt(base * k)}元"
+    if method == "highest":
+        # P0-7：最高价基准（西奥001 旧电梯「…最高的报价，即为…评标基准价」）。
+        # 有效报价口径由调用方保证（只认人工无效标，红线同其他基准法）。
+        base = max(prices)
+        return _q(base * k, 2), f"基准价=最高有效报价{_fmt(base)}×{k}={_fmt(base * k)}元"
     if method == "average_trimmed":
         ordered = sorted(prices)
         n = len(ordered)
@@ -216,8 +221,8 @@ def _strict_decimal(value, name: str) -> Decimal:
 def _validate_strict_formula(bids: list[PriceBid], formula: dict) -> None:
     """Reject incomplete executable rules instead of silently choosing a scoring policy."""
     supported = {"benchmark_ratio", "lowest_ratio", "deviation_deduct", "above_deduct"}
-    methods = {"lowest", "second_lowest", "average", "average_trimmed", "average_below",
-               "average_trimmed_then_below"}
+    methods = {"lowest", "second_lowest", "highest", "average", "average_trimmed",
+               "average_below", "average_trimmed_then_below"}
     if formula.get("formula_type") not in supported:
         raise ValueError("价格公式缺失或尚不支持，不能生成正式价格分")
     if formula.get("benchmark_method") not in methods:

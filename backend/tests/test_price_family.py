@@ -829,3 +829,40 @@ def test_enrich_fill_only_fills_empty_fields() -> None:
     assert c.trim_ratio == Decimal(1) / Decimal(6)
     assert c.deduct_rate_up == Decimal("0.5")
     assert c.deduct_rate_down == Decimal("0.25")
+
+
+# --- P0-7：引擎 highest 基准法 -------------------------------------------------
+
+def test_benchmark_highest() -> None:
+    base, expl = compute_benchmark(
+        [Decimal("100"), Decimal("90"), Decimal("120")], "highest", Decimal("1"))
+    assert base == Decimal("120")
+    assert "最高" in expl
+
+
+def test_price_scores_highest_basis_below_deduct() -> None:
+    """旧电梯形态端到端：最高报价为基准 + 每低于基准 1% 扣 0.5 分（strict 通过）。"""
+    formula = {
+        "formula_type": "deviation_deduct",
+        "benchmark_method": "highest",
+        "max_score": Decimal("2"),
+        "upper_bound": Decimal("2"),
+        "lower_bound": Decimal("0"),
+        "exclude_invalid": True,
+        "rounding": 2,
+        "params_json": {
+            "deduct_rate_down": Decimal("0.5"),
+            "deduct_rate_up": Decimal("0"),
+        },
+    }
+    bids = [
+        PriceBid(1, "甲", Decimal("100")),
+        PriceBid(2, "乙", Decimal("90")),
+        PriceBid(3, "丙", Decimal("120")),
+    ]
+    comp = compute_price_scores(bids, formula, strict=True)
+    assert comp.benchmark == Decimal("120"), "strict 校验应放行 highest 并按最高价算基准"
+    by_name = {r.name: r for r in comp.results}
+    assert by_name["丙"].price_score == Decimal("2"), "基准价本身得满分"
+    assert by_name["甲"].price_score == Decimal("0"), "低 16.7%×0.5 扣分超满分 → 截到下限"
+    assert by_name["乙"].price_score == Decimal("0")
