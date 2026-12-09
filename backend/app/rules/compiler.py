@@ -1680,13 +1680,23 @@ def run_validations(package_id: int, selection_meta: dict | None = None) -> list
         source_doc = pkg.source_document_id if pkg else None
         # ⑬ 分部覆盖检查需要招标文件全文（模板包/法条包 source_doc 为 None → 跳过）
         doc_text: str | None = None
+        scoring_text: str | None = None
         if source_doc is not None:
             from app.db.models import DocumentPage
 
             rows = s.execute(
-                select(DocumentPage.text).where(DocumentPage.document_id == source_doc)
+                select(DocumentPage.page_no, DocumentPage.text)
+                .where(DocumentPage.document_id == source_doc)
+                .order_by(DocumentPage.page_no)
             ).all()
-            doc_text = "\n".join(t or "" for t, in rows)
+            doc_text = "\n".join(t or "" for _no, t in rows)
+            # P0-6：分部声明扫描优先限评分章正文（括号可选放宽后全文误报面更大）；
+            # 章识别失败回退全文（scoring_text=None → 校验端用 document_text）。
+            chapter = _scoring_chapter_pages([(int(no), t or "") for no, t in rows])
+            if chapter:
+                scoring_text = "\n".join(
+                    t or "" for no, t in rows if int(no) in chapter
+                )
 
     def _node_exists(node_id: str) -> bool:
         # 法律规则的引用指向法条知识库而非项目文档（设计稿 §4.4）：
@@ -1703,7 +1713,7 @@ def run_validations(package_id: int, selection_meta: dict | None = None) -> list
             ).first() is not None
 
     findings = run_checks(snapshot, node_exists=_node_exists, document_text=doc_text,
-                          selection_meta=selection_meta)
+                          selection_meta=selection_meta, scoring_text=scoring_text)
     # Finding.subject_id 是 criterion code（字符串）；落库列是 Integer，
     # 解析成数据库 id，前端才能把 issue 定位到具体规则。
     code_to_id = {c["code"]: c.get("id") for c in criteria}

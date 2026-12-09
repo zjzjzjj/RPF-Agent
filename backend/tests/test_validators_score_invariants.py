@@ -142,3 +142,63 @@ def test_part_coverage_skipped_without_document_text() -> None:
     findings = run_validators(
         {"package": {"total_max": 100}, "criteria": _base_crits()})
     assert "PART_COVERAGE" not in {f.code for f in findings}
+
+
+# --- P0-6（2026-12-09 西奥001）校验补口 ---------------------------------------
+
+def test_part_coverage_paren_optional_form() -> None:
+    """无括号形态「（1）技术部分10 分」也要识别（西奥001 分值构成实录）。"""
+    doc = ("1、投标报价100 分\n（1）技术部分10 分\n（2）商务部分25 分\n"
+           "（3）投标总报价65 分")
+    crits = [
+        _crit(code="c1", name="技术方案", category="technical", max_score="10"),
+        _crit(code="c2", name="电梯报价", category="price",
+              score_type="formula", max_score="65"),
+        # 商务 25 分零覆盖 → 必须报错（旧正则认不出无括号形态，漏检）
+    ]
+    findings = run_validators(
+        {"package": {"total_max": 100}, "criteria": crits}, document_text=doc)
+    f = next((x for x in findings if x.code == "PART_COVERAGE"), None)
+    assert f is not None and "商务" in f.message, "无括号分部声明必须识别"
+
+
+def test_part_coverage_zero_decl_not_required() -> None:
+    """声明为 0 分的分部不要求覆盖。"""
+    findings = run_validators(
+        {"package": {"total_max": 100}, "criteria": _base_crits()},
+        document_text="样品部分（0 分）")
+    assert "PART_COVERAGE" not in {f.code for f in findings}
+
+
+def test_veto_items_missing_warn() -> None:
+    """文档含资格/否决内容而包内零否决零资格 → 告警（分块抽空防线）。"""
+    doc = "资格评审标准：见投标人须知前附表第1.4.1 项。\n作否决投标处理的情形如下。"
+    findings = run_validators(
+        {"package": {"total_max": 100}, "criteria": _base_crits()},
+        document_text=doc)
+    assert "VETO_ITEMS_MISSING" in {f.code for f in findings}
+    # 有否决项 → 不告警
+    with_veto = _base_crits() + [_crit(
+        code="v1", name="营业执照", category="qualification",
+        score_type="veto", is_veto=True, max_score=None)]
+    findings2 = run_validators(
+        {"package": {"total_max": 100}, "criteria": with_veto},
+        document_text=doc)
+    assert "VETO_ITEMS_MISSING" not in {f.code for f in findings2}
+
+
+def test_price_weight_range_sums_formula_items() -> None:
+    """价格权重口径 = 价格类公式计分项合计（排除主观项，不再取第一条）。"""
+    crits = [
+        _crit(code="p1", name="更新实施方案", category="price",
+              score_type="subjective", max_score="4.5"),
+        _crit(code="p2", name="电梯报价", category="price",
+              score_type="formula", max_score="63"),
+        _crit(code="p3", name="旧电梯报价", category="price",
+              score_type="formula", max_score="2"),
+    ]
+    findings = run_validators({"package": {"total_max": 100}, "criteria": crits})
+    f = next((x for x in findings if x.code == "PRICE_WEIGHT_RANGE"), None)
+    assert f is not None
+    assert "65" in f.message, f"应报公式项合计 65，实际：{f.message}"
+    assert "4.5" not in f.message, "主观项不得污染价格权重口径"

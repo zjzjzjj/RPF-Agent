@@ -116,12 +116,15 @@ def _check_formula_source(c: dict, f: dict, ext: dict, criteria: list[dict]) -> 
 
 # ⑬ 分部声明："4、样品部分（10 分）" / "1、资信部分（8 分）" / "4、样品评审（10 分）"
 # （长前缀优先；区间形态取上界——与 scoring_skeleton._RE_LEDGER 同源口径）
+# P0-6：括号可选 + 支持「（1）技术部分10 分」无括号形态（西奥001 分值构成实录）。
 _RE_PART_DECL = re.compile(
-    r"(商务报价|商务技术|商务|技术|价格|报价|资信|样品)(?:部分|评审)"
-    r"\s*[（(]\s*(?:0\s*[-–—~～至]\s*)?(\d+(?:\.\d+)?)\s*分"
+    r"(商务报价|商务技术|商务|技术|价格|报价|资信|样品)(?:部分|评审)?"
+    r"\s*[（(]?\s*(?:总分\s*)?(?:0\s*[-–—~～至]\s*)?(\d+(?:\.\d+)?)\s*分"
 )
 _PART_CATEGORY = {"商务": "commercial", "技术": "technical",
                   "价格": "price", "报价": "price"}
+# 资格/否决内容信号（⑯ 整体缺失告警用）
+_RE_VETO_SECTION = re.compile(r"资格评审|资格审查|否决投标|作否决|否决其投标")
 
 
 def _check_part_coverage(document_text: str, criteria: list[dict]) -> list[Finding]:
@@ -142,7 +145,10 @@ def _check_part_coverage(document_text: str, criteria: list[dict]) -> list[Findi
               if c.get("score_type") in ("formula", "count", "subjective")]
     parts: dict[str, float] = {}
     for m in _RE_PART_DECL.finditer(document_text):
-        parts.setdefault(m.group(1), float(m.group(2)))
+        score = float(m.group(2))
+        if score == 0:
+            continue  # P0-6：声明为 0 的分部不要求覆盖
+        parts.setdefault(m.group(1), score)
     for label in parts:
         if label in _PART_CATEGORY:
             cat = _PART_CATEGORY[label]
@@ -175,14 +181,18 @@ def run_validators(
     price_weight_range: tuple[Decimal | str | int, Decimal | str | int] | None = None,
     document_text: str | None = None,
     selection_meta: dict | None = None,
+    scoring_text: str | None = None,
 ) -> list[Finding]:
     """按顺序跑全部校验器，返回 findings（error 在前）。
 
     total_max / price_weight_range 为可选覆盖（语料库等非完整规则包场景用）；
     缺省时保持原行为：total_max 取 snapshot.package.total_max 或 100，
     price_weight_range 取 (10, 60)。
-    document_text 为招标文件全文（提供时启用 ⑬ 分部覆盖检查；模板/法条包不传）。
-    selection_meta 为编译期选段元数据（提供时启用 ⑭ 选段丢页告警；仅编译路径传）。
+    document_text 为招标文件全文（提供时启用 ⑬ 分部覆盖与 ⑯ 否决缺失检查；
+    模板/法条包不传）。
+    selection_meta 为编译期选段元数据（提供时启用 ⑭ 选段丢页/空块告警）。
+    scoring_text 为评分章文本（P0-6：⑬ 分部声明扫描优先用它，降低全文误报；
+    缺省回退 document_text）。
     """
     findings: list[Finding] = []
     criteria = snapshot.get("criteria", [])
@@ -457,14 +467,21 @@ def run_validators(
             findings.append(Finding("WEIGHT_SUM", "error",
                                     f"权重合计 {total} ≠ 100", "package"))
 
-    # ⑥ 价格权重区间（可配置，warn）
-    price_max = [c.get("max_score") for c in criteria if c["category"] == "price"]
-    if price_max and price_max[0] is not None:
-        v = Decimal(str(price_max[0]))
+    # ⑥ 价格权重区间（可配置，warn）：价格类**公式计分项合计**（排除主观/判断项
+    # ——类别误挂的主观项不得污染价格权重口径；旧实现取价格类第一条，西奥001
+    # 实证把 4.5 分的主观项当成了价格权重）
+    price_max = [
+        c.get("max_score") for c in criteria
+        if c["category"] == "price" and c.get("score_type") == "formula"
+        and c.get("max_score") is not None
+    ]
+    if price_max:
+        v = sum((Decimal(str(x)) for x in price_max), ZERO)
         lo, hi = price_weight_range if price_weight_range is not None else ("10", "60")
         if not (Decimal(str(lo)) <= v <= Decimal(str(hi))):
             findings.append(Finding("PRICE_WEIGHT_RANGE", "warn",
-                                    f"价格分权重 {v} 分超出常规区间（{lo}–{hi}）", "package"))
+                                    f"价格类公式计分项合计 {v} 分超出常规区间（{lo}–{hi}）",
+                                    "package"))
 
     # ⑨ 总分 = 各计分项满分之和（veto/match 不计分；计分项缺满分是错误，
     # 不能像旧实现那样因为一个 None 就整段跳过校验）
@@ -497,9 +514,9 @@ def run_validators(
         if c["score_type"] == "subjective":
             findings += _check_level_monotonic(c)
 
-    # ⑬ 分部覆盖（document_text 提供时启用，见 _check_part_coverage）
-    if document_text:
-        findings += _check_part_coverage(document_text, criteria)
+    # ⑬ 分部覆盖（P0-6：扫描优先用评分章文本 scoring_text，回退全文）
+    if scoring_text or document_text:
+        findings += _check_part_coverage(scoring_text or document_text, criteria)
 
     # ⑭ 选段丢页告警（P0-1）：截断选段丢弃了含实质评分内容的页——评分细则可能
     # 不完整（西奥001 实证丢 29 分）。仅编译期传 selection_meta 时判定。
@@ -524,6 +541,20 @@ def run_validators(
             hint="该块的评分/资格/否决条目可能整体缺失：核对 TOTAL_SCORE 与否决项数量，"
                  "必要时人工补录",
         ))
+
+    # ⑯ 资格/否决整体缺失（P0-6）：文档含资格评审/否决投标内容，包内却既无否决项
+    # 也无资格类条目——常见于分块抽空整段丢失（西奥001 run2 实证丢 9 条，TOTAL
+    # 只统计计分项查不出来）。warn 起步，交人工核对。
+    if document_text and _RE_VETO_SECTION.search(document_text):
+        if not any(c.get("is_veto") for c in criteria) and not any(
+            c.get("category") == "qualification" for c in criteria
+        ):
+            findings.append(Finding(
+                "VETO_ITEMS_MISSING", "warn",
+                "招标文件含资格评审/否决投标内容，但规则包内无否决项与资格类条目",
+                "package", None,
+                hint="可能整段漏抽（分块抽空/选段丢失）：核对资格与否决条款后人工补录",
+            ))
 
     # ④ 已并入 ①（闭合检查包含连续性）；这里保留 code 稳定性说明
     errors = [f for f in findings if f.severity == "error"]
