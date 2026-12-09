@@ -650,3 +650,125 @@ def test_test2_effective_bidder_pool_reproduces_manual_price_scores() -> None:
         assert not by_name[name].excluded_from_benchmark
     assert by_name["金程"].excluded_from_benchmark
     assert by_name["卓高"].excluded_from_benchmark
+
+
+# --- P0-4（2026-12-09 西奥001 实证）通用措辞扩展 ------------------------------
+
+XIAO_PCT_TEXT = (
+    "所有通过初步评审和本章第2.2.4（3）目评审合格的投标人，投标报价得本附表第2.2.1 "
+    "项规定分值的满分63 分。在此基础上，投标报价与评标基准价相比，每增加1%扣0.5 分，"
+    "每减少1%扣0.25 分，扣完为止。按插入法计算得分。"
+)
+
+
+def test_pct_rates_both_directions() -> None:
+    """百分比扣率双向（西奥001 p49 实录措辞，旧实现只认「个百分点」）。"""
+    parsed = parse_price_formula_text(XIAO_PCT_TEXT)
+    assert parsed["deduct_rate_up"] == Decimal("0.5")
+    assert parsed["deduct_rate_down"] == Decimal("0.25")
+    assert parsed["formula_type"] == "deviation_deduct"
+
+
+def test_pct_rate_below_basis() -> None:
+    """「每低于评标基准价1%，扣0.5 分」→ deduct_rate_down（旧电梯实录）。"""
+    parsed = parse_price_formula_text(
+        "旧电梯回收处置报价与评标基准价相比，等于评标基准价的得2 分，"
+        "每低于评标基准价1%，扣0.5 分，以此类推，扣完为止。"
+    )
+    assert parsed["deduct_rate_down"] == Decimal("0.5")
+
+
+XIAO_TRIM_TEXT = (
+    "所有通过初步评审和本章第2.2.4（3）目评审合格的投标人的投标报价（或暂定投标报价）中"
+    "去掉六分之一（不能整除的按小数点前整数取整，不足六家报价则不去掉）的最低价和"
+    "相同家数的最高价后计算出的算术平均值，即为本项目投标报价的评标基准价。"
+)
+
+
+def test_trim_fraction_average() -> None:
+    """分数形态截尾（西奥001 p43 实录）：average_trimmed + trim_ratio=1/6。"""
+    parsed = parse_price_formula_text(XIAO_TRIM_TEXT)
+    assert parsed["benchmark_method"] == "average_trimmed"
+    assert parsed["trim_ratio"] == Decimal(1) / Decimal(6)
+    assert parsed.get("trim_threshold") == 6       # 「不足六家…不去掉」（中文数字）
+    assert parsed.get("trim_threshold_op") == "ge"
+    # 不写 trim_count：引擎里 count 优先级高于 ratio，会盖掉比例截尾
+    assert "trim_count" not in parsed
+
+
+def test_trim_fraction_tolerates_column_junk() -> None:
+    """PDF 双栏把相邻列头插进句中（p43 实录形态）仍要识别截尾。"""
+    junk = XIAO_TRIM_TEXT.replace("则不去掉", "则电梯投标总报不去掉")
+    parsed = parse_price_formula_text(junk)
+    assert parsed["benchmark_method"] == "average_trimmed"
+    assert parsed["trim_ratio"] == Decimal(1) / Decimal(6)
+
+
+def test_highest_basis() -> None:
+    """最高价基准（旧电梯 p44 实录：「…最高的报价，即为…评标基准价」）。"""
+    parsed = parse_price_formula_text(
+        "所有通过初步评审合格的投标人（招标人设有最低限价的，则旧电梯回收处置报价低于于"
+        "最低限价的除外）的旧电梯回收处置报价最高的报价，即为本项目投标报价的评标基准价。"
+    )
+    assert parsed["benchmark_method"] == "highest"
+
+
+def test_highest_basis_alternate_wording() -> None:
+    assert parse_price_formula_text(
+        "本项目以有效投标人最高报价为评标基准价。"
+    )["benchmark_method"] == "highest"
+
+
+def test_parse_no_downgrade_when_trim_signal_unparsed() -> None:
+    """强截尾信号在而解析不出 → 不降级 average（宁缺勿错，交阻断/人工）。"""
+    assert parse_price_formula_text(
+        "去掉某比例的最高最低后的算术平均值为评标基准价。"
+    ) == {}
+    # 对照：无截尾信号的普通平均仍识别
+    assert parse_price_formula_text(
+        "评标基准价为全部有效投标报价的算术平均值。"
+    )["benchmark_method"] == "average"
+
+
+def test_enrich_name_anchored_highest_basis() -> None:
+    """名称回查：2.2.2 基准句与评分句分处两页时，基准法仍要修正为 highest。"""
+    from app.rules.compiler import enrich_extracted
+    from app.rules.model import ExtractedCriterion
+
+    quote = (
+        "旧电梯回收处置报价与评标基准价相比，等于评标基准价的得2 分，"
+        "每低于评标基准价1%，扣0.5 分，以此类推，扣完为止。按插入法计算得分。"
+    )
+    tender = (
+        "2.2.2 评标基准价计算方法\n旧电梯回收处置报价评分标准（2 分）\n"
+        "所有通过初步评审合格的投标人的旧电梯回收处置报价最高的报价，"
+        "即为本项目投标报价的评标基准价。\n"
+        "……（中间若干页）……\n"
+        f"旧电梯回收处置报价\n{quote}\n"
+    )
+    c = ExtractedCriterion(
+        name="旧电梯回收处置报价", category="price", score_type="formula",
+        max_score=Decimal("2"), benchmark_method="average",  # 模型自报（错）
+        quote=quote, description="",
+    )
+    enrich_extracted([c], tender)
+    assert c.benchmark_method == "highest", "名称回查应修正基准法"
+    assert c.deduct_rate_down == Decimal("0.5")
+    # 基准句并入 _price_source → 冻结前 _check_formula_source 能看到并仲裁
+    assert "最高的报价" in ((c.params or {}).get("_price_source") or "")
+
+
+def test_enrich_trim_fraction_ratio_written() -> None:
+    """enrich 落 trim_ratio（不落 trim_count），供引擎比例截尾。"""
+    from app.rules.compiler import enrich_extracted
+    from app.rules.model import ExtractedCriterion
+
+    tender = f"电梯投标报价评分标准\n{XIAO_TRIM_TEXT}\n"
+    c = ExtractedCriterion(
+        name="电梯投标报价", category="price", score_type="formula",
+        max_score=Decimal("63"), quote=XIAO_TRIM_TEXT, description="",
+    )
+    enrich_extracted([c], tender)
+    assert c.benchmark_method == "average_trimmed"
+    assert c.trim_ratio == Decimal(1) / Decimal(6)
+    assert c.trim_count is None, "比例截尾不得同时写 count（count 优先会盖掉比例）"

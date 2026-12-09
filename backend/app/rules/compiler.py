@@ -257,8 +257,30 @@ _RE_TRIM_N_PAIR = re.compile(
 # 家数条件（单档截尾阈值）：口径由 op 决定（2026-11-13 修复 ≥N 被当 >N 的差一错误）——
 # "超过N家/＞N/大于N" → gt（有效家数 > N 才截）；"≥N家/不少于N家/至少N家" → ge（≥ N 才截）。
 # 测试10 run113 价格规则"若有效投标人≥6个…扣除一个最高价和一个最低价"实证：6 家须截尾。
-_RE_COUNT_OP = re.compile(r"(≥|不少于|不低于|至少|超过|大于|＞|>)\s*(\d+)\s*(?:个|家|户)")
-_GE_OPS = frozenset(("≥", "不少于", "不低于", "至少"))
+# P0-4：数字支持中文（"不足六家报价则不去掉"），"不足N家" → ge（≥N 才截）。
+_RE_COUNT_OP = re.compile(
+    r"(≥|不少于|不低于|至少|超过|大于|＞|>|不足)\s*(\d+|[一二两三四五六七八九十]+)\s*(?:个|家|户)"
+)
+_GE_OPS = frozenset(("≥", "不少于", "不低于", "至少", "不足"))
+_CN_INT = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+           "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def _cn_to_int(s: str) -> int | None:
+    """中文/阿拉伯数字 → int（"六"→6、"十五"→15、"二十"→20）；无法解析返回 None。"""
+    if s.isdigit():
+        return int(s)
+    if s in _CN_INT:
+        return _CN_INT[s]
+    if s == "十":
+        return 10
+    if "十" in s:
+        head, _, tail = s.partition("十")
+        tens = _CN_INT.get(head, 1) if head else 1  # "十五"头空=十位1；"十五"=10+5
+        if not head:
+            tens = 1
+        return tens * 10 + (_CN_INT.get(tail, 0) if tail else 0)
+    return None
 # 只认含截尾动词的句子，避免把"不足6家全平均"之类的基准句误当截尾门槛
 _RE_TRIM_VERB = re.compile(r"扣除|去掉|剔除")
 # 基准价乘系数："算术平均值*0.95" / "平均价×0.95"（K 只认原文明示数值）
@@ -272,6 +294,38 @@ _RE_SECOND_AVG_BELOW = re.compile(r"低于[^。；\n]{0,20}(?:平均值|平均�
 # 特殊规则（引擎暂不执行，原文留档 + 校验器提示人工复核）
 _RE_SPECIAL_70 = re.compile(r"[^。；\n]{0,60}不进入最佳报价计算[^。；\n]{0,20}")
 _RE_SPECIAL_OUTLIER = re.compile(r"[^。；\n]{0,80}剔除该报价后重新计算[^。；\n]{0,20}")
+# ── P0-4（2026-12-09 西奥001 实证）通用措辞扩展 ─────────────────────────────
+# 百分比扣率："每增加1%扣0.5 分，每减少1%扣0.25 分" / "每低于评标基准价1%，扣0.5 分"。
+# 与「个百分点」形态同量纲（每 1% 的扣分），换算同 _rate_per_point（÷百分数）。
+_RE_RATE_PCT_DOWN = re.compile(
+    r"每(?:低(?:于)?|减少|下浮)[^。；]{0,12}?(\d+(?:\.\d+)?)\s*%[^。；]{0,10}?扣\s*(\d+(?:\.\d+)?)\s*分"
+)
+_RE_RATE_PCT_UP = re.compile(
+    r"每(?:高(?:于)?|增加|上浮)[^。；]{0,12}?(\d+(?:\.\d+)?)\s*%[^。；]{0,10}?扣\s*(\d+(?:\.\d+)?)\s*分"
+)
+# 截尾平均（分数形态）："去掉六分之一（…）的最低价和相同家数的最高价后…算术平均值"。
+# 两短语间容忍 ≤60 字杂串（PDF 双栏把相邻列头插进句中）；分数支持中文/阿拉伯。
+_RE_TRIM_FRACTION = re.compile(
+    r"(?:扣除|去掉|剔除)"
+    r"(?:([一二两三四五六七八九十]+)分之[一二两三四五六七八九十]+|(\d+)\s*/\s*(\d+))"
+    r".{0,60}?(?:最低价|最低报价).{0,60}?(?:最高价|最高报价)"
+)
+# 最高价基准："…报价最高的报价，即为本项目投标报价的评标基准价" / "以最高报价为基准价"。
+# 间隙放宽到 30 字：PDF 表格把因子单元格碎片交错插进句中（西奥001 p44 实录
+# "即为本项目投标报"+"准（2 分）"+"价的评标基准价"）。
+_RE_HIGHEST_BASIS = re.compile(
+    r"最高(?:的)?(?:投标)?(?:报)?价[^。；]{0,30}?即为[^。；]{0,30}?评标基准价"
+    r"|以[^。；]{0,30}?最高(?:投标)?报价[^。；]{0,30}?为(?:评标)?基准价"
+    r"|最高(?:投标)?报价为(?:评标)?基准价"
+)
+# 强截尾信号：解析失败时禁止降级 average 的判据。要求截尾动词与极值词相邻
+# （≤16 字），避免把「去掉无效报价后的算术平均值」这类合法平均误伤。
+_RE_TRIM_SIGNAL = re.compile(
+    r"(?:去掉|剔除|扣除)[^。；]{0,16}?(?:最高|最低|极值|分之)"
+    r"|(?:最高|最低|极值)[^。；]{0,16}?(?:去掉|剔除|扣除)"
+    r"|分之[一二两三四五六七八九十]"
+)
+
 _PRICE_HINTS = ("报价", "价格", "评标价", "基准价", "投标价")
 # 价格公式原文段锚定（P0-2）：以扣分句"每低/高…个百分点"为锚，取前后窗口；
 # 同段公式词命中最多者为准（多处扣分句时择优，防落到目录/摘要表）
@@ -292,7 +346,9 @@ def _trim_threshold_of(text: str) -> tuple[int, str] | None:
             continue
         m = _RE_COUNT_OP.search(seg)
         if m:
-            return int(m.group(2)), ("ge" if m.group(1) in _GE_OPS else "gt")
+            n = _cn_to_int(m.group(2))
+            if n is not None:
+                return n, ("ge" if m.group(1) in _GE_OPS else "gt")
     return None
 
 
@@ -542,13 +598,30 @@ def parse_price_formula_text(text: str) -> dict[str, Any]:
             # 2026-10-28：不再默认 trim_threshold=5（硬编码猜测）——未明示家数
             # 阈值时不写入，引擎侧 trim_threshold or 0 → 无条件截尾，与
             # "扣除一个最高价和一个最低价后的算术平均值"原文一致。
-        elif _RE_ARITH_AVG.search(text):
+        elif (m_fr := _RE_TRIM_FRACTION.search(text)) is not None:
+            # P0-4：分数形态截尾（"去掉六分之一…的最低价和相同家数的最高价"）。
+            # trim_ratio=1/N 走引擎比例截尾（不写 trim_count——count 优先级更高会盖掉比例）。
+            out["benchmark_method"] = "average_trimmed"
+            den = _cn_to_int(m_fr.group(1)) if m_fr.group(1) else (
+                int(m_fr.group(3)) if m_fr.group(3) and int(m_fr.group(3)) else None
+            )
+            if den:
+                out["trim_ratio"] = (Decimal(1) / Decimal(den))
+            thr = _trim_threshold_of(text)
+            if thr is not None:
+                out["trim_threshold"], out["trim_threshold_op"] = thr
+        elif _RE_HIGHEST_BASIS.search(text):
+            # P0-4：最高价基准（"…最高的报价，即为…评标基准价"）。引擎侧 P0-7 实现。
+            out["benchmark_method"] = "highest"
+        elif _RE_ARITH_AVG.search(text) and not _RE_TRIM_SIGNAL.search(text):
+            # P0-4：含强截尾信号却没被上面任何形态认出 → 不降级 average
+            # （降级会静默改变基准价；留空交 PRICE_FORMULA_UNRECOGNIZED/人工）
             out["benchmark_method"] = "average"
 
-    # 扣分率（多形态独立检测）：句式 "每低(于) X 个百分点扣 Y 分" 或
-    # 公式式 "=满分-（投标报价-基准值）/基准值*100*Y"（语料 3/4 份）
-    m_down = _RE_RATE_DOWN.search(text)
-    m_up = _RE_RATE_UP.search(text)
+    # 扣分率（多形态独立检测）：句式 "每低(于) X 个百分点扣 Y 分"、百分比形态
+    # "每增加1%扣0.5 分"（P0-4）、或公式式 "=满分-（投标报价-基准值）/基准值*100*Y"
+    m_down = _RE_RATE_DOWN.search(text) or _RE_RATE_PCT_DOWN.search(text)
+    m_up = _RE_RATE_UP.search(text) or _RE_RATE_PCT_UP.search(text)
     if m_down:
         out["deduct_rate_down"] = _rate_per_point(m_down)
     if m_up:
@@ -641,7 +714,8 @@ def _price_window(c: "ExtractedCriterion", tender_text: str) -> str:
     """
     own = f"{c.description or ''}\n{c.quote or ''}"
     anchored = formula_source_window(tender_text)
-    if _RE_RATE_DOWN.search(own) or _RE_RATE_UP.search(own):
+    if (_RE_RATE_DOWN.search(own) or _RE_RATE_UP.search(own)
+            or _RE_RATE_PCT_DOWN.search(own) or _RE_RATE_PCT_UP.search(own)):
         return f"{own}\n{anchored}" if anchored else own
     if anchored:
         return anchored
@@ -662,6 +736,27 @@ def _price_window(c: "ExtractedCriterion", tender_text: str) -> str:
         if pos >= 0:
             return tender_text[pos : pos + 4000]
     return own
+
+
+def _benchmark_basis_segments(
+    c: "ExtractedCriterion", tender_text: str
+) -> list[str]:
+    """按评分项名称回查基准价定义句片段（P0-4）。
+
+    2.2.2 基准价计算方法常与评分表分处两页，本项 quote 窗口够不着（西奥001 实证：
+    旧电梯的「最高报价为基准」在 p44、评分句在 p49）。取名称每个出现点前后片段，
+    含「评标基准价」者为候选；名称归一后 <6 字不回查（防误锚到短名）。
+    """
+    name = normalize_no_ws(c.name or "")[:12]
+    if len(name) < 6:
+        return []
+    pat = r"\s*".join(re.escape(ch) for ch in name)
+    segs: list[str] = []
+    for m in re.finditer(pat, tender_text or ""):
+        seg = tender_text[max(0, m.start() - 60): m.end() + 300]
+        if "评标基准价" in seg and seg not in segs:
+            segs.append(seg)
+    return segs
 
 
 # 报价修正/澄清规则：是"怎么算"，不是"什么情形否决"。
@@ -814,6 +909,20 @@ def enrich_extracted(
         if c.category == "price":
             window = _price_window(c, tender_text)
             parsed = parse_price_formula_text(window)
+            # P0-4：窗口缺基准法 → 按评分项名称回查全文基准价定义句（2.2.2 计算
+            # 方法与评分表常分处两页）。回查片段并入 window → _price_source，
+            # 冻结前 _check_formula_source 据此比对执行参数（冲突 → error 人工裁决）。
+            if tender_text and "benchmark_method" not in parsed:
+                for seg in _benchmark_basis_segments(c, tender_text):
+                    bp = parse_price_formula_text(seg)
+                    if bp.get("benchmark_method"):
+                        parsed["benchmark_method"] = bp["benchmark_method"]
+                        for bk in ("trim_count", "trim_ratio", "trim_threshold",
+                                   "trim_threshold_op", "trim_tiers"):
+                            if bk in bp:
+                                parsed.setdefault(bk, bp[bk])
+                        window = f"{window}\n{seg}" if window else seg
+                        break
             if parsed:
                 # 2026-10-28：不再硬编码 formula_type/k——解析器已给出真实
                 # formula_type（deviation_deduct 或 benchmark_ratio）与真实 k；
@@ -850,6 +959,8 @@ def enrich_extracted(
                     c.benchmark_method = parsed["benchmark_method"]
                     if parsed.get("trim_count") is not None:
                         c.trim_count = parsed["trim_count"]
+                    if parsed.get("trim_ratio") is not None:
+                        c.trim_ratio = parsed["trim_ratio"]  # P0-4：分数形态截尾比例
                     if parsed.get("trim_threshold") is not None:
                         c.trim_threshold = parsed["trim_threshold"]
                 elif _RE_TRIM_BOTH.search(window):
@@ -861,7 +972,13 @@ def enrich_extracted(
                     if thr_fb is not None:
                         c.trim_threshold = thr_fb[0]
                         params["trim_threshold_op"] = thr_fb[1]
-                elif _RE_ARITH_AVG.search(window) and not c.benchmark_method:
+                elif (
+                    _RE_ARITH_AVG.search(window)
+                    and not c.benchmark_method
+                    and not _RE_TRIM_SIGNAL.search(window)
+                ):
+                    # P0-4：窗口含强截尾信号却解析不出 → 宁缺勿降级 average
+                    # （降级会静默改变基准价，缺参交 PRICE_PARAMS_INCOMPLETE 阻断）
                     c.benchmark_method = "average"
                 if params:
                     c.params = params
