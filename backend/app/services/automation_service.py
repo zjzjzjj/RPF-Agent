@@ -421,7 +421,16 @@ def _valid_cell(score: ScoreRecord, criterion: dict, citations: list[EvidenceCit
         *({"concern"} if basis in ("visual", "evidence") else ()),
     ):
         return False
-    if any((score.ai_raw_json or {}).get(k) for k in ("fallback_score", "unresolved", "missing_evidence")):
+    _raw = score.ai_raw_json or {}
+    if _raw.get("fallback_score") or _raw.get("unresolved"):
+        return False
+    # 2026-12-09（run6 用友 c26 实证）：模型索取的补充材料（missing_evidence）
+    # 不得否决**已定分**的格。计数格由确定性引擎算出结论（calculation 有完整
+    # 推导），模型同时列出缺件清单——那是「材料完整度标注」，不是「结论未完成」。
+    # 此前本闸门在分支分派之前就把这类格判未完成：轻则运行无法收口（run6
+    # 「自动评审尚有 1 项未完成」），重则被收口覆盖成终态 0（run1 致成 c19
+    # 2.00→0）。判定格（final 恒为 None）仍按未完成处理。
+    if _raw.get("missing_evidence") and score.final_score is None:
         return False
     if scoring:
         try:

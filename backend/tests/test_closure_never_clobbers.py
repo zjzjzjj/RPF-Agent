@@ -205,3 +205,40 @@ def test_evidence_basis_with_deterministic_trail_counts_as_complete():
     assert _valid_cell(_evidence_row(with_calculation=False, final="2.00"), criterion, []) is False
     # 有轨迹但没定分 → 仍未完成
     assert _valid_cell(_evidence_row(with_calculation=True, final=None), criterion, []) is False
+
+
+def test_missing_evidence_does_not_veto_a_settled_score():
+    """run6 用友 c26 实证：模型列了缺件清单但结论已定分，不得判「未完成」。
+
+    计数格由确定性引擎算出结论（calculation 有推导），模型同时列出缺件——那是
+    材料完整度标注。此前 missing_evidence 闸门在分支分派之前就把这类格否决：
+    轻则「自动评审尚有 1 项未完成」运行收不了口，重则被收口覆盖成终态 0。
+    判定格（final 恒 None）仍按未完成处理。
+    """
+    criterion = {"score_type": "count", "max_score": Decimal("6")}
+
+    settled = ScoreRecord(
+        run_id=1, bidder_id=2, criterion_id=3, rule_version=1, score_type="count",
+        review_status="auto_confirmed", machine_status="pass",
+        final_score=Decimal("4.00"), ai_reasoning="逐案例核验得 4.00",
+        ai_raw_json={
+            "missing_evidence": ["团队成员近六个月社保证明"],
+            "auto_review": {"state": "completed", "basis": "evidence", "attempts": 1,
+                            "auto_finalized": False,
+                            "calculation": "逐案例核验：提供 2 个，计入 2 个，得 4.00 分"},
+        },
+    )
+    assert _valid_cell(settled, criterion, []) is True
+
+    # 判定格 final 恒为 None → 仍判未完成
+    verdict_cell = ScoreRecord(
+        run_id=1, bidder_id=2, criterion_id=3, rule_version=1, score_type="veto",
+        review_status="auto_confirmed", machine_status="pass",
+        final_score=None, ai_reasoning="待补材料",
+        ai_raw_json={
+            "missing_evidence": ["签章页"],
+            "auto_review": {"state": "completed", "basis": "evidence", "attempts": 1,
+                            "auto_finalized": False},
+        },
+    )
+    assert _valid_cell(verdict_cell, {"score_type": "veto", "max_score": None}, []) is False
