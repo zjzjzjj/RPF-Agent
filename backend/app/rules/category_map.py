@@ -46,6 +46,61 @@ _PROSE_MARKS = ("。", "，", "；")
 # 通道 B：从引文位置向前最多回扫的行数（防跨章节误配）
 _MAX_BACKSCAN_LINES = 60
 
+# ── P0-3（2026-12-09 西奥001 实证）回扫候选与边界 ──────────────────────────
+# 病灶：DB 页文本把表格因素名与明细空格拼接成超长行（"技术部分总体评审 评标委员…"）
+# 过不了 _MAX_TITLE_LEN；回扫一路掉到上方折行残片 "置报价评分标"（含「报价评分」）
+# → 技术项被判 price。修复：候选 = 整行 + 首空格段 + 相邻短行折行合并；
+# 遇章节编号行止扫，不把上一分部的标题安到本分部条目上。
+_RE_SECTION_NUM = re.compile(r"^\d+(?:\.\d+)+$")      # 纯编号行 "2.2.4"（至少两级，"1" 序号不停）
+_RE_PAREN_NUM = re.compile(r"^[（(]\d+[）)]$")          # 分部序号行 "（1）"
+_RE_SECTION_START = re.compile(r"^\d+(?:\.\d+)+\s")    # 编号+标题行 "2.2.3 投标报价的偏差率计算公式"
+_MERGE_MAX_LEN = 12       # 折行合并：相邻短行单行上限
+_MERGE_WINDOW = 4         # 最多向上吞并的行数
+_SEGMENT_MIN_LEN = 2      # 首空格段最短长度（防把孤立短词当标题）
+
+
+def _line_title_candidates(lines: list[str], j: int) -> list[str]:
+    """lines[j] 的标题候选（近端优先）：整行 → 首空格段 → 向上折行合并。
+
+    - 首空格段：表格单元格拼接行的前段通常是因素名/标题；
+    - 折行合并：向上吞并连续短行（≤12 字、无句读），按文档顺序拼接，
+      容错 PDF 把标题拆成 "旧电梯回收处/置报价评分标/准（2 分）" 的形态。
+    候选最终仍过 category_from_titles 的句读/长度/关键词三重检查。
+    """
+    line = lines[j].strip()
+    if not line:
+        return []
+    cands = [line]
+    if " " in line:
+        head = line.split(" ", 1)[0].strip()
+        if len(head) >= _SEGMENT_MIN_LEN:
+            cands.append(head)
+    merged = [line]
+    for k in range(1, _MERGE_WINDOW + 1):
+        if j - k < 0:
+            break
+        prev = lines[j - k].strip()
+        if not prev or len(prev) > _MERGE_MAX_LEN or any(m in prev for m in _PROSE_MARKS):
+            break
+        if _is_section_boundary(prev):
+            break  # 不跨章节编号行合并（防把上一分部标题拉进本分部候选）
+        if len(prev) + sum(len(p) for p in merged) > _MAX_TITLE_LEN:
+            break
+        merged.insert(0, prev)
+        cand = "".join(merged)
+        if cand != line:
+            cands.append(cand)
+    return cands
+
+
+def _is_section_boundary(line: str) -> bool:
+    """章节编号行（回扫止于此，不跨分部借标题）。编号+标题行须无句读。"""
+    if _RE_SECTION_NUM.match(line) or _RE_PAREN_NUM.match(line):
+        return True
+    if _RE_SECTION_START.match(line):
+        return not any(m in line for m in _PROSE_MARKS)
+    return False
+
 
 def category_from_titles(titles: Iterable[str | None]) -> str | None:
     """标题链 → 类别。titles[0] 最深（自身标题），祖先排后。"""
@@ -113,11 +168,15 @@ def category_from_quote_position(
                 break
         for j in range(line_idx, max(-1, line_idx - _MAX_BACKSCAN_LINES), -1):
             line = lines[j].strip()
-            if not line or len(line) > _MAX_TITLE_LEN:
+            if not line:
                 continue
-            cat = category_from_titles([line])
-            if cat:
-                return cat
+            for cand in _line_title_candidates(lines, j):
+                cat = category_from_titles([cand])
+                if cat:
+                    return cat
+            # 分部边界：越过章节编号行即停（本分部标题没找到时宁缺勿借）
+            if _is_section_boundary(line):
+                return None
         return None
     return None
 

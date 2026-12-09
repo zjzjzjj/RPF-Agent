@@ -61,6 +61,64 @@ def test_category_from_quote_position() -> None:
     assert cat == "commercial"
 
 
+def test_category_backscan_joined_cell_beats_fragment() -> None:
+    """P0-3：因素名+明细空格拼接的超长行要能命中，不得掉到上方折行残片。
+
+    西奥001 实证：p44 技术项引文上方是 "技术部分总体评审 评标委员…"（拼接超长行）
+    与更上方的 "置报价评分标" 残片（含「报价评分」）；旧实现过不了长度门，
+    技术项被判 price。候选 = 整行 + 首空格段。
+    """
+    pages = [
+        (44, "\n".join([
+            "旧电梯回收处",
+            "置报价评分标",
+            "准（2 分）",
+            "所有通过初步评审合格的投标人（招标人设有最低限价的除外）",
+            "2.2.3 投标报价的偏差率计算公式",
+            "技术部分总体评审 评标委员会成员为5 人及以上时，所有评委评分中",
+            "更新实施方案（4.5 分）",
+            "编制要点：电梯更新方案应结合实际情况展开。",
+        ])),
+    ]
+    cat = category_map.category_from_quote_position(
+        pages, "编制要点：电梯更新方案应结合实际情况展开。", 44
+    )
+    assert cat == "technical", "拼接行首段应命中技术，不得掉到报价残片"
+
+
+def test_category_backscan_stops_at_section_boundary() -> None:
+    """P0-3：本分部标题缺失时遇章节编号行止扫，不借用上一分部标题。"""
+    pages = [
+        (10, "\n".join([
+            "商务部分（25 分）",
+            "2.2.4",
+            "（1）",
+            "更新实施方案（4.5 分）",
+            "编制要点：电梯更新方案应结合实际情况展开。",
+        ])),
+    ]
+    cat = category_map.category_from_quote_position(
+        pages, "编制要点：电梯更新方案应结合实际情况展开。", 10
+    )
+    assert cat is None, "不得越过（1）/2.2.4 边界借用「商务部分」标题"
+
+
+def test_category_backscan_merges_split_fragment() -> None:
+    """P0-3：连续短行折行残片按文档顺序合并后仍能命中（旧行为回归锚）。"""
+    pages = [
+        (44, "\n".join([
+            "旧电梯回收处",
+            "置报价评分标",
+            "准（2 分）",
+            "旧电梯回收处置报价与评标基准价相比，等于评标基准价的得2 分。",
+        ])),
+    ]
+    cat = category_map.category_from_quote_position(
+        pages, "旧电梯回收处置报价与评标基准价相比，等于评标基准价的得2 分。", 44
+    )
+    assert cat == "price"
+
+
 # ---------------------------------------------------------------------------
 # normalize_package ⓪ 步：存量包自愈
 # ---------------------------------------------------------------------------
