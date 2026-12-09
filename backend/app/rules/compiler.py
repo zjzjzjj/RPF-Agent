@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import time
 from decimal import Decimal
@@ -759,6 +760,16 @@ def _benchmark_basis_segments(
     return segs
 
 
+def _enrich_fill_only() -> bool:
+    """P0-5 开关：enrich 价格字段只补缺不覆盖（默认开）。
+
+    置 BID_EVAL_ENRICH_FILL_ONLY=0 回退旧行为（确定性值覆盖模型值）。
+    """
+    return os.environ.get("BID_EVAL_ENRICH_FILL_ONLY", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
 # 报价修正/澄清规则：是"怎么算"，不是"什么情形否决"。
 # 2026-10-21 实证：模型把「报价错误修正原则」抽成 score_type=veto，校验器要求
 # 否决后果（VETO_CONSEQUENCE_MISSING），而该条根本没有否决语义，用户无法定义。
@@ -912,6 +923,7 @@ def enrich_extracted(
             # P0-4：窗口缺基准法 → 按评分项名称回查全文基准价定义句（2.2.2 计算
             # 方法与评分表常分处两页）。回查片段并入 window → _price_source，
             # 冻结前 _check_formula_source 据此比对执行参数（冲突 → error 人工裁决）。
+            name_basis = False
             if tender_text and "benchmark_method" not in parsed:
                 for seg in _benchmark_basis_segments(c, tender_text):
                     bp = parse_price_formula_text(seg)
@@ -922,19 +934,34 @@ def enrich_extracted(
                             if bk in bp:
                                 parsed.setdefault(bk, bp[bk])
                         window = f"{window}\n{seg}" if window else seg
+                        name_basis = True
                         break
             if parsed:
+                # P0-5：只补缺不覆盖（默认开，BID_EVAL_ENRICH_FILL_ONLY=0 回退旧行为）。
+                # 窗口解析作用于引文附近的通用文本（可能命中他节文字——西奥001 实证
+                # 把模型正确的 deviation_deduct+average_trimmed 改坏），模型已给的值
+                # 一律保留，冲突交 _check_formula_source（error）+ 人工裁决；名称回查
+                # 的基准句是本条目名下的明示定义（证据等级更高），仍权威覆盖并留痕。
+                fill_only = _enrich_fill_only()
+
+                def _fill(attr: str, value: Any) -> None:
+                    if value is None or value == "":
+                        return
+                    if fill_only and getattr(c, attr, None) not in (None, ""):
+                        return
+                    setattr(c, attr, value)
+
                 # 2026-10-28：不再硬编码 formula_type/k——解析器已给出真实
                 # formula_type（deviation_deduct 或 benchmark_ratio）与真实 k；
                 # 未明示则不设默认，交 PRICE_PARAMS_INCOMPLETE 阻断（不猜默认值）。
                 if parsed.get("formula_type"):
-                    c.formula_type = parsed["formula_type"]
+                    _fill("formula_type", parsed["formula_type"])
                 if parsed.get("k") is not None:
-                    c.k = parsed["k"]
+                    _fill("k", parsed["k"])
                 if parsed.get("deduct_rate_down") is not None:
-                    c.deduct_rate_down = parsed["deduct_rate_down"]
+                    _fill("deduct_rate_down", parsed["deduct_rate_down"])
                 if parsed.get("deduct_rate_up") is not None:
-                    c.deduct_rate_up = parsed["deduct_rate_up"]
+                    _fill("deduct_rate_up", parsed["deduct_rate_up"])
                 # 分档截尾/门槛/离群：引擎暂按近似执行，原文与结构化参数进 params 留档
                 params = dict(c.params or {})
                 for key in ("trim_tiers", "special_rules", "benchmark_gate", "outlier_policy"):
@@ -945,7 +972,8 @@ def enrich_extracted(
                 # 编译时锚定的公式原文段：冻结前校验端据此比对执行参数（PRICE_FORMULA_SOURCE_MISMATCH）
                 if window.strip():
                     params["_price_source"] = window[:_PRICE_SOURCE_MAX]
-                # 基准法：确定性目录优先（G20 归一）；与模型自报标签冲突时留痕
+                # 基准法：与模型自报冲突时留痕（无论是否覆盖）；窗口值只补缺，
+                # 名称回查值（明示定义）权威覆盖
                 if parsed.get("benchmark_method"):
                     if (
                         c.benchmark_method
@@ -956,14 +984,15 @@ def enrich_extracted(
                             "model": c.benchmark_method,
                             "deterministic": parsed["benchmark_method"],
                         }
-                    c.benchmark_method = parsed["benchmark_method"]
+                    if name_basis or not fill_only or not c.benchmark_method:
+                        c.benchmark_method = parsed["benchmark_method"]
                     if parsed.get("trim_count") is not None:
-                        c.trim_count = parsed["trim_count"]
+                        _fill("trim_count", parsed["trim_count"])
                     if parsed.get("trim_ratio") is not None:
-                        c.trim_ratio = parsed["trim_ratio"]  # P0-4：分数形态截尾比例
+                        _fill("trim_ratio", parsed["trim_ratio"])  # P0-4：分数形态截尾比例
                     if parsed.get("trim_threshold") is not None:
-                        c.trim_threshold = parsed["trim_threshold"]
-                elif _RE_TRIM_BOTH.search(window):
+                        _fill("trim_threshold", parsed["trim_threshold"])
+                elif (not c.benchmark_method or not fill_only) and _RE_TRIM_BOTH.search(window):
                     c.benchmark_method = "average_trimmed"
                     c.trim_count = 1
                     # 2026-10-28：不再硬编码 trim_threshold=5（语料分档阈值依原文而定），

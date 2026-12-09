@@ -772,3 +772,60 @@ def test_enrich_trim_fraction_ratio_written() -> None:
     assert c.benchmark_method == "average_trimmed"
     assert c.trim_ratio == Decimal(1) / Decimal(6)
     assert c.trim_count is None, "比例截尾不得同时写 count（count 优先会盖掉比例）"
+
+
+# --- P0-5：enrich 只补缺不覆盖 ------------------------------------------------
+
+def _conflict_criterion():
+    from app.rules.model import ExtractedCriterion
+
+    text = XIAO_PCT_TEXT + "\n评标基准价为全部有效投标报价的算术平均值。\n"
+    c = ExtractedCriterion(
+        name="电梯投标报价", category="price", score_type="formula",
+        max_score=Decimal("63"), formula_type="deviation_deduct",
+        benchmark_method="average_trimmed",  # 模型自报（与窗口解析冲突）
+        quote=text, description="",  # 窗口 = 自身文本，须含冲突句
+    )
+    return c, text
+
+
+def test_enrich_fill_only_keeps_llm_and_traces_conflict() -> None:
+    """P0-5 默认：窗口解析冲突不覆盖模型值，留 _label_mismatch 痕。"""
+    from app.rules.compiler import enrich_extracted
+
+    c, text = _conflict_criterion()
+    enrich_extracted([c], text)
+    # 窗口解析给出 average（算术平均）——fill-only 下不得覆盖模型的截尾平均
+    assert c.benchmark_method == "average_trimmed"
+    assert c.formula_type == "deviation_deduct"
+    trace = (c.params or {}).get("_label_mismatch") or {}
+    assert trace.get("deterministic") == "average"
+    assert trace.get("model") == "average_trimmed"
+
+
+def test_enrich_fill_only_switch_off_restores_override(monkeypatch) -> None:
+    """开关置 0 回退旧行为：确定性值覆盖模型值（单点可回退）。"""
+    from app.rules.compiler import enrich_extracted
+
+    monkeypatch.setenv("BID_EVAL_ENRICH_FILL_ONLY", "0")
+    c, text = _conflict_criterion()
+    enrich_extracted([c], text)
+    assert c.benchmark_method == "average", "开关关闭时应恢复旧覆盖行为"
+
+
+def test_enrich_fill_only_fills_empty_fields() -> None:
+    """fill-only 不是不写：模型没给的字段仍由确定性解析补齐。"""
+    from app.rules.compiler import enrich_extracted
+    from app.rules.model import ExtractedCriterion
+
+    text = XIAO_TRIM_TEXT + "\n每增加1%扣0.5 分，每减少1%扣0.25 分。\n"
+    c = ExtractedCriterion(
+        name="电梯投标报价", category="price", score_type="formula",
+        max_score=Decimal("63"), quote=text, description="",
+        # 模型全空
+    )
+    enrich_extracted([c], text)
+    assert c.benchmark_method == "average_trimmed"
+    assert c.trim_ratio == Decimal(1) / Decimal(6)
+    assert c.deduct_rate_up == Decimal("0.5")
+    assert c.deduct_rate_down == Decimal("0.25")
