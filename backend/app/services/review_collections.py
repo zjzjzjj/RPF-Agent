@@ -30,11 +30,17 @@ _TECHNICAL_ERROR_REASONS = {
     "reading_incomplete": "材料读取已自动核验，已按当前材料形成最终结果",
     "model_output_incomplete": "自动评审已按当前材料形成最终结果",
     "execution_incomplete": "材料采集或自动评审已按当前材料形成最终结果",
+    # 2026-12-09：收口封格独立于「技术故障」——它是运行结束时该格仍未产出
+    # 结论，不是某个环节报错。此前统一落 execution_incomplete 并标注「技术
+    # 故障」，与事实不符（run1/run3 实测仅 3 次已重试成功的超时，无任何故障）。
+    "closure_sealed": "运行结束时该格尚未产出评审结论，已按当前材料形成最终结果",
 }
 
 
 def error_reason_code(error) -> str:
     """Map internal failures to stable, non-semantic audit categories."""
+    if str(getattr(error, "code", "") or "") == "closure_sealed":
+        return "closure_sealed"
     if bool(getattr(error, "reading_incomplete", False)):
         return "reading_incomplete"
     if (type(error).__name__ == "EvidenceBindingError"

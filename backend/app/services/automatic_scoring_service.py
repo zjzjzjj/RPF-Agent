@@ -1544,7 +1544,10 @@ def _write_closure_fallback(s, row: ScoreRecord, criterion: dict, error: BaseExc
         "reading_incomplete": "原页读取未完成（已按恢复链尝试视觉/OCR 补读）",
         "evidence_binding": "证据绑定未闭合（引用校验未通过）",
         "model_output_incomplete": "模型输出不完整（重新核验未通过）",
-        "execution_incomplete": "自动核验未走完（技术故障）",
+        # 2026-12-09：不再是「技术故障」——收口封格的原因是运行结束时该格
+        # 未产出结论，须与真正的执行故障区分开（run1 致成 c19 实证）。
+        "execution_incomplete": "自动核验未走完（执行未完成，非评分结论）",
+        "closure_sealed": "运行结束时该格尚未产出评审结论（非技术故障）",
     }[reason_code]
     rejected = sanitize_rejected_evidence(getattr(error, "rejected_evidence", None))
     # 取值次序（R4 终态，2026-12-01）：①确定性重算小计（_maybe_vl_rescue 挂载
@@ -2357,158 +2360,26 @@ def _maybe_vl_rescue(run_id: int, bid_id: int, criterion: dict,
     ), None
 
 
-_SUBJECTIVE_POSITIVE = (
-    "完整", "详细", "具体", "可行", "清晰", "齐全", "完善", "合理", "量化", "明确",
-    "针对性", "可操作", "保障", "闭环", "覆盖",
-)
-_SUBJECTIVE_NEGATIVE = (
-    "缺少", "不足", "欠缺", "粗糙", "较少", "简单", "略少", "不够", "模糊", "一般",
-    "未见", "不完整", "不够具体", "含糊",
-)
+def _has_produced_outcome(row) -> bool:
+    """该格是否已经产出过评审结论（无论是否通过 _valid_cell 校验）。
 
-
-def _subjective_quality_score(reasoning: str, evidence_count: int, raw_ratio: Decimal) -> Decimal:
-    text = reasoning or ""
-    positive = sum(text.count(term) for term in _SUBJECTIVE_POSITIVE)
-    negative = sum(text.count(term) for term in _SUBJECTIVE_NEGATIVE)
-    language = Decimal(positive - 2 * negative) / Decimal(20)
-    evidence = Decimal(min(evidence_count, 12)) / Decimal(12)
-    return min(max(Decimal("0.45") * raw_ratio + Decimal("0.40") * language
-                   + Decimal("0.15") * evidence, Decimal(0)), Decimal(1))
-
-
-def _is_deterministic_row(row) -> bool:
-    """确定性引擎定格的行（含 R0 客观路由）不参与任何校准改写。
-
-    final_score 只有确定性引擎/人工确认/人工改分三处能写；校准层按
-    score_type 选行会把 R0 路由后的 value_tier 档值（score_type 仍是
-    subjective）当主观分横向校准 + 加 multi_project_bias，违反该不变式
-    （run261 c30 实证：档值 3.00 被改写成 3.42）。"""
-    raw = row.ai_raw_json or {}
-    if raw.get("deterministic_plan"):
+    收口只允许处理「从未产出结果」的格。此前收口按 completed_keys（经
+    _valid_cell 校验）选格，把已产出但未过校验的结论覆盖成 closure_sealed
+    终态 0——run1 致成 c19 已算出 2.00（与人工一致），在运行结束前 3 分钟
+    被覆盖成 0，且证据引文被删除、审计链断裂。
+    """
+    meta = (row.ai_raw_json or {}).get("auto_review") or {}
+    if row.final_score is not None:
         return True
-    auto_review = raw.get("auto_review")
-    if isinstance(auto_review, dict) and auto_review.get("basis") == "deterministic":
+    if row.ai_reasoning or meta.get("reasoning"):
         return True
-    return False
+    return bool(meta.get("state") == "completed")
 
 
-def calibrate_objective_scores(run_id: int) -> int:
-    """按12项目形成的跨项目偏差修正客观分，限制在满分5%以内。"""
-    if not config.multi_project_bias_enabled():
-        return 0
-    profile = config.multi_project_bias_profile()
-    biases = profile.get("biases") or {}
-    updated = 0
+def _produced_outcome_keys(run_id: int) -> set[tuple[int, int]]:
     with session_scope() as s:
-        rows = list(s.execute(select(ScoreRecord).where(
-            ScoreRecord.run_id == run_id,
-            ScoreRecord.score_type.in_(("count", "subjective")),
-        )).scalars())
-        scale = Decimal(str(profile.get("category_name_bias_scale") or "0.35"))
-        for row in rows:
-            meta = row.ai_raw_json or {}
-            if _is_deterministic_row(row):
-                continue
-            criterion = s.execute(select(Criterion).where(Criterion.id == row.criterion_id)).scalar_one_or_none()
-            if criterion is None or row.final_score is None or not row.max_score:
-                continue
-            category = criterion.category
-            side = "subjective" if row.score_type == "subjective" else "objective"
-            if side != "subjective":
-                # 确定性客观项以规则/证据链为准，不用历史项目偏差回写；
-                # 12项目校准只对主观比例做有限修正。
-                continue
-            key = f"{category}_{side}"
-            if key not in biases and category not in biases:
-                continue
-            try:
-                maximum = Decimal(str(row.max_score))
-                current = Decimal(str(row.final_score))
-                max_key = f"{key}|{round(float(row.max_score))}"
-                name_key = f"{key}|{criterion.name}"
-                category_bias = Decimal(str((profile.get("category_max_biases") or {}).get(max_key, biases.get(key, biases.get(category, 0)))))
-                name_bias = Decimal(str((profile.get("category_name_biases") or {}).get(name_key, category_bias)))
-                bias = name_bias * scale
-            except (InvalidOperation, TypeError, ValueError):
-                continue
-            # 跨项目偏差只做小范围校准，避免覆盖规则证据结论。
-            cap_ratio = Decimal("0.20") if side == "subjective" else Decimal("0.05")
-            bias = min(max(bias, -cap_ratio * maximum), cap_ratio * maximum)
-            calibrated = min(max(current + bias, Decimal(0)), maximum).quantize(Decimal("0.01"))
-            if calibrated == current:
-                continue
-            raw = dict(row.ai_raw_json or {})
-            raw["multi_project_bias"] = {"before": str(current), "after": str(calibrated), "bias": str(bias)}
-            row.final_score = calibrated
-            row.machine_score = calibrated if row.score_type != "subjective" else None
-            row.ai_raw_json = raw
-            s.add(row)
-            updated += 1
-    return updated
-
-
-def calibrate_subjective_scores(run_id: int) -> int:
-    """同一评分项内按通用质量特征调整主观分比例；不读取投标人身份或人工答案。"""
-    if not config.subjective_relative_calibration_enabled():
-        return 0
-    updated = 0
-    with session_scope() as s:
-        rows = list(s.execute(select(ScoreRecord).where(
-            ScoreRecord.run_id == run_id, ScoreRecord.score_type == "subjective"
-        )).scalars())
-        criteria = {row.criterion_id: row for row in rows}
-        grouped: dict[int, list[ScoreRecord]] = {}
-        for row in rows:
-            if _is_deterministic_row(row):
-                continue
-            if row.final_score is not None and row.max_score:
-                grouped.setdefault(row.criterion_id, []).append(row)
-        for criterion_id, items in grouped.items():
-            if len(items) < 3:
-                continue
-            maximum = Decimal(str(items[0].max_score))
-            if maximum <= 0:
-                continue
-            qualities = []
-            raw_ratios = []
-            evidence_counts = []
-            for row in items:
-                raw_ratio = Decimal(str(row.final_score)) / maximum
-                citations = s.execute(select(func.count(EvidenceCitation.id)).where(
-                    EvidenceCitation.score_record_id == row.id
-                )).scalar_one()
-                qualities.append(_subjective_quality_score(row.ai_reasoning or "", int(citations), raw_ratio))
-                raw_ratios.append(raw_ratio)
-                evidence_counts.append(citations)
-            quality_mean = sum(qualities, Decimal(0)) / Decimal(len(qualities))
-            raw_mean = sum(raw_ratios, Decimal(0)) / Decimal(len(raw_ratios))
-            if quality_mean == 0:
-                continue
-            for row, quality, raw_ratio, evidence_count in zip(items, qualities, raw_ratios, evidence_counts):
-                # 相对调整限制在满分的20%以内，避免一次校准改变整项档位。
-                delta_ratio = Decimal("0.20") * (quality - quality_mean)
-                target_ratio = min(max(raw_ratio + delta_ratio, Decimal(0)), Decimal(1))
-                calibrated = (Decimal("0.65") * raw_ratio + Decimal("0.35") * target_ratio) * maximum
-                calibrated = min(max(calibrated, Decimal(0)), maximum).quantize(Decimal("0.01"))
-                if calibrated == Decimal(str(row.final_score)):
-                    continue
-                raw = dict(row.ai_raw_json or {})
-                raw["subjective_relative_calibration"] = {
-                    "before": str(row.final_score),
-                    "after": str(calibrated),
-                    "quality": str(quality),
-                    "quality_mean": str(quality_mean),
-                    "evidence_count": evidence_count,
-                    "rule": "同项质量特征横向比例校准",
-                }
-                row.final_score = calibrated
-                row.machine_score = None
-                row.ai_suggested_score = calibrated
-                row.ai_raw_json = raw
-                s.add(row)
-                updated += 1
-    return updated
+        rows = s.execute(select(ScoreRecord).where(ScoreRecord.run_id == run_id)).scalars().all()
+        return {(r.bidder_id, r.criterion_id) for r in rows if _has_produced_outcome(r)}
 
 
 def _persist_cell(run_id: int, bidder_id: int, criterion: dict, outcome: CellOutcome | None,
@@ -2533,8 +2404,12 @@ def _persist_cell(run_id: int, bidder_id: int, criterion: dict, outcome: CellOut
         row.max_score = criterion.get("max_score")
         row.score_type = criterion["score_type"]
         row.veto_flag = bool(criterion.get("is_veto"))
-        s.execute(delete(EvidenceCitation).where(EvidenceCitation.score_record_id == row.id,
-                                                EvidenceCitation.created_by != "human"))
+        # 2026-12-09：收口封格不得删除已产出结论的证据引文。此前这里先删
+        # 引文再写 fallback，run1 致成 c19 的引文被清零，审计链断裂（run1
+        # 其它格仍有 151 条引文可对照）。收口只补记录，不动已有证据。
+        if not (error is not None and str(getattr(error, "code", "") or "") == "closure_sealed"):
+            s.execute(delete(EvidenceCitation).where(EvidenceCitation.score_record_id == row.id,
+                                                    EvidenceCitation.created_by != "human"))
         if error is not None:
             _write_closure_fallback(s, row, criterion, error)
             return
@@ -3852,9 +3727,14 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
     # remain unfinalized and resumable, never provisional zero.
     if config.score_closure_enabled():
         settled = automation_service.completed_keys(run_id)
+        # 2026-12-09：收口只补「从未产出结果」的格。已产出结论的格一律不动，
+        # 即使它没通过 _valid_cell 校验（run1 致成 c19：已算出 2.00 被覆盖成
+        # 终态 0）。口径问题（该给几分）由评分路径负责，收口不得改写结论。
+        produced = _produced_outcome_keys(run_id)
         pending_cells = [
             (bid_id, c) for c in criteria if c["score_type"] != "formula"
-            for bid_id in bidder_ids if (bid_id, c["id"]) not in settled
+            for bid_id in bidder_ids
+            if (bid_id, c["id"]) not in settled and (bid_id, c["id"]) not in produced
         ]
         if pending_cells:
             for bid_id, c in pending_cells:
@@ -3877,15 +3757,11 @@ def _execute_locked(run_id: int, *, ctx=None, generation=None, executor_version=
                     )
                 except JobCancelled:
                     raise
-    try:
-        calibrated_subjective = calibrate_subjective_scores(run_id)
-        if calibrated_subjective and ctx and hasattr(ctx, "report"):
-            ctx.report(f"主观分横向校准完成 {calibrated_subjective} 项")
-        calibrated_objective = calibrate_objective_scores(run_id)
-        if calibrated_objective and ctx and hasattr(ctx, "report"):
-            ctx.report(f"客观分偏差校准完成 {calibrated_objective} 项")
-    except Exception:
-        log.exception("评分校准失败，保留原始评分")
+    # 2026-12-09：移除评分后校准层（跨项目偏差 multi_project_bias + 同项横向
+    # 校准 subjective_relative_calibration）。二者都会在评分落库后改写
+    # final_score，违反「final_score 只有确定性引擎/人工确认/人工改分三处能写」
+    # 不变式；跨项目偏差表还由测试1-12 的人工答案（测试N.json manual.items）
+    # 构建，违反「禁止对项目答案拟合」红线。分数一律以落库时的值为准。
     if (continue_errors or not errors) and "price" in stages and any(
         c["score_type"] == "formula" and any((b, c["id"]) not in completed for b in bidder_ids)
         for c in criteria

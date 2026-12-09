@@ -22,6 +22,25 @@ export default function AutoReviewDetails({ metadata }: { metadata?: AutoReviewM
   const rejectQuotes = metadata.lightweight?.reject_quotes ?? [];
   const pending = metadata.material_review_pending;
   const pendingPages = pending?.candidate_pages ?? [];
+  // 2026-12-09：区分「系统没读完」与「确实缺件」——此前两种 0 分共用一段
+  // 通用文案，用户无从判断该不该追材料（run3 云锦 c26 属前者）。
+  const readingIncomplete = pending?.reason_code === "reading_incomplete";
+  const evidencePages = Array.from(
+    new Map(
+      (metadata.visual_evidence ?? []).map((entry) => [
+        `${entry.document_id}:${entry.page_no}`,
+        { document_id: entry.document_id, page_no: entry.page_no },
+      ]),
+    ).values(),
+  );
+  const readingProgress = (() => {
+    if (!pending?.unreadable_page_count && pending?.ocr_attempted == null) return null;
+    const parts: string[] = [];
+    if (pending.unreadable_page_count) parts.push(`扫描/不可读 ${pending.unreadable_page_count} 页`);
+    if (pending.ocr_attempted != null) parts.push(`已尝试 OCR ${pending.ocr_attempted} 页`);
+    if (pending.ocr_unattempted != null) parts.push(`OCR 未覆盖 ${pending.ocr_unattempted} 页`);
+    return parts.length ? `读取进度：${parts.join("、")}` : null;
+  })();
 
   return (
     <Card size="small" title="自动评审记录" style={{ marginBottom: 12 }}>
@@ -38,13 +57,53 @@ export default function AutoReviewDetails({ metadata }: { metadata?: AutoReviewM
           <Alert
             type="warning"
             showIcon
-            message="材料完整度与描述兜底（终态已定分）"
+            message={
+              readingIncomplete
+                ? "材料未读完，按已见材料与描述计分（终态已定分）"
+                : "材料完整度与描述兜底（终态已定分）"
+            }
             description={
               <Space direction="vertical" size={4}>
-                {pending.required_materials?.length ? <span>所需材料/线索：{pending.required_materials.join("、")}</span> : null}
+                {/* 2026-12-09：先说清是「系统没读完」还是「确实缺件」。
+                    此前只显示通用文案，0 分看起来像评审认定未提供。 */}
+                <span>
+                  {readingIncomplete ? (
+                    <>
+                      定性：部分原页为扫描件，系统未能完整读取，
+                      <Typography.Text strong>不是</Typography.Text>
+                      认定投标人未提供。
+                    </>
+                  ) : (
+                    "定性：已完整读取关联材料，未见细则点名的证明材料。"
+                  )}
+                </span>
+                {pending.reason && (
+                  <Typography.Paragraph type="secondary" style={{ whiteSpace: "pre-wrap", marginBottom: 0 }}>
+                    读取情况：{pending.reason}
+                  </Typography.Paragraph>
+                )}
+                {readingProgress && (
+                  <Typography.Text type="secondary">{readingProgress}</Typography.Text>
+                )}
+                {pending.required_materials?.length ? (
+                  <span>
+                    细则点名材料/线索：{pending.required_materials.join("、")}
+                    <Typography.Text type="secondary">（取自评分细则文本，非已核实缺失清单）</Typography.Text>
+                  </span>
+                ) : null}
                 {pending.value != null && <span>按已见材料与描述计 {pending.value} 分</span>}
+                {/* 证据页与送审页分开：候选页是送进视觉复核的页面，
+                    不是证据页，此前混标成「相关原页」误导审计。 */}
+                {evidencePages.length > 0 && (
+                  <span>已核验证据页 {evidencePages.map((p) => `文件 #${p.document_id} 第 ${p.page_no} 页`).join("、")}</span>
+                )}
                 {pendingPages.length > 0 && (
-                  <span>相关原页 {pendingPages.map((page) => `文件 #${page.document_id} 第 ${page.page_no} 页`).join("、")}</span>
+                  <span>
+                    送视觉复核 {pendingPages.length} 页（{pendingPages
+                      .slice(0, 12)
+                      .map((page) => `#${page.document_id}-${page.page_no}`)
+                      .join("、")}{pendingPages.length > 12 ? " …" : ""}）
+                  </span>
                 )}
               </Space>
             }

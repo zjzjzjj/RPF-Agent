@@ -248,6 +248,16 @@ def public_auto_review(score: ScoreRecord | None) -> dict | None:
                 "required_materials", "candidate_pages", "terminal",
             ) if key in fallback
         }
+        # 2026-12-09：补读取进度计数，让界面能区分「系统没读完」与「确实缺件」。
+        # 此前只透出 candidate_pages（送视觉复核的页），被 UI 标成「相关原页」，
+        # 用户看到的是送审页而非证据页，且真实技术原因不展示。
+        pending = result["material_review_pending"]
+        unreadable = fallback.get("unreadable_pages") or []
+        if unreadable:
+            pending["unreadable_page_count"] = len(unreadable)
+        for key in ("ocr_attempted", "ocr_unattempted"):
+            if fallback.get(key) is not None:
+                pending[key] = clean(fallback[key])
     result["visual_evidence"] = [
         {key: clean(item[key]) for key in (
             "document_id", "page_no", "observation", "quote", "sha256", "image_sha256",
@@ -478,7 +488,15 @@ def _valid_cell(score: ScoreRecord, criterion: dict, citations: list[EvidenceCit
             and (v.get("observation") or v.get("quote")) for v in visuals
         )
     if basis == "evidence":
-        return any(c.verified and c.document_id and c.page_no and c.quote.strip() for c in citations)
+        if any(c.verified and c.document_id and c.page_no and c.quote.strip() for c in citations):
+            return True
+        # 2026-12-09（run1 致成 c19 实证）：确定性计数轨迹同样是可审计依据。
+        # 该格由 objective 计数引擎逐案例核验得 2.00（calculation 有完整推导），
+        # 但案例是「仅见描述未见原件」型、无逐字引文，被本闸门判「未完成」→
+        # 收口覆盖成终态 0。要求计数格必须有逐字引文是范畴错误：确定性计数的
+        # 依据是材料清点与细则档位，不是引文。仅当两者皆无时才判未完成——
+        # 防幻觉闸门（纯 LLM 叙述无据）保持不变。
+        return bool(score.final_score is not None and meta.get("calculation"))
     if basis == "deterministic":
         return bool(meta.get("calculation") or meta.get("facts") or meta.get("reasoning")
                     or score.ai_reasoning)

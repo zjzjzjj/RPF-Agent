@@ -364,10 +364,20 @@ export interface AutoReviewMetadata {
   confirmed_absent?: boolean;
   coverage_complete?: boolean;
   material_review_pending?: {
+    /** 触发原因分类：reading_incomplete=系统没读完；confirmed_absent/rule_zero=确实缺件 */
+    reason_code?: string;
+    /** 真实技术原因（含读取进度），区别于对外通用文案 */
     reason?: string;
     value?: string | null;
+    value_role?: string;
     required_materials?: string[];
+    /** 送入视觉复核的页面（不是证据页，界面须分别标注） */
     candidate_pages?: { document_id: number; page_no: number }[];
+    terminal?: boolean;
+    /** 读取进度：让「没读完」可量化 */
+    unreadable_page_count?: number;
+    ocr_attempted?: number;
+    ocr_unattempted?: number;
   };
   attempt_history?: { round: number; state: string; error?: string }[];
   visual_evidence?: {
