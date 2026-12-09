@@ -513,6 +513,18 @@ def run_validators(
                  "（无「第X章」结构的文档靠关键词档兜底）并人工补录评分项",
         ))
 
+    # ⑮ 空块告警（P0-2）：评分相关分块抽取为空（强调重试后仍空）——该块的
+    # 评分/资格/否决条目可能整体缺失（西奥001 实证：两块抽空丢 9 条否决项）。
+    _empty_chunks = (selection_meta or {}).get("empty_scoring_chunks") or []
+    if _empty_chunks:
+        findings.append(Finding(
+            "EXTRACTION_EMPTY", "warn",
+            f"含评分内容的分块抽取为空（强调重试后仍空）：第 {'、'.join(_empty_chunks)} 块",
+            "package", None,
+            hint="该块的评分/资格/否决条目可能整体缺失：核对 TOTAL_SCORE 与否决项数量，"
+                 "必要时人工补录",
+        ))
+
     # ④ 已并入 ①（闭合检查包含连续性）；这里保留 code 稳定性说明
     errors = [f for f in findings if f.severity == "error"]
     return sorted(errors, key=lambda f: f.code) + sorted(

@@ -991,10 +991,21 @@ def _triage(c: ExtractedCriterion, quote_verified: bool, has_node: bool) -> str:
 
 
 def _extract_chunk(
-    gateway: "Gateway", chunk: str, *, data_class: str, label: str = ""
+    gateway: "Gateway", chunk: str, *, data_class: str, label: str = "",
+    emphasis: bool = False,
 ) -> tuple["RuleExtraction", "LLMResult"]:
-    """单块抽取（契约不符允许一次修复重试）。"""
+    """单块抽取（契约不符允许一次修复重试）。
+
+    emphasis=True（P0-2）：提示词尾附加「上次返回空」强调语——评分相关块抽空时
+    由 compile_rules 触发；提示词变化同时绕开磁盘缓存，拿到新采样而非缓存的空结果。
+    """
     user_prompt = prompts.RULE_USER_TEMPLATE.format(clause_text=chunk)
+    if emphasis:
+        user_prompt += (
+            "\n\n【强调】该片段包含评审/评分表格或资格与否决条款，但上一次抽取返回了"
+            "空条目。请逐行核对并抽取所有评分项、资格审查项、否决项与符合性条款"
+            "（宁可多抽，后续有去重与剪枝把关）；仅当片段确实不含任何可抽取条目时才返回空数组。"
+        )
     last_error: Exception | None = None
     for attempt in (1, 2):
         try:
@@ -1663,15 +1674,34 @@ def compile_rules(
     chunks = split_for_extraction(text, protected_spans=spans)
     criteria_acc: list[ExtractedCriterion] = []
     result_model: str | None = None
+    empty_scoring_chunks: list[str] = []
     for idx, chunk in enumerate(chunks, start=1):
         if ctx is not None and len(chunks) > 1:
             ctx.advance(message=f"规则抽取 {idx}/{len(chunks)}")
+        chunk_label = f"{idx}/{len(chunks)}" if len(chunks) > 1 else ""
         extraction, result = _extract_chunk(
-            gateway, chunk, data_class=doc.data_class,
-            label=f"{idx}/{len(chunks)}" if len(chunks) > 1 else "",
+            gateway, chunk, data_class=doc.data_class, label=chunk_label,
         )
+        # P0-2：评分相关大块（≥1000 字）返回空 → 强调重试一次；仍空留告警素材。
+        # 西奥001 实证：两个含评审表的块返回 {"criteria": []}，9 条否决项静默丢失
+        # ——TOTAL 只统计计分项查不出来。强调语使提示词变化，绕开磁盘缓存。
+        if not extraction.criteria and len(chunk) >= 1000 and _page_has_scoring_content(chunk):
+            log.warning(
+                "规则抽取分块 %s 含评分内容但返回空，强调重试",
+                chunk_label or "1/1",
+            )
+            extraction, result = _extract_chunk(
+                gateway, chunk, data_class=doc.data_class, label=chunk_label,
+                emphasis=True,
+            )
+            if not extraction.criteria:
+                empty_scoring_chunks.append(chunk_label or "1")
         criteria_acc.extend(extraction.criteria)
         result_model = result.model
+    if empty_scoring_chunks:
+        sel["empty_scoring_chunks"] = empty_scoring_chunks
+        if selection_meta_out is not None:
+            selection_meta_out["empty_scoring_chunks"] = empty_scoring_chunks
     criteria_acc = dedupe_extracted(criteria_acc)
     # 确定性补全：先把【证明材料】块折叠进 count 项，再补公式/计数参数
     criteria_acc = fold_material_blocks(criteria_acc)

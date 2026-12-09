@@ -360,3 +360,107 @@ def test_coverage_warn_emitted_from_selection_meta() -> None:
     findings = run_validators(snapshot, selection_meta={"dropped_scoring_pages": [45, 46]})
     assert "COVERAGE_WARN" in {f.code for f in findings}
     assert "COVERAGE_WARN" not in {f.code for f in run_validators(snapshot)}
+
+
+def test_extract_chunk_emphasis_changes_prompt() -> None:
+    """P0-2：emphasis 必须改变提示词——否则磁盘缓存会原样返回空结果。"""
+    from app.rules.compiler import _extract_chunk
+    from app.rules.model import RuleExtraction
+
+    class _Stub:
+        def __init__(self) -> None:
+            self.prompts: list[str] = []
+
+        def chat_json(self, system, prompt, schema, **kw):
+            self.prompts.append(prompt)
+            return RuleExtraction(criteria=[]), type("R", (), {"model": "stub"})()
+
+    plain, emph = _Stub(), _Stub()
+    _extract_chunk(plain, "文本", data_class="synthetic", label="1/2")
+    _extract_chunk(emph, "文本", data_class="synthetic", label="1/2", emphasis=True)
+    assert "强调" not in plain.prompts[0]
+    assert "强调" in emph.prompts[0]
+    assert plain.prompts[0] != emph.prompts[0], "emphasis 提示词必须不同（绕开缓存）"
+
+
+def test_extraction_empty_warn_from_selection_meta() -> None:
+    """P0-2：空块素材传入校验 → EXTRACTION_EMPTY；不传 → 不告警。"""
+    from app.rules.validators import run_validators
+
+    snapshot = {"package": {"total_max": 100}, "criteria": []}
+    findings = run_validators(snapshot, selection_meta={"empty_scoring_chunks": ["1/4", "2/4"]})
+    assert "EXTRACTION_EMPTY" in {f.code for f in findings}
+    assert "EXTRACTION_EMPTY" not in {f.code for f in run_validators(snapshot)}
+
+
+def _make_doc(project_id: str, page_text: str) -> int:
+    from app.db.models import Document, DocumentPage, Project
+    from app.db.session import session_scope
+
+    with session_scope() as s:
+        s.add(Project(id=project_id, name=project_id))
+        s.flush()
+        doc = Document(
+            project_id=project_id, kind="tender", original_filename="t.pdf",
+            stored_path="t.pdf", sha256="0" * 64, parse_status="parsed",
+        )
+        s.add(doc)
+        s.flush()
+        doc_id = doc.id
+        s.add(DocumentPage(document_id=doc_id, page_no=1, text=page_text))
+    return doc_id
+
+
+def test_empty_scoring_chunk_retried_with_emphasis(app_env, monkeypatch) -> None:
+    """P0-2 接线：评分相关块首次抽空 → 强调重试；重试成功不留告警素材。"""
+    from decimal import Decimal
+
+    from app.rules import compiler as compiler_mod
+    from app.rules.model import ExtractedCriterion, RuleExtraction
+
+    page_text = "评分标准 评审因素 主观分 客观分\n服务方案（5 分）\n" + "编制要点说明。" * 200
+    doc_id = _make_doc("PRJ-P02-A", page_text)
+
+    calls: list[bool] = []
+    got = ExtractedCriterion(
+        name="服务方案", category="technical", score_type="subjective",
+        max_score=Decimal("5"),
+    )
+
+    def fake_extract(_gw, _chunk, *, data_class, label="", emphasis=False):
+        calls.append(emphasis)
+        extraction = RuleExtraction(criteria=[] if not emphasis else [got])
+        return extraction, type("R", (), {"model": "mock"})()
+
+    monkeypatch.setattr(compiler_mod, "_extract_chunk", fake_extract)
+    meta: dict = {}
+    compiler_mod.compile_rules("PRJ-P02-A", doc_id, actor="tester", selection_meta_out=meta)
+    assert calls == [False, True], "应先普通抽取、空结果后强调重试一次"
+    assert "empty_scoring_chunks" not in meta, "重试成功不应留空块告警素材"
+
+
+def test_empty_scoring_chunk_warn_when_retry_also_empty(app_env, monkeypatch) -> None:
+    """P0-2：重试仍空 → selection_meta 素材 + 包内 EXTRACTION_EMPTY 落库。"""
+    from sqlalchemy import select
+
+    from app.db.models import PackageValidation
+    from app.db.session import session_scope
+    from app.rules import compiler as compiler_mod
+    from app.rules.model import RuleExtraction
+
+    page_text = "评分标准 评审因素 主观分 客观分\n服务方案（5 分）\n" + "编制要点说明。" * 200
+    doc_id = _make_doc("PRJ-P02-B", page_text)
+
+    def fake_empty(_gw, _chunk, *, data_class, label="", emphasis=False):
+        return RuleExtraction(criteria=[]), type("R", (), {"model": "mock"})()
+
+    monkeypatch.setattr(compiler_mod, "_extract_chunk", fake_empty)
+    meta: dict = {}
+    package_id = compiler_mod.compile_rules(
+        "PRJ-P02-B", doc_id, actor="tester", selection_meta_out=meta)
+    assert meta.get("empty_scoring_chunks") == ["1"], "重试仍空必须留告警素材"
+    with session_scope() as s:
+        rows = s.execute(
+            select(PackageValidation).where(PackageValidation.package_id == package_id)
+        ).scalars().all()
+        assert any(r.code == "EXTRACTION_EMPTY" for r in rows), "空块告警应落库"
