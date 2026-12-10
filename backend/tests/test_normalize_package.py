@@ -593,3 +593,86 @@ def test_normalize_keeps_split_price_subclaims(client) -> None:  # noqa: ANN001
         b = s.get(Criterion, b_id)
         assert a.status != "retired"
         assert b.status != "retired"
+
+
+def test_normalize_merges_price_fragment_no_max(client) -> None:  # noqa: ANN001
+    """测试4 存量自愈（2026-12-10）：「3、报价部分（48 分）」拆成全额条目
+    （48）+ 尾段切片（max=None，「采用直线插入法…」）——切片非独立计分项，
+    MAX_SCORE_MISSING + PRICE_PARAMS_INCOMPLETE 双 error 阻断确认。
+    归并进全额条目（尾段文本追加、公式行级联），error 随之消解。"""
+    pid = client.post("/api/projects", json={"name": "续段归并自愈"}).json()["id"]
+    with session_scope() as s:
+        s.add(Document(
+            project_id=pid, kind="tender", original_filename="t.pdf",
+            stored_path="t.pdf", sha256="0" * 64, parse_status="parsed",
+        ))
+        s.flush()
+        doc_id = s.execute(
+            select(Document.id).where(Document.project_id == pid)
+        ).scalar_one()
+        s.add(DocNode(
+            document_id=doc_id, node_id="n-price", kind="item", page=112, depth=4,
+            text=PRICE_NODE_TEXT.replace("50 分", "48 分"),
+        ))
+        pkg = RulePackage(
+            project_id=pid, version=1, status="draft", origin="document",
+            source_document_id=doc_id, created_by="tester",
+        )
+        s.add(pkg)
+        s.flush()
+        full = Criterion(
+            package_id=pkg.id, code="c52", category="price", name="报价部分",
+            description=(
+                "投标价格的合理性：分析投标价格是否合理，投标价格范围是否完整，有否重大错漏。"
+                "每低1个百分点扣0.2分；每高1个百分点扣0.8分。扣完为止。"
+            ),
+            max_score=Decimal("48"), score_type="formula", is_veto=False,
+            source_node_id="n-price", source_page=112,
+            source_quote="每低1个百分点扣0.2分；每高1个百分点扣0.8分。扣完为止。",
+            origin="document", status="needs_input", sort_order=1,
+        )
+        s.add(full)
+        s.flush()
+        s.add(PriceFormula(
+            package_id=pkg.id, criterion_id=full.id,
+            formula_type="deviation_deduct", benchmark_method="average_trimmed",
+            params_json={"deduct_rate_down": "0.2", "deduct_rate_up": "0.8"},
+        ))
+        frag = Criterion(
+            package_id=pkg.id, code="c53", category="price", name="报价得分",
+            description=(
+                "采用直线插入法计算报价得分，百分率四舍五入取小数点后2位。"
+                "（注：若出现有效投标报价高于最佳报价的两倍或低于最佳报价的一半，"
+                "其商务报价得分为0分，并剔除该报价后重新计算得出最佳报价。）"
+            ),
+            max_score=None, score_type="formula", is_veto=False,
+            source_node_id="n-price", source_page=113,
+            source_quote="采用直线插入法计算报价得分，百分率四舍五入取小数点后2位。",
+            origin="document", status="needs_input", sort_order=2,
+        )
+        s.add(frag)
+        s.flush()
+        package_id, full_id, frag_id = pkg.id, full.id, frag.id
+        s.add(PriceFormula(
+            package_id=pkg.id, criterion_id=frag.id,
+            formula_type="deviation_deduct", benchmark_method="average_trimmed",
+            params_json={"deduct_rate_down": "0.2", "deduct_rate_up": "0.8"},
+        ))
+
+    stats = rule_service.normalize_package(package_id, "tester")
+    assert stats["duplicates_pruned"] >= 1
+    with session_scope() as s:
+        full_c = s.get(Criterion, full_id)
+        frag_c = s.get(Criterion, frag_id)
+        assert frag_c.status == "retired"
+        assert full_c.status != "retired"
+        assert full_c.max_score == Decimal("48")
+        assert "直线插入法" in (full_c.description or "")  # 尾段文本已追加
+        formulas = s.execute(
+            select(PriceFormula).where(PriceFormula.package_id == package_id)
+        ).scalars().all()
+        assert len(formulas) == 1
+        assert formulas[0].criterion_id == full_id
+    # 幂等
+    stats2 = rule_service.normalize_package(package_id, "tester")
+    assert stats2["duplicates_pruned"] == 0

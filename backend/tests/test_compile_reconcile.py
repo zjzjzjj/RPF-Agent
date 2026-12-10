@@ -932,3 +932,133 @@ def test_full_claim_pruned_pair_closes_reconcile_total() -> None:
     assert total == Decimal("100")
     assert any(d.get("row") == "表外声明段"
                for d in report.get("duplicate_pruned", []))
+
+
+# ---------------------------------------------------------------------------
+# 续段归并（2026-12-10 测试4 c53 缺满分实证）：
+# 「3、报价部分（48 分）」跨页段被拆成全额条目（max=48）+ 尾段切片
+# （max=None，「采用直线插入法…」），切片非独立计分项 → MAX_SCORE_MISSING
+# + PRICE_PARAMS_INCOMPLETE 双 error 阻断确认。归并进全额条目，文本追加。
+# ---------------------------------------------------------------------------
+PRICE_SEG48_TEXT = (
+    "3、报价部分（48 分）"
+    "投标价格的合理性：分析投标价格是否合理，投标价格范围是否完整，有否重大错漏项，"
+    "按三年投标含税总价进行评分（注：若各投标报价的增值税税率不一致，则按不含增值税总价进行评审）。"
+    "若有效投标人＞5个，则全部有效投标人最终报价扣除一个最高价和一个最低价后的算术平均值为最佳报价值；"
+    "若有效投标人≤5个，则全部有效投标人最终报价的算术平均值为最佳报价值。"
+    "投标人评标价与最佳报价值对比，计算各投标人的报价得分：1）等于最佳报价值的最终报价得满分；"
+    "2）评标价偏离（高于或低于）最佳报价值的，按评标价偏离最佳报价值的正负百分率，计算报价得分："
+    "每低1个百分点扣0.2分；每高1个百分点扣0.8分。扣完为止。"
+    "采用直线插入法计算报价得分，百分率四舍五入取小数点后2位。"
+    "（注：若出现有效投标报价高于最佳报价的两倍或低于最佳报价的一半，其商务报价得分为0分，"
+    "并剔除该报价后重新计算得出最佳报价，然后再依此计算其它未剔除的有效投标报价的得分。）"
+)
+
+
+def _price_frag_pair() -> list[ExtractedCriterion]:
+    """测试4 形态：全额条目（48）+ 尾段切片（无分值）。"""
+    return [
+        ExtractedCriterion(
+            name="报价部分", category="price", score_type="formula",
+            max_score=Decimal("48"),
+            description=(
+                "投标价格的合理性：分析投标价格是否合理，投标价格范围是否完整，有否重大错漏项，"
+                "按三年投标含税总价进行评分。投标人评标价与最佳报价值对比，计算各投标人的报价得分："
+                "每低1个百分点扣0.2分；每高1个百分点扣0.8分。扣完为止。"
+            ),
+            quote="每低1个百分点扣0.2分；每高1个百分点扣0.8分。扣完为止。",
+            page_hint=112,
+        ),
+        ExtractedCriterion(
+            name="报价得分", category="price", score_type="formula",
+            max_score=None,
+            description=(
+                "采用直线插入法计算报价得分，百分率四舍五入取小数点后2位。"
+                "（注：若出现有效投标报价高于最佳报价的两倍或低于最佳报价的一半，"
+                "其商务报价得分为0分，并剔除该报价后重新计算得出最佳报价。）"
+            ),
+            quote="采用直线插入法计算报价得分，百分率四舍五入取小数点后2位。",
+            page_hint=113,
+        ),
+    ]
+
+
+def test_claim_fragment_merged_into_full() -> None:
+    from app.rules.reconcile import find_claim_fragments
+    items = _price_frag_pair()
+    plan = find_claim_fragments(
+        items, [("报价部分", PRICE_SEG48_TEXT, Decimal("48"))])
+    assert plan == [(0, 1)]  # 尾段切片并入全额条目
+
+
+def test_claim_fragment_keeper_order_independent() -> None:
+    from app.rules.reconcile import find_claim_fragments
+    items = list(reversed(_price_frag_pair()))
+    plan = find_claim_fragments(
+        items, [("报价部分", PRICE_SEG48_TEXT, Decimal("48"))])
+    assert plan == [(1, 0)]  # 反序仍归并进全额条目
+
+
+def test_claim_fragment_no_merge_without_full_claim() -> None:
+    """组内无全额条目（max == 声明值）→ 不归并，不猜分值。"""
+    from app.rules.reconcile import find_claim_fragments
+    items = _price_frag_pair()
+    items[0] = items[0].model_copy(update={"max_score": Decimal("30")})
+    assert find_claim_fragments(
+        items, [("报价部分", PRICE_SEG48_TEXT, Decimal("48"))]) == []
+
+
+def test_claim_fragment_ignores_scored_subitems() -> None:
+    """有分值声明的子项（20+30）不是续段切片，不归并。"""
+    from app.rules.reconcile import find_claim_fragments
+    items = [
+        ExtractedCriterion(name="计算准确性", category="price", score_type="formula",
+                           max_score=Decimal("20"), description="投标报价计算准确性评分",
+                           quote="投标报价计算准确性评分", page_hint=112),
+        ExtractedCriterion(name="口径完整性", category="price", score_type="formula",
+                           max_score=Decimal("30"), description="投标报价口径完整性评分",
+                           quote="投标报价口径完整性评分", page_hint=112),
+    ]
+    assert find_claim_fragments(
+        items, [("报价部分", PRICE_SEG48_TEXT, Decimal("48"))]) == []
+
+
+def test_merge_fragment_appends_tail_text() -> None:
+    from app.rules.reconcile import merge_fragment_into
+    full, frag = _price_frag_pair()
+    merge_fragment_into(full, frag)
+    assert "直线插入法" in (full.description or "")
+    assert "采用直线插入法" in (full.quote or "")
+    assert full.max_score == Decimal("48")  # 满分不动
+
+
+def test_merge_fragment_skips_duplicate_text() -> None:
+    """对称改写场景：切片文本已含于保留条目 → 不重复追加。"""
+    from app.rules.reconcile import merge_fragment_into
+    full, frag = _price_frag_pair()
+    full.description = f"{full.description}\n{frag.description}"
+    before = full.description
+    merge_fragment_into(full, frag)
+    assert full.description == before
+
+
+def test_reconcile_fragment_merge_closes_total() -> None:
+    """集成：48 全额 + 尾段切片进 reconcile → 归并成 1 条、Σ=100、
+    尾段文本保留在描述里。"""
+    sk, pages = _skeleton_and_pages()
+    assert sk.ledger
+    entry = next(e for e in sk.ledger if "报价" in e.label or "价格" in e.label)
+    items = [c for c in _partial_criteria() if c.category != "price"]
+    full, frag = _price_frag_pair()
+    full.max_score = entry.max_score
+    items.append(full)
+    items.append(frag)
+    out, report = reconcile_with_skeleton(items, document_id=1, pages=pages, skeleton=sk)
+    prices = [c for c in out if c.category == "price" or c.score_type == "formula"]
+    assert len(prices) == 1
+    assert prices[0].max_score == entry.max_score
+    total = sum((c.max_score or Decimal(0)) for c in out
+                if c.score_type in ("formula", "count", "subjective"))
+    assert total == Decimal("100")
+    merged = report.get("fragment_merged", [])
+    assert merged and merged[0]["kept"] == "报价部分"

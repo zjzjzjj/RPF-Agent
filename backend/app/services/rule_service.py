@@ -1398,8 +1398,38 @@ def normalize_package(package_id: int, actor: str = "auto") -> dict[str, int]:
         # 口径完整性 25」是价格合法拆分，留待 TOTAL_SCORE 阻断。保留条目仍
         # 是全额声明、段覆盖无缺口，不受 ⑥b 满分硬闸约束（该闸是防内容近
         # 重复误裁的防线，本判据锚定声明值，误裁面不同）。
-        from app.rules.reconcile import find_full_claim_duplicates
+        # ⑥c-2 续段归并（2026-12-10 测试4 c53 缺满分实证）：同 node 的
+        # max=None 尾段切片（「采用直线插入法计算报价得分…」）不是独立计分
+        # 项，被 MAX_SCORE_MISSING + PRICE_PARAMS_INCOMPLETE 双 error 阻断。
+        # 并入全额条目（merge_fragment_into 文本追加，补充评分规则不丢）。
+        from app.rules.reconcile import (
+            find_claim_fragments,
+            find_full_claim_duplicates,
+            merge_fragment_into,
+        )
         from app.rules.scoring_skeleton import _parse_group_total
+
+        def _cascade_formula(kept: Criterion, dropped: Criterion) -> None:
+            """退役条目的 PriceFormula 行搬给保留条目（无公式行时）或删除——
+            get_price_formula 取单行，孤儿/双行并存时取数不确定。"""
+            dropped_formulas = s.execute(
+                select(PriceFormula).where(
+                    PriceFormula.package_id == package_id,
+                    PriceFormula.criterion_id == dropped.id,
+                )
+            ).scalars().all()
+            for f in dropped_formulas:
+                kept_has = s.execute(
+                    select(PriceFormula).where(
+                        PriceFormula.package_id == package_id,
+                        PriceFormula.criterion_id == kept.id,
+                    )
+                ).scalar_one_or_none()
+                if kept_has is None:
+                    f.criterion_id = kept.id
+                    s.add(f)
+                else:
+                    s.delete(f)
 
         price_groups: dict[str, list[int]] = {}
         for i, c in enumerate(active):
@@ -1425,9 +1455,9 @@ def normalize_package(package_id: int, actor: str = "auto") -> dict[str, int]:
             declared = _parse_group_total(node.text) if node is not None and node.text else None
             if declared is None:
                 continue  # 无声明分值不裁（防价格合法子项被误裁）
+            anchor = [(node_id, node.text or "", declared)]
             items_sub = [active[i] for i in idxs]
-            for keep_i, drop_i in find_full_claim_duplicates(
-                    items_sub, [(node_id, node.text or "", declared)]):
+            for keep_i, drop_i in find_full_claim_duplicates(items_sub, anchor):
                 ki, di = idxs[keep_i], idxs[drop_i]
                 if di in retired_now or ki in retired_now:
                     continue
@@ -1441,27 +1471,20 @@ def normalize_package(package_id: int, actor: str = "auto") -> dict[str, int]:
                 retired_now.add(di)
                 if dropped.max_score is not None:
                     scoring_total -= Decimal(str(dropped.max_score))
-                # PriceFormula 级联：退役条目的公式行搬给保留条目（保留条目
-                # 无公式行时）或删除——get_price_formula 取单行，孤儿/双行
-                # 并存时取数不确定。
-                dropped_formulas = s.execute(
-                    select(PriceFormula).where(
-                        PriceFormula.package_id == package_id,
-                        PriceFormula.criterion_id == dropped.id,
-                    )
-                ).scalars().all()
-                for f in dropped_formulas:
-                    kept_has = s.execute(
-                        select(PriceFormula).where(
-                            PriceFormula.package_id == package_id,
-                            PriceFormula.criterion_id == kept.id,
-                        )
-                    ).scalar_one_or_none()
-                    if kept_has is None:
-                        f.criterion_id = kept.id
-                        s.add(f)
-                    else:
-                        s.delete(f)
+                _cascade_formula(kept, dropped)
+            for keep_i, frag_i in find_claim_fragments(items_sub, anchor):
+                ki, di = idxs[keep_i], idxs[frag_i]
+                if di in retired_now or ki in retired_now or di == ki:
+                    continue
+                kept, dropped = active[ki], active[di]
+                merge_fragment_into(kept, dropped)
+                dropped.status = "retired"
+                s.add(dropped)
+                s.add(kept)
+                record(dropped, f"自动归并：「{dropped.name}」是「{kept.name}」同一声明段的尾段切片（无分值声明，非独立计分项），文本已并入保留条目")
+                stats["duplicates_pruned"] += 1
+                retired_now.add(di)
+                _cascade_formula(kept, dropped)
 
     # ⑦ 描述补全（独立会话；复用编译期的节点续行逻辑）
     compiler.enrich_descriptions_from_nodes(package_id)

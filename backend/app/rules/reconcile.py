@@ -429,6 +429,28 @@ def find_near_duplicate_pairs(
     return out
 
 
+def _belongs_to_anchor(item: Any, key: str, text_n: str, core: str) -> bool:
+    """条目归属声明单元（任一硬信号）：source_node_id == key；引文/描述 ⊆ 单元
+    原文（≥16 归一化字，截断/切片归属）；名称含 label 核心（「报价部分」→「报价」
+    ⊆「商务报价得分」/「报价得分」）或 == label。跨页续段的引文常不在 entry 的
+    单页切片内，名称核心归属是它唯一的编译期信号。"""
+    if getattr(item, "source_node_id", None) and getattr(item, "source_node_id", None) == key:
+        return True
+    dc = _item_content_n(item)
+    if dc and text_n and len(dc) >= _FRAGMENT_LONG_LEN and dc in text_n:
+        return True
+    name_n = _norm(_item_name(item))
+    if not name_n:
+        return False
+    if core and len(core) >= 2 and core in name_n:
+        return True
+    return _norm(key) in name_n
+
+
+def _anchor_core(key: str) -> str:
+    return _norm(re.sub(r"(部分|评审)$", "", key or ""))
+
+
 def find_full_claim_duplicates(
     items: list[Any],
     anchors: list[tuple[str, str, Decimal | None]],
@@ -443,9 +465,7 @@ def find_full_claim_duplicates(
 
     anchors: [(key, text, declared_max)] —— 声明单元（表外台账 entry / 跨页
     node）；key 为台账 label 或 node id，text 为单元原文，declared_max 为
-    「（N 分）」声明分值。归属（任一）：条目 source_node_id == key；引文/描述
-    ⊆ 单元原文（≥16 归一化字，截断/切片归属）；名称含 label 核心（「报价部分」
-    →「报价」⊆「商务报价得分」）或 == label。
+    「（N 分）」声明分值。归属见 _belongs_to_anchor。
     候选：计分条目且 max_score == declared_max（「我独占这个单元的全部分值」
     全额声明）——子项拆分（20+30）与逐项计分（每案例 2 分）天然 max ≠ 声明值，
     不进候选。declared_max 缺失（None）整段不裁——宁可留待 TOTAL_SCORE 阻断
@@ -462,31 +482,17 @@ def find_full_claim_duplicates(
             return i in generated
         return _looks_generated(items[i])
 
-    def _belongs(i: int, key: str, text_n: str, core: str) -> bool:
-        it = items[i]
-        if getattr(it, "source_node_id", None) and getattr(it, "source_node_id", None) == key:
-            return True
-        dc = _item_content_n(it)
-        if dc and text_n and len(dc) >= _FRAGMENT_LONG_LEN and dc in text_n:
-            return True
-        name_n = _norm(_item_name(it))
-        if not name_n:
-            return False
-        if core and len(core) >= 2 and core in name_n:
-            return True
-        return _norm(key) in name_n
-
     out: list[tuple[int, int]] = []
     for key, text, declared_max in anchors:
         if declared_max is None:
             continue
         text_n = _norm(text or "")
-        core = _norm(re.sub(r"(部分|评审)$", "", key or ""))
+        core = _anchor_core(key)
         group = [
             i for i in range(len(items))
             if _is_scoring_item(items[i])
             and _item_max(items[i]) == declared_max
-            and _belongs(i, key, text_n, core)
+            and _belongs_to_anchor(items[i], key, text_n, core)
         ]
         if len(group) < 2:
             continue
@@ -497,6 +503,80 @@ def find_full_claim_duplicates(
         for drop_i in ordered[1:]:
             out.append((keep_i, drop_i))
     return out
+
+
+def find_claim_fragments(
+    items: list[Any],
+    anchors: list[tuple[str, str, Decimal | None]],
+) -> list[tuple[int, int]]:
+    """同一声明段的「续段/切片」条目归并计划，返回 (full_idx, frag_idx)。
+
+    形态（2026-12-10 测试4 Σ=100 但 c53 缺满分实证）：「3、报价部分（48 分）」
+    段横跨 p112-113，LLM 拆成全额条目（max=48，引段首+计价规则）+ 续段条目
+    （max=None，引尾段「采用直线插入法计算报价得分…」）。续段不是独立计分项
+    （评标细则的计分项必有分值声明，缺满分本身就是抽取缺陷），却被
+    MAX_SCORE_MISSING + PRICE_PARAMS_INCOMPLETE（公式缺 max_score）双 error
+    阻断确认。
+
+    anchors 口径同 find_full_claim_duplicates。全额条目 = 归属 + max ==
+    declared_max；续段条目 = 归属 + **max_score is None**（原始字段空值，
+    0 分条目是有分值声明的合法形态，不算续段）。
+    组内有全额条目才归并：续段并入全额（kept=全额条目），由调用方做文本
+    追加合并（merge_fragment_into）——评分依据不因归并丢失。无全额条目
+    不动（不猜分值，留 MAX_SCORE_MISSING 人工）。全额条目之间的重复由
+    find_full_claim_duplicates 裁剪，这里不碰。
+    """
+    out: list[tuple[int, int]] = []
+    for key, text, declared_max in anchors:
+        if declared_max is None:
+            continue
+        text_n = _norm(text or "")
+        core = _anchor_core(key)
+        full = [
+            i for i in range(len(items))
+            if _is_scoring_item(items[i])
+            and _item_max(items[i]) == declared_max
+            and _belongs_to_anchor(items[i], key, text_n, core)
+        ]
+        if not full:
+            continue
+        frags = [
+            i for i in range(len(items))
+            if getattr(items[i], "max_score", None) is None
+            and not getattr(items[i], "is_veto", False)
+            and getattr(items[i], "score_type", None) in SCORING_TYPES
+            and _belongs_to_anchor(items[i], key, text_n, core)
+        ]
+        if not frags:
+            continue
+        # 全额条目组内多条时由 find_full_claim_duplicates 先裁出唯一 kept；
+        # 这里保守绑定内容最全的全额条目（同口径排序），调用方先跑重复裁剪
+        # 再跑本函数时 kept 自然一致。
+        keep_i = sorted(
+            full, key=lambda i: (-len(_item_content_n(items[i])), i))[0]
+        for frag_i in frags:
+            if frag_i != keep_i:
+                out.append((keep_i, frag_i))
+    return out
+
+
+def merge_fragment_into(kept: Any, dropped: Any) -> None:
+    """续段归并：dropped 的独有文本**追加**进 kept（与 merge_missing_fields 的
+    「缺失才补」不同——续段是同一声明段的尾段切片，kept 描述通常只覆盖段首，
+    追加才能保留「直线插入法/离群重算」这类补充评分规则），公式等字段仍按
+    缺失并入。重复文本（归一化后已含于 kept）不追加，防对称改写双份。"""
+    dd = getattr(dropped, "description", None)
+    if dd:
+        kd = getattr(kept, "description", None)
+        if _norm(dd) not in _norm(kd or ""):
+            kept.description = f"{kd}\n{dd}" if kd else dd
+    dq = _item_quote(dropped)
+    if dq:
+        attr = "quote" if hasattr(kept, "quote") else "source_quote"
+        kq = getattr(kept, attr, None)
+        if _norm(dq) not in _norm(kq or ""):
+            setattr(kept, attr, f"{kq}\n{dq}" if kq else dq)
+    merge_missing_fields(kept, dropped)
 
 
 def _crit_text(c: ExtractedCriterion) -> str:
@@ -1365,9 +1445,9 @@ def reconcile_with_skeleton(
     # 全额声明（max == 段声明分值）必有一条冗余——骨架权威：这段只值这么多。
     # 保内容更全一方（带计价公式的长描述才是可执行评分依据），report 留痕。
     if config.fuzzy_cover_enabled() and skeleton.ledger:
+        claim_anchors = [(e.label, e.text, e.max_score) for e in skeleton.ledger]
         full_claim_dropped: set[int] = set()
-        for keep_i, drop_i in find_full_claim_duplicates(
-                out, [(e.label, e.text, e.max_score) for e in skeleton.ledger]):
+        for keep_i, drop_i in find_full_claim_duplicates(out, claim_anchors):
             if drop_i in full_claim_dropped or keep_i in full_claim_dropped:
                 continue
             merge_missing_fields(out[keep_i], out[drop_i])
@@ -1377,6 +1457,22 @@ def reconcile_with_skeleton(
                 "row": "表外声明段", "max_score": float(out[drop_i].max_score or 0)})
         if full_claim_dropped:
             out = [c for k, c in enumerate(out) if k not in full_claim_dropped]
+
+        # 续段归并（2026-12-10 测试4 c53 缺满分实证）：同声明段的 max=None
+        # 尾段切片（「采用直线插入法计算报价得分…」）不是独立计分项，被
+        # MAX_SCORE_MISSING + PRICE_PARAMS_INCOMPLETE 双 error 阻断确认。
+        # 并入全额条目（文本追加，「直线插入法/离群重算」等补充评分规则不丢）。
+        frag_dropped: set[int] = set()
+        for keep_i, frag_i in find_claim_fragments(out, claim_anchors):
+            if frag_i in frag_dropped or keep_i in frag_dropped:
+                continue
+            merge_fragment_into(out[keep_i], out[frag_i])
+            frag_dropped.add(frag_i)
+            report.setdefault("fragment_merged", []).append({
+                "kept": out[keep_i].name, "dropped": out[frag_i].name,
+                "row": "表外声明段"})
+        if frag_dropped:
+            out = [c for k, c in enumerate(out) if k not in frag_dropped]
 
     # 表外报价段（「商务报价部分」等复合组名用包含判定，不只看行首）
     for entry in skeleton.ledger:
