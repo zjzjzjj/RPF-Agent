@@ -45,9 +45,21 @@ def test_concern_from_evidence_basis_is_settled():
     assert _valid_cell(_veto_score("evidence"), VETO, [VERIFIED_QUOTE]) is True
 
 
-def test_concern_without_any_settled_basis_is_still_unsettled():
-    """无可核验依据的存疑（既非视觉也非证据）仍不得计为完成，行为不变。"""
-    assert _valid_cell(_veto_score("deterministic"), VETO, []) is False
+def test_concern_from_deterministic_basis_is_settled():
+    """2026-12-10（测试7 run11 c8「公章、签字及授权委托书」实证）：确定性检查
+    得出的存疑是终态结论（授权委托书未识别到日期→存疑转人工，用户拍板
+    2026-12-09「判定格读不全改判存疑，不判通过」）——与视觉/证据同口径计完成。
+    旧口径（deterministic 的 concern 永不计完成）让这类格收不了口、
+    run 置 failed（「自动评审尚有 1 项未完成」）。"""
+    assert _valid_cell(_veto_score("deterministic"), VETO, []) is True
+
+
+def test_concern_without_reasoning_remains_unsettled():
+    """防幻觉闸门不变：无任何 reasoning 的存疑仍不计完成（纯结论无据）。"""
+    score = _veto_score("deterministic")
+    score.ai_reasoning = None
+    score.ai_raw_json["auto_review"]["reasoning"] = None
+    assert _valid_cell(score, VETO, []) is False
 
 
 @pytest.mark.parametrize("status", ["need_human", "conflict_flagged", "execution_failed"])

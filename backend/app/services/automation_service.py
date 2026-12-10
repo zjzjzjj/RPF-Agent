@@ -413,13 +413,18 @@ def _valid_cell(score: ScoreRecord, criterion: dict, citations: list[EvidenceCit
     if lightweight and scoring:
         return False
     if not scoring and score.machine_status not in (
-        "pass", "fail", "unverifiable",
-        *({"concern", "not_deeply_reviewed"}
+        "pass", "fail", "unverifiable", "concern",
+        *({"not_deeply_reviewed"}
           if lightweight or basis == "fallback" or meta.get("auto_finalized") else ()),
-        # 2026-12-01（run222 北京云锦「签章与盖单位公章要求」）：视觉/证据核验得出的存疑是终态结论
-        # （存疑不自动否决），须计为已完成；否则收尾会把正常结论覆盖成技术兜底（审计可见）。
-        *({"concern"} if basis in ("visual", "evidence") else ()),
     ):
+        # 2026-12-01（run222 北京云锦「签章与盖单位公章要求」）：视觉/证据核验
+        # 得出的存疑是终态结论（存疑不自动否决），须计为已完成；否则收尾会把
+        # 正常结论覆盖成技术兜底（审计可见）。
+        # 2026-12-10（测试7 run11 c8「公章、签字及授权委托书」实证）：确定性
+        # 检查得出的存疑同是终态——授权委托书未识别到日期→存疑转人工（用户
+        # 拍板 2026-12-09「判定格读不全改判存疑，不判通过」）。concern 是三态
+        # 结论之一，与产出路径无关，一律计完成；not_deeply_reviewed（未深审
+        # 非结论）维持原条件。
         return False
     _raw = score.ai_raw_json or {}
     if _raw.get("fallback_score") or _raw.get("unresolved"):
