@@ -1062,3 +1062,50 @@ def test_reconcile_fragment_merge_closes_total() -> None:
     assert total == Decimal("100")
     merged = report.get("fragment_merged", [])
     assert merged and merged[0]["kept"] == "报价部分"
+
+
+def test_compile_runs_normalize_self_heal(app_env, monkeypatch) -> None:
+    """编译落库即自愈（2026-12-10 测试1/4/6 残片三形态反复实证）：
+    compile_rules 尾部必须调 normalize_package——确定性自愈（公式补参/
+    重复裁剪/续段归并/声明值补满分）此前只在 confirm/freeze 时跑，用户解析完
+    先看到 draft 上的 MAX_SCORE_MISSING/PRICE_PARAMS_INCOMPLETE 旧形态报错。
+    接线钉住：normalize 先于 run_validations（校验快照基于自愈后数据）。"""
+    from sqlalchemy import select
+
+    from app.db.models import Criterion, Document, DocumentPage, Project
+    from app.db.session import session_scope
+    from app.rules import compiler as compiler_mod
+    from app.rules.model import RuleExtraction
+
+    sk, pages = _skeleton_and_pages()
+    order: list[str] = []
+
+    import app.services.rule_service as rs_mod
+    monkeypatch.setattr(
+        rs_mod, "normalize_package",
+        lambda pid, actor="auto": order.append("normalize") or {})
+    monkeypatch.setattr(
+        compiler_mod, "run_validations",
+        lambda pid, selection_meta=None: order.append("validations") or [])
+
+    with session_scope() as s:
+        s.add(Project(id="PRJ-TEST-HEAL", name="编译自愈接线"))
+        s.flush()
+        doc = Document(project_id="PRJ-TEST-HEAL", kind="tender",
+                       original_filename="t.pdf", stored_path="t.pdf",
+                       sha256="0" * 64, parse_status="parsed")
+        s.add(doc)
+        s.flush()
+        doc_id = doc.id
+        for pno, text in pages:
+            s.add(DocumentPage(document_id=doc_id, page_no=pno, text=text))
+
+    fake_extraction = RuleExtraction(criteria=_partial_criteria())
+    monkeypatch.setattr(
+        compiler_mod, "_extract_chunk",
+        lambda *a, **k: (fake_extraction, type("R", (), {"model": "mock"})()))
+    monkeypatch.setattr(
+        "app.rules.reconcile.extract_score_skeleton", lambda *a, **k: sk)
+
+    compiler_mod.compile_rules("PRJ-TEST-HEAL", doc_id, actor="tester")
+    assert order == ["normalize", "validations"]

@@ -676,3 +676,99 @@ def test_normalize_merges_price_fragment_no_max(client) -> None:  # noqa: ANN001
     # 幂等
     stats2 = rule_service.normalize_package(package_id, "tester")
     assert stats2["duplicates_pruned"] == 0
+
+
+def _seed_single_null_price(client, node_text: str, with_valued: bool = False,
+                            declared_name: str = "报价部分"):  # noqa: ANN001
+    """声明段内单条无满分计分项（测试6 形态）；with_valued=True 时再加一条有分值。"""
+    pid = client.post("/api/projects", json={"name": "缺满分补全"}).json()["id"]
+    with session_scope() as s:
+        s.add(Document(
+            project_id=pid, kind="tender", original_filename="t.pdf",
+            stored_path="t.pdf", sha256="0" * 64, parse_status="parsed",
+        ))
+        s.flush()
+        doc_id = s.execute(
+            select(Document.id).where(Document.project_id == pid)
+        ).scalar_one()
+        s.add(DocNode(
+            document_id=doc_id, node_id="n-price", kind="item", page=97, depth=4,
+            text=node_text,
+        ))
+        pkg = RulePackage(
+            project_id=pid, version=1, status="draft", origin="document",
+            source_document_id=doc_id, created_by="tester",
+        )
+        s.add(pkg)
+        s.flush()
+        null_c = Criterion(
+            package_id=pkg.id, code="c46", category="price", name="商务报价得分",
+            description="若有效投标人＞5个，则全部有效投标人最终报价扣除一个最高价和一个最低价后的算术平均值为最佳报价值。",
+            max_score=None, score_type="formula", is_veto=False,
+            source_node_id="n-price", source_page=97,
+            source_quote="若有效投标人＞5个，则全部有效投标人最终报价扣除一个最高价和一个最低价后的算术平均值为最佳报价值。",
+            origin="document", status="needs_input", sort_order=1,
+        )
+        s.add(null_c)
+        s.flush()
+        valued_id = None
+        if with_valued:
+            valued = Criterion(
+                package_id=pkg.id, code="c52", category="price", name=declared_name,
+                description="投标价格的合理性：分析投标价格是否合理。",
+                max_score=Decimal("30"), score_type="formula", is_veto=False,
+                source_node_id="n-price", source_page=97,
+                source_quote="投标价格的合理性：分析投标价格是否合理。",
+                origin="document", status="needs_input", sort_order=2,
+            )
+            s.add(valued)
+            s.flush()
+            valued_id = valued.id
+        return pkg.id, null_c.id, valued_id
+
+
+def test_normalize_fills_missing_max_from_node_declared(client) -> None:  # noqa: ANN001
+    """测试6 存量自愈（2026-12-10）：报价段唯一计分条目漏抽满分 → 按 node
+    明示声明值「3、报价部分（60 分）」补 60（原文明示，非猜分值）。"""
+    node_text = (
+        "3、报价部分（60 分）\n"
+        "投标价格的合理性：分析投标价格是否合理，投标价格范围是否完整，有否重大错漏项。\n"
+        "若有效投标人＞5个，则全部有效投标人最终报价扣除一个最高价和一个最低价后的算术平均值为最佳报价值；\n"
+        "每低1个百分点扣0.4分；每高1个百分点扣0.8分。扣完为止。\n"
+    )
+    package_id, null_id, _ = _seed_single_null_price(client, node_text)
+    stats = rule_service.normalize_package(package_id, "tester")
+    assert stats["max_filled"] == 1
+    with session_scope() as s:
+        c = s.get(Criterion, null_id)
+        assert c.max_score == Decimal("60")
+        assert c.status != "retired"
+
+
+def test_normalize_no_fill_beside_valued_sibling(client) -> None:  # noqa: ANN001
+    """组内另有计分条目（子项拆分/续段切片形态）→ 不补，走 ⑥c/⑥c-2 或留人工。"""
+    node_text = (
+        "3、报价部分（60 分）\n"
+        "投标价格的合理性：分析投标价格是否合理。\n"
+        "若有效投标人＞5个，则全部有效投标人最终报价的算术平均值为最佳报价值。\n"
+    )
+    package_id, null_id, valued_id = _seed_single_null_price(
+        client, node_text, with_valued=True)
+    stats = rule_service.normalize_package(package_id, "tester")
+    assert stats["max_filled"] == 0
+    with session_scope() as s:
+        assert s.get(Criterion, null_id).max_score is None
+        assert s.get(Criterion, valued_id).max_score == Decimal("30")
+
+
+def test_normalize_no_fill_without_declared(client) -> None:  # noqa: ANN001
+    """node 文本无「（N 分）」声明 → 不补，留 MAX_SCORE_MISSING 人工。"""
+    node_text = (
+        "投标价格的合理性：分析投标价格是否合理。\n"
+        "若有效投标人＞5个，则全部有效投标人最终报价的算术平均值为最佳报价值。\n"
+    )
+    package_id, null_id, _ = _seed_single_null_price(client, node_text)
+    stats = rule_service.normalize_package(package_id, "tester")
+    assert stats["max_filled"] == 0
+    with session_scope() as s:
+        assert s.get(Criterion, null_id).max_score is None

@@ -1924,6 +1924,15 @@ def compile_rules(
     apply_category_from_nodes(package_id)
     enrich_descriptions_from_nodes(package_id)
 
+    # 落库即自愈（2026-12-10 测试1/4/6 报价段残片三形态反复实证）：normalize
+    # 的确定性自愈（公式补参/重复裁剪/续段归并/声明值补满分等）此前只在
+    # confirm/freeze 时跑——用户解析完先看到 draft 上的 MAX_SCORE_MISSING /
+    # PRICE_PARAMS_INCOMPLETE 旧形态报错，自愈晚一步就"反复出现"。编译落库后
+    # 立即跑（幂等、只改数据不改 status），再刷新校验快照，用户看到的解析结果
+    # 就是已收敛的。
+    from app.services.rule_service import normalize_package
+
+    normalize_package(package_id, actor=actor)
     run_validations(package_id, selection_meta=sel)
     return package_id
 

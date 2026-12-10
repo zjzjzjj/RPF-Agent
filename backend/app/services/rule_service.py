@@ -950,6 +950,7 @@ def normalize_package(package_id: int, actor: str = "auto") -> dict[str, int]:
         "match_scored_fixed": 0,
         "weight_rows_retired": 0,
         "duplicates_pruned": 0,
+        "max_filled": 0,
     }
     summary_names = {
         "资格审查不通过",
@@ -1437,13 +1438,9 @@ def normalize_package(package_id: int, actor: str = "auto") -> dict[str, int]:
                 continue
             if getattr(c, "score_type", None) not in SCORING_TYPES:
                 continue
-            if c.category != "price" and c.score_type != "formula":
-                continue
             if c.source_node_id:
                 price_groups.setdefault(c.source_node_id, []).append(i)
         for node_id, idxs in price_groups.items():
-            if len(idxs) < 2:
-                continue
             node = None
             if pkg.source_document_id:
                 node = s.execute(
@@ -1453,8 +1450,35 @@ def normalize_package(package_id: int, actor: str = "auto") -> dict[str, int]:
                     )
                 ).scalar_one_or_none()
             declared = _parse_group_total(node.text) if node is not None and node.text else None
-            if declared is None:
+
+            # ⑥c-3 声明段满分补全（2026-12-10 测试6 c46 缺满分实证）：段内唯一
+            # 计分条目漏抽分值（LLM 只给描述没给 max，报价段 60 分全缺 →
+            # MAX_SCORE_MISSING + PRICE_PARAMS_INCOMPLETE 双 error）→ 按 node
+            # 明示声明值（「3、报价部分（60 分）」）补全。声明值是原文明示
+            # （与骨架分值校正同口径，非猜分值）；组内另有计分条目时不补——
+            # 那是子项拆分/续段切片形态（走 ⑥c/⑥c-2）。无声明值不补。
+            scored_idx = [
+                i for i in idxs
+                if i not in retired_now
+                and active[i].status != "retired"
+                and getattr(active[i], "score_type", None) in SCORING_TYPES
+                and not getattr(active[i], "is_veto", False)
+            ]
+            null_idx = [i for i in scored_idx if active[i].max_score is None]
+            valued_idx = [i for i in scored_idx if active[i].max_score is not None]
+            if declared is not None and null_idx and not valued_idx:
+                for i in null_idx:
+                    c = active[i]
+                    c.max_score = declared
+                    s.add(c)
+                    record(c, f"自动补全：计分项漏抽满分，按声明段明示分值「{declared} 分」补齐")
+                    stats["max_filled"] = stats.get("max_filled", 0) + 1
+
+            if declared is None or len(idxs) < 2:
                 continue  # 无声明分值不裁（防价格合法子项被误裁）
+            if not (any(active[i].category == "price" or active[i].score_type == "formula"
+                        for i in idxs)):
+                continue
             anchor = [(node_id, node.text or "", declared)]
             items_sub = [active[i] for i in idxs]
             for keep_i, drop_i in find_full_claim_duplicates(items_sub, anchor):
