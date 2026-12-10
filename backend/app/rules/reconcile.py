@@ -230,6 +230,19 @@ def merge_missing_fields(kept: Any, dropped: Any) -> None:
             kept.source_quote = _item_quote(dropped)
     if not getattr(kept, "required_evidence", None) and getattr(dropped, "required_evidence", None):
         kept.required_evidence = dropped.required_evidence
+    # 价格公式参数：表外报价段双条目实证（2026-12-10 测试1）——一条只引评审
+    # 因素句、另一条才带计价公式，反向裁剪时公式参数随退役条目丢失会让价格
+    # 引擎退默认形态。缺失字段并入，不改已有值。
+    for f in ("formula_type", "benchmark_method", "k", "upper_bound",
+              "lower_bound", "deduct_rate", "deduct_rate_down", "deduct_rate_up",
+              "rounding", "trim_ratio", "trim_count", "trim_threshold"):
+        if getattr(kept, f, None) is None and getattr(dropped, f, None) is not None:
+            setattr(kept, f, getattr(dropped, f))
+    kp, dp = getattr(kept, "params", None), getattr(dropped, "params", None)
+    if isinstance(kp, dict) and isinstance(dp, dict):
+        for key, val in dp.items():
+            if key not in kp or kp[key] in (None, "", [], {}):
+                kp[key] = val
 
 
 def _is_near_duplicate_content(a: Any, b: Any, *, quote_gate: bool = False) -> bool:
@@ -413,6 +426,76 @@ def find_near_duplicate_pairs(
             if not _is_near_duplicate_content(a, b, quote_gate=True):
                 continue
             out.append(_pick_keeper(items, i, j, _is_gen))
+    return out
+
+
+def find_full_claim_duplicates(
+    items: list[Any],
+    anchors: list[tuple[str, str, Decimal | None]],
+    generated: set[int] | None = None,
+) -> list[tuple[int, int]]:
+    """同一表外声明段被 ≥2 条「全额声明」计分条目覆盖 → 可证明重复，返回 (kept, dropped)。
+
+    形态（2026-12-10 测试1 Σ=150 实证）：「3、报价部分（50 分）」横跨 p98-99，
+    LLM 把这**一个**声明段抽成两条各独占 50 分的条目——「报价部分」引段首评审
+    因素句、「商务报价得分」引计价公式段。两条内容不同文（近重复判定不命中）、
+    又不在骨架表内（同行裁剪不适用），报价分被计两次（Σ=100 的文档变 150）。
+
+    anchors: [(key, text, declared_max)] —— 声明单元（表外台账 entry / 跨页
+    node）；key 为台账 label 或 node id，text 为单元原文，declared_max 为
+    「（N 分）」声明分值。归属（任一）：条目 source_node_id == key；引文/描述
+    ⊆ 单元原文（≥16 归一化字，截断/切片归属）；名称含 label 核心（「报价部分」
+    →「报价」⊆「商务报价得分」）或 == label。
+    候选：计分条目且 max_score == declared_max（「我独占这个单元的全部分值」
+    全额声明）——子项拆分（20+30）与逐项计分（每案例 2 分）天然 max ≠ 声明值，
+    不进候选。declared_max 缺失（None）整段不裁——宁可留待 TOTAL_SCORE 阻断
+    人工处理，绝不静默猜分值。
+    组内 ≥2 条全额 → 保 1 裁其余：非生成条目优先（名称语义化）、再保内容更全
+    一方（同单元下描述/引文更长 = 对该段覆盖率更高，与 _pick_keeper 截断型
+    「完整性优先」同口径——本形态实证带公式的长描述条目才是可执行评分依据）、
+    同侧保先出。保留条目本身仍是全额声明，段覆盖不因裁剪产生缺口，故不受
+    「裁剪不得破满分」硬闸约束（那是防内容近重复误裁的防线，本判据锚定声明
+    分值，误裁面不同）。
+    """
+    def _is_gen(i: int) -> bool:
+        if generated is not None:
+            return i in generated
+        return _looks_generated(items[i])
+
+    def _belongs(i: int, key: str, text_n: str, core: str) -> bool:
+        it = items[i]
+        if getattr(it, "source_node_id", None) and getattr(it, "source_node_id", None) == key:
+            return True
+        dc = _item_content_n(it)
+        if dc and text_n and len(dc) >= _FRAGMENT_LONG_LEN and dc in text_n:
+            return True
+        name_n = _norm(_item_name(it))
+        if not name_n:
+            return False
+        if core and len(core) >= 2 and core in name_n:
+            return True
+        return _norm(key) in name_n
+
+    out: list[tuple[int, int]] = []
+    for key, text, declared_max in anchors:
+        if declared_max is None:
+            continue
+        text_n = _norm(text or "")
+        core = _norm(re.sub(r"(部分|评审)$", "", key or ""))
+        group = [
+            i for i in range(len(items))
+            if _is_scoring_item(items[i])
+            and _item_max(items[i]) == declared_max
+            and _belongs(i, key, text_n, core)
+        ]
+        if len(group) < 2:
+            continue
+        ordered = sorted(
+            group,
+            key=lambda i: (_is_gen(i), -len(_item_content_n(items[i])), i))
+        keep_i = ordered[0]
+        for drop_i in ordered[1:]:
+            out.append((keep_i, drop_i))
     return out
 
 
@@ -1275,6 +1358,25 @@ def reconcile_with_skeleton(
                 "kept": out[kept_i].name, "dropped": out[drop_i].name,
                 "row": "", "max_score": float(out[drop_i].max_score or 0)})
         out = [c for k, c in enumerate(out) if keep[k]]
+
+    # 表外声明段全额重复裁剪（2026-12-10 测试1 Σ=150 实证）：「3、报价部分
+    # （50 分）」跨页段被 LLM 拆成两条各独占 50 分的条目（引文分居两页、内容
+    # 不同文 → 近重复兜底不命中；又不在骨架表内 → 同行裁剪不适用）。同段两条
+    # 全额声明（max == 段声明分值）必有一条冗余——骨架权威：这段只值这么多。
+    # 保内容更全一方（带计价公式的长描述才是可执行评分依据），report 留痕。
+    if config.fuzzy_cover_enabled() and skeleton.ledger:
+        full_claim_dropped: set[int] = set()
+        for keep_i, drop_i in find_full_claim_duplicates(
+                out, [(e.label, e.text, e.max_score) for e in skeleton.ledger]):
+            if drop_i in full_claim_dropped or keep_i in full_claim_dropped:
+                continue
+            merge_missing_fields(out[keep_i], out[drop_i])
+            full_claim_dropped.add(drop_i)
+            report["duplicate_pruned"].append({
+                "kept": out[keep_i].name, "dropped": out[drop_i].name,
+                "row": "表外声明段", "max_score": float(out[drop_i].max_score or 0)})
+        if full_claim_dropped:
+            out = [c for k, c in enumerate(out) if k not in full_claim_dropped]
 
     # 表外报价段（「商务报价部分」等复合组名用包含判定，不只看行首）
     for entry in skeleton.ledger:

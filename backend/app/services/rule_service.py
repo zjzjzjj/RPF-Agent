@@ -1388,6 +1388,81 @@ def normalize_package(package_id: int, actor: str = "auto") -> dict[str, int]:
             if dropped.max_score is not None:
                 scoring_total -= Decimal(str(dropped.max_score))
 
+        # ⑥c 表外声明段全额重复裁剪（2026-12-10 测试1 Σ=150 存量自愈）：
+        # LLM 把「3、报价部分（50 分）」跨页段抽成两条各独占 50 分的 price
+        # 条目（引文分居 p98/99、内容不同文 → ⑥b 近重复不命中；又是表外段
+        # 无骨架行映射 → 同行裁剪不适用），报价分被计两次。判据锚定 node
+        # 声明分值（「（N 分）」）：同 node + max == 声明分值的计分条目 ≥2 =
+        # 同一段分值被重复全额声明，保内容更全一方（带计价公式的长描述才是
+        # 可执行评分依据）。声明分值解析不出的整组不裁——「计算准确性 25 +
+        # 口径完整性 25」是价格合法拆分，留待 TOTAL_SCORE 阻断。保留条目仍
+        # 是全额声明、段覆盖无缺口，不受 ⑥b 满分硬闸约束（该闸是防内容近
+        # 重复误裁的防线，本判据锚定声明值，误裁面不同）。
+        from app.rules.reconcile import find_full_claim_duplicates
+        from app.rules.scoring_skeleton import _parse_group_total
+
+        price_groups: dict[str, list[int]] = {}
+        for i, c in enumerate(active):
+            if c.status == "retired" or i in retired_now or getattr(c, "is_veto", False):
+                continue
+            if getattr(c, "score_type", None) not in SCORING_TYPES:
+                continue
+            if c.category != "price" and c.score_type != "formula":
+                continue
+            if c.source_node_id:
+                price_groups.setdefault(c.source_node_id, []).append(i)
+        for node_id, idxs in price_groups.items():
+            if len(idxs) < 2:
+                continue
+            node = None
+            if pkg.source_document_id:
+                node = s.execute(
+                    select(DocNode).where(
+                        DocNode.document_id == pkg.source_document_id,
+                        DocNode.node_id == node_id,
+                    )
+                ).scalar_one_or_none()
+            declared = _parse_group_total(node.text) if node is not None and node.text else None
+            if declared is None:
+                continue  # 无声明分值不裁（防价格合法子项被误裁）
+            items_sub = [active[i] for i in idxs]
+            for keep_i, drop_i in find_full_claim_duplicates(
+                    items_sub, [(node_id, node.text or "", declared)]):
+                ki, di = idxs[keep_i], idxs[drop_i]
+                if di in retired_now or ki in retired_now:
+                    continue
+                kept, dropped = active[ki], active[di]
+                merge_missing_fields(kept, dropped)
+                dropped.status = "retired"
+                s.add(dropped)
+                s.add(kept)
+                record(dropped, f"自动裁剪：与「{kept.name}」同属一个表外声明段的全额重复（段声明 {declared} 分被多条同分条目重复声明），保留内容更全条目")
+                stats["duplicates_pruned"] += 1
+                retired_now.add(di)
+                if dropped.max_score is not None:
+                    scoring_total -= Decimal(str(dropped.max_score))
+                # PriceFormula 级联：退役条目的公式行搬给保留条目（保留条目
+                # 无公式行时）或删除——get_price_formula 取单行，孤儿/双行
+                # 并存时取数不确定。
+                dropped_formulas = s.execute(
+                    select(PriceFormula).where(
+                        PriceFormula.package_id == package_id,
+                        PriceFormula.criterion_id == dropped.id,
+                    )
+                ).scalars().all()
+                for f in dropped_formulas:
+                    kept_has = s.execute(
+                        select(PriceFormula).where(
+                            PriceFormula.package_id == package_id,
+                            PriceFormula.criterion_id == kept.id,
+                        )
+                    ).scalar_one_or_none()
+                    if kept_has is None:
+                        f.criterion_id = kept.id
+                        s.add(f)
+                    else:
+                        s.delete(f)
+
     # ⑦ 描述补全（独立会话；复用编译期的节点续行逻辑）
     compiler.enrich_descriptions_from_nodes(package_id)
     return stats

@@ -818,3 +818,117 @@ def test_sample_in_total_row_level_fullmark_not_poisoning() -> None:
     params = c.params or {}
     assert params.get("in_total") is True, params
     assert "结构" in (params.get("in_total_basis") or "")
+
+
+# ---------------------------------------------------------------------------
+# 表外声明段全额重复（2026-12-10 测试1 Σ=150 实证）：
+# 「3、报价部分（50 分）」跨页段被 LLM 拆成两条各独占 50 分的条目——
+# 「报价部分」引段首评审因素句、「商务报价得分」引计价公式段，内容不同文
+# （近重复不命中）又不在骨架表内（同行裁剪不适用）→ 报价分计两次。
+# ---------------------------------------------------------------------------
+PRICE_SEG_TEXT = (
+    "3、报价部分（50 分）"
+    "投标价格的合理性：分析投标价格是否合理，投标价格范围是否完整，有否重大错漏项，报价口径是否一致。"
+    "商务报价评标时，按不含税投标总价进行评审。"
+    "若有效投标人＞5个，则全部有效投标人最终报价扣除一个最高价和一个最低价后的算术平均值为最佳报价值；"
+    "若有效投标人≤5个，则全部有效投标人最终报价的算术平均值为最佳报价值。"
+    "投标人评标价与最佳报价值对比，计算各投标人的报价得分："
+    "1）等于最佳报价值的最终报价得满分；"
+    "2）评标价偏离（高于或低于）最佳报价值的，按评标价偏离最佳报价值的正负百分率，计算报价得分："
+    "每低1个百分点扣0.2分；每高1个百分点扣0.4分。扣完为止。"
+)
+
+
+def _price_full_pair() -> list[ExtractedCriterion]:
+    """测试1 形态：同一声明段的两条全额（各 50）条目，内容不同文。"""
+    return [
+        ExtractedCriterion(  # 段首评审因素句（截断切片，短描述）
+            name="报价部分", category="price", score_type="formula",
+            max_score=Decimal("50"),
+            description="投标价格的合理性：分析投标价格是否合理，投标价格范围是否完整，有否重大错漏",
+            quote="投标价格的合理性：分析投标价格是否合理，投标价格范围是否完整，有否重大错漏",
+            page_hint=98,
+        ),
+        ExtractedCriterion(  # 计价公式段（完整描述，可执行评分依据）
+            name="商务报价得分", category="price", score_type="formula",
+            max_score=Decimal("50"),
+            description=(
+                "若有效投标人＞5个，则全部有效投标人最终报价扣除一个最高价和一个最低价后的"
+                "算术平均值为最佳报价值；若有效投标人≤5个，则全部有效投标人最终报价的算术"
+                "平均值为最佳报价值。投标人评标价与最佳报价值对比，计算各投标人的报价得分："
+                "1）等于最佳报价值的最终报价得满分；2）评标价偏离（高于或低于）最佳报价值的，"
+                "按评标价偏离最佳报价值的正负百分率，计算报价得分：每低1个百分点扣0.2分；"
+                "每高1个百分点扣0.4分。扣完为止。"
+            ),
+            quote="若有效投标人＞5个，则全部有效投标人最终报价扣除一个最高价和一个最低价后的算术平均值为最佳报价值",
+            page_hint=99,
+        ),
+    ]
+
+
+def test_full_claim_duplicate_pruned_keeps_fuller() -> None:
+    from app.rules.reconcile import find_full_claim_duplicates
+    items = _price_full_pair()
+    plan = find_full_claim_duplicates(
+        items, [("报价部分", PRICE_SEG_TEXT, Decimal("50"))])
+    assert plan == [(1, 0)]  # 保内容更全的公式条目，裁段首截断条目
+
+
+def test_full_claim_keeper_order_independent() -> None:
+    from app.rules.reconcile import find_full_claim_duplicates
+    items = list(reversed(_price_full_pair()))
+    plan = find_full_claim_duplicates(
+        items, [("报价部分", PRICE_SEG_TEXT, Decimal("50"))])
+    assert plan == [(0, 1)]  # 反序仍保内容更全的一方
+
+
+def test_full_claim_subitem_split_not_pruned() -> None:
+    """价格合法拆分（20+30）：max ≠ 段声明值，不是全额声明，不裁。"""
+    from app.rules.reconcile import find_full_claim_duplicates
+    items = [
+        ExtractedCriterion(name="计算准确性", category="price", score_type="formula",
+                           max_score=Decimal("20"), description="投标报价计算准确性评分",
+                           quote="投标报价计算准确性评分", page_hint=98),
+        ExtractedCriterion(name="口径完整性", category="price", score_type="formula",
+                           max_score=Decimal("30"), description="投标报价口径完整性评分",
+                           quote="投标报价口径完整性评分", page_hint=98),
+    ]
+    assert find_full_claim_duplicates(
+        items, [("报价部分", PRICE_SEG_TEXT, Decimal("50"))]) == []
+
+
+def test_full_claim_no_prune_without_declared_max() -> None:
+    """声明分值解析不出 → 整段不裁（宁可留待 TOTAL_SCORE 阻断）。"""
+    from app.rules.reconcile import find_full_claim_duplicates
+    items = _price_full_pair()
+    assert find_full_claim_duplicates(
+        items, [("报价部分", PRICE_SEG_TEXT, None)]) == []
+
+
+def test_full_claim_pruned_pair_closes_reconcile_total() -> None:
+    """集成：两条各独占 50 的价格条目进 reconcile → 裁 1 条，Σ=100。"""
+    sk, pages = _skeleton_and_pages()
+    assert sk.ledger
+    entry = next(e for e in sk.ledger if "报价" in e.label or "价格" in e.label)
+    seg = entry.text or ""
+    # 复刻测试1 形态：两条引同一段的不同切片（评审因素句 vs 计价公式段），
+    # 内容不同文、互不包含——近重复兜底不命中，须走全额声明裁剪。
+    short_q = "投标价格的合理性"
+    full_q = seg[seg.find("若有效投标人"):] if "若有效投标人" in seg else seg
+    items = [c for c in _partial_criteria() if c.category != "price"]
+    items.append(ExtractedCriterion(
+        name=entry.label, category="price", score_type="formula",
+        max_score=entry.max_score,
+        description=short_q, quote=short_q, page_hint=entry.page_no))
+    items.append(ExtractedCriterion(
+        name="商务报价得分", category="price", score_type="formula",
+        max_score=entry.max_score,
+        description=full_q, quote=full_q, page_hint=(entry.page_no or 0) + 1))
+    out, report = reconcile_with_skeleton(items, document_id=1, pages=pages, skeleton=sk)
+    prices = [c for c in out if c.category == "price" or c.score_type == "formula"]
+    assert len(prices) == 1
+    total = sum((c.max_score or Decimal(0)) for c in out
+                if c.score_type in ("formula", "count", "subjective"))
+    assert total == Decimal("100")
+    assert any(d.get("row") == "表外声明段"
+               for d in report.get("duplicate_pruned", []))

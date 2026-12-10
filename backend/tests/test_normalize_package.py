@@ -505,3 +505,91 @@ def test_normalize_fills_missing_veto_consequence(client) -> None:  # noqa: ANN0
         assert by_code["c48"].score_type == "match" and by_code["c48"].is_veto is False
         assert by_code["c49"].score_type == "veto"
         assert by_code["c49"].veto_consequence == "disqualify"
+
+
+def _seed_price_pair(client, max_a: str, max_b: str):  # noqa: ANN001
+    """同 node 两条 price 条目（测试1 双 50 形态 / 拆分 25+25 形态）。"""
+    pid = client.post("/api/projects", json={"name": "价格双计自愈"}).json()["id"]
+    with session_scope() as s:
+        s.add(Document(
+            project_id=pid, kind="tender", original_filename="t.pdf",
+            stored_path="t.pdf", sha256="0" * 64, parse_status="parsed",
+        ))
+        s.flush()
+        doc_id = s.execute(
+            select(Document.id).where(Document.project_id == pid)
+        ).scalar_one()
+        s.add(DocNode(
+            document_id=doc_id, node_id="n-price", kind="item", page=98, depth=4,
+            text=PRICE_NODE_TEXT,
+        ))
+        pkg = RulePackage(
+            project_id=pid, version=1, status="draft", origin="document",
+            source_document_id=doc_id, created_by="tester",
+        )
+        s.add(pkg)
+        s.flush()
+        short = Criterion(
+            package_id=pkg.id, code="c33", category="price", name="报价部分",
+            description="投标价格的合理性：分析投标价格是否合理，投标价格范围是否完整，有否重大错漏",
+            max_score=Decimal(max_a), score_type="formula", is_veto=False,
+            source_node_id="n-price", source_page=98,
+            source_quote="投标价格的合理性：分析投标价格是否合理，投标价格范围是否完整，有否重大错漏",
+            origin="document", status="needs_input", sort_order=1,
+        )
+        s.add(short)
+        s.flush()
+        s.add(PriceFormula(
+            package_id=pkg.id, criterion_id=short.id,
+            formula_type="deviation_deduct", benchmark_method="average_trimmed",
+            params_json={"deduct_rate_down": "0.2", "deduct_rate_up": "0.4"},
+        ))
+        full = Criterion(
+            package_id=pkg.id, code="c34", category="price", name="商务报价得分",
+            description=(
+                "若有效投标人＞5个，则全部有效投标人最终报价扣除一个最高价和一个最低价后的"
+                "算术平均值为最佳报价值；若有效投标人≤5个，则全部有效投标人最终报价的算术"
+                "平均值为最佳报价值。每低1个百分点扣0.2分；每高1个百分点扣0.4分。扣完为止。"
+            ),
+            max_score=Decimal(max_b), score_type="formula", is_veto=False,
+            source_node_id="n-price", source_page=99,
+            source_quote="若有效投标人＞5个，则全部有效投标人最终报价扣除一个最高价和一个最低价后的算术平均值为最佳报价值",
+            origin="document", status="needs_input", sort_order=2,
+        )
+        s.add(full)
+        s.flush()
+        return pid, pkg.id, short.id, full.id
+
+
+def test_normalize_prunes_duplicate_full_price_claims(client) -> None:  # noqa: ANN001
+    """测试1 Σ=150 存量自愈（2026-12-10）：同 node 两条各独占 50 的 price
+    条目（引文分居两页、内容不同文 → ⑥b 近重复不命中）→ ⑥c 按段声明分值
+    （「（50 分）」）判全额重复，保内容更全的公式条目、退役段首截断条目；
+    PriceFormula 不得留孤儿行（get_price_formula 取单行）。"""
+    _pid, package_id, short_id, full_id = _seed_price_pair(client, "50", "50")
+    stats = rule_service.normalize_package(package_id, "tester")
+    assert stats["duplicates_pruned"] >= 1
+    with session_scope() as s:
+        short_c = s.get(Criterion, short_id)
+        full_c = s.get(Criterion, full_id)
+        assert short_c.status == "retired"
+        assert full_c.status != "retired"
+        formulas = s.execute(
+            select(PriceFormula).where(PriceFormula.package_id == package_id)
+        ).scalars().all()
+        assert len(formulas) == 1
+        assert formulas[0].criterion_id == full_id
+    # 幂等：再跑不重复裁
+    stats2 = rule_service.normalize_package(package_id, "tester")
+    assert stats2["duplicates_pruned"] == 0
+
+
+def test_normalize_keeps_split_price_subclaims(client) -> None:  # noqa: ANN001
+    """价格合法拆分（25+25）不裁：子项 max ≠ 段声明分值（50），非全额重复。"""
+    _pid, package_id, a_id, b_id = _seed_price_pair(client, "25", "25")
+    rule_service.normalize_package(package_id, "tester")
+    with session_scope() as s:
+        a = s.get(Criterion, a_id)
+        b = s.get(Criterion, b_id)
+        assert a.status != "retired"
+        assert b.status != "retired"
