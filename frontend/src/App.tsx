@@ -8,6 +8,7 @@ const ProjectWorkbench = lazy(() => import("./pages/ProjectWorkbench"));
 const ProjectUpload = lazy(() => import("./pages/ProjectUpload"));
 const TenderRules = lazy(() => import("./pages/TenderRules"));
 const ScoreResults = lazy(() => import("./pages/ScoreResults"));
+const CertVerify = lazy(() => import("./pages/CertVerify"));
 const EvidenceWorkbench = lazy(() => import("./pages/EvidenceWorkbench"));
 
 function NotFound() {
@@ -48,6 +49,7 @@ function ProjectShell() {
           <Route path="rules" element={<TenderRules />} />
           {/* 投标人管理已下线（2026-11-13 输入格式重构）：旧书签回工作台 */}
           <Route path="bidders" element={<Navigate to={`/p/${pid}`} replace />} />
+          <Route path="certs" element={<CertVerify />} />
           <Route path="results" element={<ScoreResults />} />
           <Route path="evidence/:sid" element={<EvidenceWorkbench />} />
           <Route path="matrix" element={<LegacyRedirect tab="matrix" />} />

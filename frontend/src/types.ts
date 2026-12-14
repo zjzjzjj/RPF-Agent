@@ -866,3 +866,54 @@ export const MACHINE_STATUS_LABELS: Record<string, string> = {
   unverifiable: "现有材料无法证实",
   execution_failed: "执行失败",
 };
+
+// ---------------------------------------------------------------------------
+// 证书核验（查验线，与评分独立）
+// ---------------------------------------------------------------------------
+export interface CertVerification {
+  id: number;
+  project_id: string;
+  bidder_id: number;
+  cert_name: string;
+  cert_normalized: string;
+  family: string;
+  cert_number: string;
+  valid_until: string | null;
+  source_pages: Record<string, unknown> | null;
+  stale: boolean;
+  provider: string | null;
+  status: "pending" | "verified_valid" | "verified_invalid" | "unknown" | "not_supported";
+  mismatch_kind: string | null;
+  platform_status: string | null;
+  holder_name: string | null;
+  platform_valid_until: string | null;
+  screenshot_path: string | null;
+  note: string | null;
+  operator: string | null;
+  queried_at: string | null;
+  quick_links: { name: string; url: string }[];
+}
+
+export interface CertSummaryItem {
+  bidder_id: number;
+  name: string;
+  total: number;
+  pending: number;
+  valid: number;
+  invalid: number;
+  unknown: number;
+  not_supported: number;
+  stale: number;
+}
+
+export interface CertRefreshOut {
+  bidder_id: number;
+  rows: CertVerification[];
+}
+
+export interface CertManualVerifyOut {
+  id: number;
+  status: string;
+  mismatch_kind: string | null;
+  corrected: boolean;
+}

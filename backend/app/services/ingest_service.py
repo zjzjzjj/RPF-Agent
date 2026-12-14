@@ -246,6 +246,17 @@ def parse_document(ctx: JobContext, payload: dict) -> dict:
         classify_job = schedule_classify(document_id, project_id=project_id)
         if classify_job:
             result["classify_job_id"] = classify_job
+        # 查验线挂钩（2026-12-14）：解析成功后自动重建证书核验清单（纯正则+DB，
+        # 无 LLM 无网络）。失败绝不影响解析——try/except 只记日志。
+        try:
+            from app.services.cert_verify_service import refresh_cert_list_for_document
+
+            refresh_cert_list_for_document(document_id)
+        except Exception:  # noqa: BLE001
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "证书核验清单自动生成失败（document_id=%s），不影响解析", document_id)
     return result
 
 

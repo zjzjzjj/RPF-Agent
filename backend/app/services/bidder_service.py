@@ -8,7 +8,7 @@ from pathlib import Path
 
 from sqlalchemy import delete, func, select
 
-from app.db.models import Bidder, BidderDocument, Document, EvidenceCitation, ReviewRecord, ScoreRecord
+from app.db.models import Bidder, BidderDocument, CertificateVerification, Document, EvidenceCitation, ReviewRecord, ScoreRecord
 from app.db.session import session_scope
 from app.engine.facts import extract_bid_facts
 from app.errors import Conflict, NotFound, ValidationFailed
@@ -411,6 +411,14 @@ def delete_bidder(bidder_id: int, actor: str) -> dict:
         counts["bidder_documents"] = int(
             s.execute(
                 delete(BidderDocument).where(BidderDocument.bidder_id == bidder_id)
+            ).rowcount
+            or 0
+        )
+        # 证书核验记录（查验线独立表，无外键；随投标人清理防悬挂）
+        counts["certificate_verifications"] = int(
+            s.execute(
+                delete(CertificateVerification)
+                .where(CertificateVerification.bidder_id == bidder_id)
             ).rowcount
             or 0
         )

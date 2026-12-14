@@ -23,6 +23,7 @@ import {
   FolderOpenOutlined,
   HomeOutlined,
   MenuOutlined,
+  SafetyCertificateOutlined,
   SettingOutlined,
   TrophyOutlined,
   UserOutlined,
@@ -35,6 +36,7 @@ const NAVIGATION = [
   { path: "", label: "项目工作台", icon: <HomeOutlined /> },
   { path: "/upload", label: "上传文件", icon: <CloudUploadOutlined /> },
   { path: "/rules", label: "规则库管理", icon: <FileTextOutlined /> },
+  { path: "/certs", label: "证书核验", icon: <SafetyCertificateOutlined /> },
   { path: "/results", label: "评分结果", icon: <TrophyOutlined /> },
 ];
 

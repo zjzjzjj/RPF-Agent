@@ -4,6 +4,10 @@ import { api, uploadWithProgress } from "../api/client";
 import { pickDefaultRun } from "../utils/runs";
 import type {
   Bidder,
+  CertManualVerifyOut,
+  CertRefreshOut,
+  CertSummaryItem,
+  CertVerification,
   Citation,
   Coverage,
   DocumentOut,
@@ -377,6 +381,62 @@ export function useMergeRecords(packageId: number | null) {
 export function useInvalidate() {
   const qc = useQueryClient();
   return (keys: string[]) => keys.forEach((k) => qc.invalidateQueries({ queryKey: [k] }));
+}
+
+
+// ---------------------------------------------------------------------------
+// 证书核验（查验线，与评分独立）
+// ---------------------------------------------------------------------------
+export function useCertSummary(pid: string) {
+  return useQuery({
+    queryKey: ["certSummary", pid],
+    queryFn: () => api.get<CertSummaryItem[]>(`/projects/${pid}/certs/summary`),
+    enabled: !!pid,
+  });
+}
+
+export function useCertList(bidderId: number | null) {
+  return useQuery({
+    queryKey: ["certList", bidderId],
+    queryFn: () => api.get<CertVerification[]>(`/bidders/${bidderId}/certs`),
+    enabled: bidderId != null,
+  });
+}
+
+export function useCertRefresh() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (bidderId: number) =>
+      api.post<CertRefreshOut>(`/bidders/${bidderId}/certs/refresh`),
+    onSuccess: (out) => {
+      qc.invalidateQueries({ queryKey: ["certList", out.bidder_id] });
+      qc.invalidateQueries({ queryKey: ["certSummary"] });
+    },
+  });
+}
+
+export function useCertVerifyJob() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (bidderId: number) =>
+      api.post<{ job_id: number }>(`/bidders/${bidderId}/certs/verify`),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["certList"] });
+      qc.invalidateQueries({ queryKey: ["certSummary"] });
+    },
+  });
+}
+
+export function useManualVerify() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ vid, form }: { vid: number; form: FormData }) =>
+      api.upload<CertManualVerifyOut>(`/certs/${vid}/manual`, form),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["certList"] });
+      qc.invalidateQueries({ queryKey: ["certSummary"] });
+    },
+  });
 }
 
 export { useMutation, useQueryClient };

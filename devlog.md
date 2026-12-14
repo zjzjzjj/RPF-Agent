@@ -13,7 +13,7 @@
 | 项 | 状态 |
 |---|---|
 | 主分支 | `main`（2026-12-04 项目包 RAR 导入 **已提交并部署 18200**；此前 2026-12-02 测试8 run233 跨单位误否决修复批次） |
-| 测试基线 | **2248 passed**（2026-12-10 实测 8 分 39 秒全量含 RAR；2026-12-09 实测 2207（`--deselect tests/test_rar_intake.py` 排除 11 项 RAR 环境债）；2026-12-04 时为 2045） |
+| 测试基线 | **2273 passed**（2026-12-14 证书核验批次实测 8 分 36 秒；2026-12-10 实测 8 分 39 秒全量含 RAR；2026-12-09 实测 2207（`--deselect tests/test_rar_intake.py` 排除 11 项 RAR 环境债）；2026-12-04 时为 2045） |
 | 数据库 | SQLite + SQLAlchemy 2.0，**24 张表**（2026-11-10 实测 `models.py` `__tablename__` 计数），create_all 自动建表 |
 | 部署 | 服务器 Docker 容器 `rpf-agent`（0.0.0.0:18200，`--restart unless-stopped`） |
 | LLM | 云端硅基流动 `deepseek-ai/DeepSeek-V4.1-Flash`（本地 Qwen3-8B 已于 10-21 下线停容器） |
@@ -575,6 +575,16 @@
 测试7（PRJ-20261210-UJ49）run11 评分全落库但收口报「自动评审尚有 1 项未完成」→ `ValidationFailed` → run 置 failed（failure_policy=continue 下分数已可导出，89/90）。未完成格 = sr 1994（c8「公章、签字及授权委托书」判定格）：确定性检查得出 **concern**（「授权委托书」未识别到日期→存疑转人工），`_valid_cell` 状态白名单只认 lightweight/fallback/auto_finalized/visual/evidence 路径的 concern（run222 修复时只放行了视觉/证据），**deterministic 路径的存疑被判未完成**。这是 run123 批次「判定格读不全改判存疑，不判通过」（用户拍板 2026-12-09）与收口闸门的**联动缺口**：产出了存疑结论，闸门不认它。
 
 修复（`a780efc`）：concern 是三态结论（通过/否决/存疑）之一，**与产出路径无关，判定格一律计完成**；`not_deeply_reviewed`（未深审非结论）维持原条件；无 reasoning 的存疑仍不计完成（防幻觉闸门不变）。`test_run222_concern_completion` 的旧口径用例（"deterministic concern 永不完成"）随拍板更新并补防幻觉用例，全量 **2248 passed**。教训：**改结论口径（判定格产存疑）时必须同步收口完成判定（_valid_cell 白名单）**——否则结论落了库、运行收不了口。
+
+### 2.35 证书核验模块（查验线 P0+P1，2026-12-14）
+
+用户需求：「认证认可业务信息统一验证查询」——自动输入证书编号查验、抓取结果，与评分**并行、完全独立**。参考页（dkcnas 认E云软文）调研 + 平台实测 + 机构探活三路结论：认E云 cx.cnca.cn 证书查询强制极验（`dataInterface/getCertByNo` 需 key 拿不到）、第三方 API 用户不开（太贵）、**可用路径=发证机构自有查询页**（2026 年 28 号公告法定渠道）。五家机构探活（2026-12-14）：**联合智业 A 级**（纯 GET `zscx.lianhezhiye.cn/QueryCertification.aspx?CertifcationNo=`，无验证码）、兴原 B（瑞数 JS 盾）、万泰/华亿/CQC C（登录墙/字符验证码/滑块）——后四家只出「一键查询链接」转人工，**永不打码**。
+
+架构（与评分链零耦合，硬约束验收=engine/与两个评分服务 git diff 为空）：新表 `certificate_verifications`（两段式字段：抽取段 refresh 可写/核验段人工与 Provider 写，不建外键、刷新不删行只置 stale）→ `services/cert_verify_service.py`（清单构建复用 `material_inventory._certs_from_pages`/`maturity_certificate_details`/`certificate_numbers`——**按私有名引用不改 engine/**；编号绑定只认唯一编号，≥2 不猜空串待补录；family 路由 cmmi→not_supported 不发请求防假阴性）→ `api/cert_verify.py` 5+1 端点 → 前端新导航「证书核验」（CertVerify 页 + 回填 Modal + 一键查询链接列）。**解析挂钩**（ingest_service bid 分支收尾）try/except 调 build_cert_list，失败只记日志不影响解析。P1：`cert_verify/outguard.py`（出网白名单 `BID_EVAL_CERT_VERIFY_HOSTS` **默认空=自动查询关**、限速 5s、磁盘缓存、连败 3 熔断 10min，paddle_client 模式）+ `providers/`（base 协议三态 + uicc 适配器）+ job `verify_certificates`（逐本 advance 可取消，人工回填优先不让自动覆盖）。三态语义沿用「机器看不见≠不符合」：查无此证=verified_invalid/number_not_found（平台明确），形态认不出=unknown/parse_error 不猜；**出网闸未放行保持 pending**（没查≠查过没查到，`test_verify_job_outbound_gate_keeps_pending` 锁死）。人工回填服务端 mismatch 强制优先（查无/单位不符/过期/状态异常→强制 invalid+corrected，valid/invalid 必附截图≤5MB）。测试 2264→**2273 passed**（test_cert_verify.py 新增 25 例）。
+
+**踩坑**：①模块级熔断状态跨测试残留（上个用例把 example.com 熔断→下个用例直接 circuit_open），照 `paddle_client.reset_probe_cache` 先例加 `outguard.reset_state()`；②强制修正后的终态是 verified_invalid，截图证据口径要同步适用（首版测试漏了截图被 422 是实现对、测试错）；③联合智业命中形态无真实样本（探活只拿到「没有找到」文案），适配器保守解析：编号+状态词齐备才定结论，否则 parse_error 降 unknown——拿到真实联合智业证书后需补一次命中实测。
+
+**遗留**：兴原（B 级瑞数盾）headless 可行性未评估；万泰/华亿/CQC 若用户日后授权打码/滑块方案可升 A；核验结果进评分（P2）**明确不做**——用户拍板「与评分完全独立，不要有任何联系，之后有相应需求再说」。
 
 ## 三、技术债登记（当前已知欠账）
 

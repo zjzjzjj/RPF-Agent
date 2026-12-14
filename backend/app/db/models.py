@@ -672,3 +672,57 @@ class ExecutionSchemaVersion(Base):
 
     version: Mapped[int] = mapped_column(Integer, primary_key=True)
     applied_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class CertificateVerification(Base):
+    """证书核验记录（与评分链完全独立的查验线，2026-12-14）。
+
+    两段式字段：抽取段（build_cert_list 刷新可写）与核验段（人工回填/自动
+    Provider 写入，刷新不碰）。刷新不删行只置 stale，历史核验可追溯。
+    刻意不建外键——本表删除/清空不得影响评分与投标人删除流程。
+    """
+
+    __tablename__ = "certificate_verifications"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[str] = mapped_column(String(64), index=True)
+    bidder_id: Mapped[int] = mapped_column(Integer, index=True)
+    # —— 抽取段（refresh 更新）——
+    cert_name: Mapped[str] = mapped_column(String(255))
+    cert_normalized: Mapped[str] = mapped_column(String(128), default="")
+    family: Mapped[str] = mapped_column(String(16), default="other")
+    # iso|cma|ccc|cnas|cmmi|other（family 路由，cmmi 等认E云不覆盖）
+    cert_number: Mapped[str] = mapped_column(String(64), default="")
+    # 编号缺失用空串占位参与唯一键；补录撞键时合并
+    valid_until: Mapped[str | None] = mapped_column(String(32))
+    source_pages_json: Mapped[dict | None] = mapped_column(JSON)
+    stale: Mapped[bool] = mapped_column(Boolean, default=False)
+    # —— 核验段（回填/Provider 写入，refresh 不碰）——
+    provider: Mapped[str | None] = mapped_column(String(64))
+    # manual|auto:<机构slug>
+    status: Mapped[str] = mapped_column(String(24), default="pending")
+    # pending|verified_valid|verified_invalid|unknown|not_supported
+    mismatch_kind: Mapped[str | None] = mapped_column(String(32))
+    # number_not_found|status_abnormal|holder_mismatch|expired
+    platform_status: Mapped[str | None] = mapped_column(String(64))
+    holder_name: Mapped[str | None] = mapped_column(String(255))
+    platform_valid_until: Mapped[str | None] = mapped_column(String(32))
+    provider_result_json: Mapped[dict | None] = mapped_column(JSON)
+    screenshot_path: Mapped[str | None] = mapped_column(String(512))
+    note: Mapped[str | None] = mapped_column(Text)
+    operator: Mapped[str | None] = mapped_column(String(128))
+    queried_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("bidder_id", "cert_normalized", "cert_number",
+                         name="uq_cert_verify_key"),
+        CheckConstraint(
+            "status IN ('pending','verified_valid','verified_invalid','unknown','not_supported')",
+            name="cert_status_valid"),
+        CheckConstraint(
+            "mismatch_kind IS NULL OR mismatch_kind IN ('number_not_found',"
+            "'status_abnormal','holder_mismatch','expired')",
+            name="cert_mismatch_valid"),
+    )

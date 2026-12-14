@@ -1,0 +1,571 @@
+"""证书核验服务（查验线）。
+
+与评分链完全独立：本模块只读 document_pages、只写 certificate_verifications
+与审计日志；不 import engine 的计分路径、不被评分链 import。P0=清单构建 +
+人工回填；P1=机构查询 Provider + verify_certificates job（见 app/cert_verify/）。
+
+三态语义沿用仓库口径：verified_valid / verified_invalid / unknown（查不到≠
+不符合，「机器看不见≠不符合」）；not_supported 仅表示认E云/机构页不覆盖该
+证书族，人工回填永远可覆盖。
+"""
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import delete, select
+
+from app import config
+from app.db.models import Bidder, CertificateVerification, Document, DocumentPage, utcnow
+from app.db.session import session_scope
+from app.engine.material_inventory import (
+    _certs_from_pages,  # noqa: PLC2701 —— 刻意不改 engine/（评分链 diff=0），按原名引用
+    certificate_numbers,
+    maturity_certificate_details,
+)
+from app.engine.objective import normalize_cert
+from app.errors import NotFound, ValidationFailed
+from app.jobs.handlers import register as job_register
+from app.services import audit_service
+
+logger = logging.getLogger(__name__)
+
+# family 路由（认E云/机构页覆盖口径；cmmi 属工信部体系不在 CNCA 平台）
+_FAMILY_PREFIX = (
+    ("CMMI", "cmmi"),
+    ("CSMM", "cmmi"),
+    ("CMA", "cma"),
+    ("CCC", "ccc"),
+    ("CNAS", "cnas"),
+)
+
+SCREENSHOT_EXTS = (".png", ".jpg", ".jpeg")
+SCREENSHOT_MAX_BYTES = 5 * 1024 * 1024
+
+
+def route_family(normalized: str) -> str:
+    """归一键 → 证书族。iso 包含 ISO*/GB*（管理体系）；其余按前缀表。"""
+    key = str(normalized or "").upper()
+    if not key:
+        return "other"
+    for prefix, family in _FAMILY_PREFIX:
+        if key.startswith(prefix):
+            return family
+    if key.startswith("ISO") or key.startswith("GB"):
+        return "iso"
+    return "other"
+
+
+# ---------------------------------------------------------------------------
+# 清单构建（P0）
+# ---------------------------------------------------------------------------
+def _load_bidder_pages(bidder_id: int) -> list[dict]:
+    """轻量读取投标人全部已解析页面（纯 DB，不打开 PDF、不调 LLM）。"""
+    with session_scope() as s:
+        bidder = s.get(Bidder, bidder_id)
+        if bidder is None:
+            raise NotFound("投标人不存在")
+        docs = s.execute(
+            select(Document).where(Document.bidder_id == bidder_id).order_by(Document.id)
+        ).scalars().all()
+        pages: list[dict] = []
+        for doc in docs:
+            if doc.parse_status not in ("parsed", "degraded", "ocr_required"):
+                continue
+            rows = s.execute(
+                select(DocumentPage)
+                .where(DocumentPage.document_id == doc.id)
+                .order_by(DocumentPage.page_no)
+            ).scalars().all()
+            for p in rows:
+                pages.append({
+                    "document_id": doc.id,
+                    "page_no": p.page_no,
+                    "text": p.text or "",
+                    "source": p.source or "text",
+                })
+        return pages
+
+
+def _bind_cert_number(record_pages: list[int], page_numbers: dict[int, set[str]]) -> str:
+    """编号绑定：证书命中页内恰有 1 个编号 → 绑定；0 个或 ≥2 个 → 不猜（空串待补录）。"""
+    numbers: set[str] = set()
+    for pg in record_pages:
+        numbers |= page_numbers.get(int(pg), set())
+    return numbers.pop() if len(numbers) == 1 else ""
+
+
+@dataclass
+class _CertRow:
+    cert_name: str
+    cert_normalized: str
+    family: str
+    cert_number: str
+    valid_until: str | None
+    source_pages: dict
+
+
+def _extract_rows(pages: list[dict]) -> list[_CertRow]:
+    """从页文本抽取证书行：证书页扫描 + CMMI 成熟度明细 + 平台查询页编号。"""
+    page_text: dict[int, str] = {int(p["page_no"]): str(p.get("text") or "") for p in pages}
+    page_numbers: dict[int, set[str]] = {
+        no: certificate_numbers(text) for no, text in page_text.items()
+    }
+    rows: list[_CertRow] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(name: str, normalized: str, number: str, valid_until: str | None,
+            source: dict) -> None:
+        key = (normalized or name, number)
+        if key in seen:
+            return
+        seen.add(key)
+        rows.append(_CertRow(
+            cert_name=name,
+            cert_normalized=normalized or re.sub(r"\s+", "", name)[:128],
+            family=route_family(normalized or name),
+            cert_number=number,
+            valid_until=valid_until,
+            source_pages=source,
+        ))
+
+    for rec in _certs_from_pages(pages):
+        doc_id = rec.document_id
+        if doc_id is None and rec.pages:
+            for p in pages:
+                if int(p.get("page_no") or 0) == rec.pages[0]:
+                    doc_id = p.get("document_id")
+                    break
+        number = _bind_cert_number(rec.pages, page_numbers)
+        add(rec.name, rec.normalized, number, rec.valid_until,
+            {"document_id": doc_id, "pages": list(rec.pages), "level": rec.level,
+             "valid_from": rec.valid_from, "cert_number_bound": bool(number)})
+
+    for mat in maturity_certificate_details(pages):
+        name = str(mat.get("name") or "CMMI")
+        normalized = normalize_cert(name) or "CMMI"
+        appraisal_id = mat.get("appraisal_id")
+        add(name, normalized, str(appraisal_id) if appraisal_id else "",
+            mat.get("valid_until"),
+            {"document_id": mat.get("document_id"), "pages": [mat.get("page_no")],
+             "level": mat.get("cert_level"), "valid_from": mat.get("valid_from"),
+             "appraisal_id": appraisal_id,
+             "appraisal_is_lookup": bool(mat.get("appraisal_is_lookup")),
+             "cert_number_bound": bool(appraisal_id)})
+    return rows
+
+
+def build_cert_list(bidder_id: int) -> list[CertificateVerification]:
+    """重建投标人证书清单（幂等 upsert，刷新不碰核验段、不删行只置 stale）。
+
+    预算 <2s/家：纯正则扫描 + SQLite 读写，无 PDF 打开、无 LLM、无网络。
+    """
+    pages = _load_bidder_pages(bidder_id)
+    rows = _extract_rows(pages)
+    project_id: str | None = None
+    with session_scope() as s:
+        bidder = s.get(Bidder, bidder_id)
+        if bidder is None:
+            raise NotFound("投标人不存在")
+        project_id = bidder.project_id
+        seen_keys: set[tuple[str, str]] = set()
+        for row in rows:
+            key = (row.cert_normalized, row.cert_number)
+            seen_keys.add(key)
+            existing = s.execute(
+                select(CertificateVerification).where(
+                    CertificateVerification.bidder_id == bidder_id,
+                    CertificateVerification.cert_normalized == row.cert_normalized,
+                    CertificateVerification.cert_number == row.cert_number,
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                s.add(CertificateVerification(
+                    project_id=project_id,
+                    bidder_id=bidder_id,
+                    cert_name=row.cert_name,
+                    cert_normalized=row.cert_normalized,
+                    family=row.family,
+                    cert_number=row.cert_number,
+                    valid_until=row.valid_until,
+                    source_pages_json=row.source_pages,
+                    stale=False,
+                    status="not_supported" if row.family == "cmmi" else "pending",
+                ))
+            else:
+                # 抽取段刷新；核验段原样保留
+                existing.cert_name = row.cert_name
+                existing.family = row.family
+                existing.valid_until = row.valid_until
+                existing.source_pages_json = row.source_pages
+                existing.stale = False
+        # 清单里消失的旧行：置 stale 不删（历史核验可追溯）
+        olds = s.execute(
+            select(CertificateVerification).where(
+                CertificateVerification.bidder_id == bidder_id,
+                CertificateVerification.stale.is_(False),
+            )
+        ).scalars().all()
+        for old in olds:
+            if (old.cert_normalized, old.cert_number) not in seen_keys:
+                old.stale = True
+        rows_out = s.execute(
+            select(CertificateVerification)
+            .where(CertificateVerification.bidder_id == bidder_id)
+            .order_by(CertificateVerification.id)
+        ).scalars().all()
+        out = []
+        for r in rows_out:
+            s.expunge(r)
+            out.append(r)
+    return out
+
+
+def refresh_cert_list_for_document(document_id: int) -> None:
+    """解析完成钩子入口：按文档反查投标人后重建清单（仅供 ingest_service 调用，
+    调用方负责 try/except——失败绝不影响解析）。"""
+    with session_scope() as s:
+        doc = s.get(Document, document_id)
+        if doc is None or doc.bidder_id is None:
+            return
+        bidder_id = doc.bidder_id
+    build_cert_list(bidder_id)
+
+
+# ---------------------------------------------------------------------------
+# 查询（API 层）
+# ---------------------------------------------------------------------------
+def list_for_bidder(bidder_id: int) -> list[CertificateVerification]:
+    with session_scope() as s:
+        bidder = s.get(Bidder, bidder_id)
+        if bidder is None:
+            raise NotFound("投标人不存在")
+        rows = s.execute(
+            select(CertificateVerification)
+            .where(CertificateVerification.bidder_id == bidder_id)
+            .order_by(CertificateVerification.id)
+        ).scalars().all()
+        out = []
+        for r in rows:
+            s.expunge(r)
+            out.append(r)
+        return out
+
+
+def summary_for_project(project_id: str) -> list[dict]:
+    with session_scope() as s:
+        bidders = s.execute(
+            select(Bidder).where(Bidder.project_id == project_id).order_by(Bidder.id)
+        ).scalars().all()
+        out = []
+        for b in bidders:
+            rows = s.execute(
+                select(CertificateVerification)
+                .where(CertificateVerification.bidder_id == b.id)
+            ).scalars().all()
+            stats = {"total": 0, "pending": 0, "valid": 0, "invalid": 0,
+                     "unknown": 0, "not_supported": 0, "stale": 0}
+            for r in rows:
+                if r.stale:
+                    stats["stale"] += 1
+                stats["total"] += 1
+                if r.status == "verified_valid":
+                    stats["valid"] += 1
+                elif r.status == "verified_invalid":
+                    stats["invalid"] += 1
+                elif r.status == "unknown":
+                    stats["unknown"] += 1
+                elif r.status == "not_supported":
+                    stats["not_supported"] += 1
+                else:
+                    stats["pending"] += 1
+            out.append({"bidder_id": b.id, "name": b.name, **stats})
+        return out
+
+
+def get_verification(vid: int) -> CertificateVerification:
+    with session_scope() as s:
+        row = s.get(CertificateVerification, vid)
+        if row is None:
+            raise NotFound("核验记录不存在")
+        s.expunge(row)
+        return row
+
+
+# ---------------------------------------------------------------------------
+# 人工回填（P0 核验语义）
+# ---------------------------------------------------------------------------
+def _holder_matches(platform_holder: str | None, bidder_name: str) -> bool:
+    """持证单位归一比对：去空白/标点/常见组织后缀后仍不互含 → 不符。"""
+    def norm(value: str) -> str:
+        t = re.sub(r"[\s（）()。，、．.·•\-—_]+", "", str(value or ""))
+        for suffix in ("股份有限公司", "有限责任公司", "有限公司", "集团", "公司"):
+            t = t.replace(suffix, "")
+        return t
+
+    a, b = norm(platform_holder), norm(bidder_name)
+    if not a or not b:
+        return True  # 没填就无法比对，不算不符（不猜）
+    return a in b or b in a
+
+
+def _compute_mismatch(platform_status: str | None, holder_name: str | None,
+                      platform_valid_until: str | None, bidder_name: str) -> str | None:
+    """服务端强制判定（优先级取首个命中），只产生 invalid，其余返回 None。"""
+    status_text = str(platform_status or "")
+    if re.search(r"查无|不存在|无记录|未查到", status_text):
+        return "number_not_found"
+    if re.search(r"暂停|撤销|注销|过期|失效|暂停使用", status_text):
+        return "status_abnormal"
+    if holder_name is not None and not _holder_matches(holder_name, bidder_name):
+        return "holder_mismatch"
+    if platform_valid_until:
+        try:
+            if date.fromisoformat(str(platform_valid_until)[:10]) < date.today():
+                return "expired"
+        except ValueError:
+            pass
+    return None
+
+
+def manual_verify(
+    vid: int,
+    *,
+    status: str,
+    note: str,
+    operator: str,
+    platform_status: str | None = None,
+    holder_name: str | None = None,
+    platform_valid_until: str | None = None,
+    screenshot: tuple[str, bytes] | None = None,
+) -> dict:
+    """人工回填。服务端 mismatch 强制优先于人工选择（冲突时 corrected=True）。"""
+    if status not in ("verified_valid", "verified_invalid", "unknown"):
+        raise ValidationFailed("status 必须是 verified_valid / verified_invalid / unknown")
+    if not (note or "").strip():
+        raise ValidationFailed("理由必填")
+
+    with session_scope() as s:
+        row = s.get(CertificateVerification, vid)
+        if row is None:
+            raise NotFound("核验记录不存在")
+        bidder = s.get(Bidder, row.bidder_id)
+        bidder_name = bidder.name if bidder else ""
+
+        forced = _compute_mismatch(platform_status, holder_name,
+                                   platform_valid_until, bidder_name)
+        corrected = False
+        if forced is not None:
+            if status != "verified_invalid":
+                corrected = True
+            status = "verified_invalid"
+
+        # 有效/无效结论必须留查询截图（对应招标文件「无查询截图不予计分」的证据要求）
+        if status in ("verified_valid", "verified_invalid") and screenshot is None:
+            raise ValidationFailed(f"{status} 必须附查询截图")
+
+        screenshot_path: str | None = None
+        if screenshot is not None:
+            orig_name, content = screenshot
+            ext = Path(orig_name or "").suffix.lower()
+            if ext not in SCREENSHOT_EXTS:
+                raise ValidationFailed("截图仅支持 png/jpg/jpeg")
+            if len(content) > SCREENSHOT_MAX_BYTES:
+                raise ValidationFailed("截图不能超过 5MB")
+            if not content:
+                raise ValidationFailed("截图内容为空")
+            target_dir = config.upload_dir() / "cert_verify" / str(vid)
+            target_dir.mkdir(parents=True, exist_ok=True)
+            target = target_dir / f"screenshot{ext}"
+            target.write_bytes(content)
+            screenshot_path = str(target.relative_to(config.upload_dir()))
+
+        row.provider = "manual"
+        row.status = status
+        row.mismatch_kind = forced
+        row.platform_status = (platform_status or None)
+        row.holder_name = (holder_name or None)
+        row.platform_valid_until = (platform_valid_until or None)
+        row.screenshot_path = screenshot_path
+        row.note = note.strip()
+        row.operator = operator
+        row.queried_at = utcnow()
+        history = []
+        if isinstance(row.provider_result_json, dict):
+            history = list(row.provider_result_json.get("history") or [])
+        history.append({
+            "provider": "manual", "status": status, "mismatch_kind": forced,
+            "platform_status": platform_status, "holder_name": holder_name,
+            "platform_valid_until": platform_valid_until,
+            "note": note.strip(), "operator": operator, "corrected": corrected,
+        })
+        row.provider_result_json = {"history": history}
+        project_id = row.project_id
+
+    audit_service.log(project_id, operator, "cert.verify_manual",
+                      "cert_verification", str(vid),
+                      {"status": status, "mismatch_kind": forced,
+                       "platform_status": platform_status, "corrected": corrected})
+    return {"id": vid, "status": status, "mismatch_kind": forced,
+            "corrected": corrected}
+
+
+def replace_screenshot(vid: int) -> Path:
+    """返回截图绝对路径（API 层做 FileResponse）。"""
+    row = get_verification(vid)
+    if not row.screenshot_path:
+        raise NotFound("该记录无截图")
+    path = config.upload_dir() / row.screenshot_path
+    if not path.exists():
+        raise NotFound("截图文件缺失")
+    return path
+
+
+def enabled() -> bool:
+    return config.cert_verify_enabled()
+
+
+def remove_all_for_bidder(bidder_id: int) -> None:
+    """项目/投标人删除钩子用（防止残留悬挂行）；不抛错。"""
+    try:
+        with session_scope() as s:
+            s.execute(delete(CertificateVerification)
+                      .where(CertificateVerification.bidder_id == bidder_id))
+    except Exception:  # noqa: BLE001 —— 清理失败不阻断删除流程
+        logger.warning("cert_verify cleanup failed for bidder %s", bidder_id)
+
+
+# ---------------------------------------------------------------------------
+# P1 自动查验 job（机构查询 Provider；与评分并行，永不阻塞评分）
+# ---------------------------------------------------------------------------
+def _resolve_provider(row: "CertificateVerification") -> Any:
+    """按 family + 编号挑可用 Provider；不支持/无编号返回 None（转人工）。"""
+    if not row.cert_number:
+        return None
+    if row.family not in ("iso", "cma", "ccc", "cnas"):
+        return None  # cmmi/other 认E云与机构页不覆盖，防假阴性
+    from app.cert_verify import providers as provider_reg
+
+    req = _request_for(row)
+    for p in provider_reg.all_providers():
+        try:
+            if p.supported(req):
+                return p
+        except Exception:  # noqa: BLE001 —— Provider 内部错误不影响路由
+            continue
+    return None
+
+
+def _request_for(row: "CertificateVerification") -> Any:
+    from app.cert_verify.providers.base import CertVerifyRequest
+
+    return CertVerifyRequest(
+        cert_name=row.cert_name,
+        cert_number=row.cert_number,
+        holder_name=row.holder_name or "",
+        normalized=row.cert_normalized,
+        family=row.family,
+    )
+
+
+def auto_verify_row(row_id: int) -> dict | None:
+    """自动核验单条记录（job 逐本调用）。查不到/失败→unknown 或保持 pending，
+    一律留 provider_result 审计。返回变更 dict 或 None（未触碰）。"""
+    from app.cert_verify.providers.base import CertVerifyResult
+
+    with session_scope() as s:
+        row = s.get(CertificateVerification, row_id)
+        if row is None:
+            return None
+        provider = _resolve_provider(row)
+        if provider is None:
+            return None  # 转人工栏，状态保持 pending
+        req = _request_for(row)
+
+    result: CertVerifyResult | None = None
+    try:
+        result = provider.verify(req)
+    except Exception as exc:  # noqa: BLE001 —— Provider 绝不打断 job
+        result = CertVerifyResult(status="unknown", error_kind="provider_error",
+                                  raw=str(exc)[:500])
+
+    with session_scope() as s:
+        row = s.get(CertificateVerification, row_id)
+        if row is None:
+            return None
+        provider_tag = f"auto:{provider.slug}"
+        # 人工回填优先：已有人工核验结果的行不让自动查询覆盖
+        if row.provider == "manual" and row.status not in ("pending",):
+            return None
+        # 出网前置被拦（白名单未配/熔断）= 查询未执行：保持 pending 转人工栏，
+        # 不落 unknown——「没查」不等于「查过没查到」，状态机不允许混同。
+        if result.error_kind in ("host_not_allowed", "circuit_open"):
+            history = []
+            if isinstance(row.provider_result_json, dict):
+                history = list(row.provider_result_json.get("history") or [])
+            history.append({"provider": provider_tag, "status": "not_attempted",
+                            "error_kind": result.error_kind})
+            row.provider_result_json = {"history": history}
+            return {"id": row.id, "provider": provider_tag, "status": "pending",
+                    "error_kind": result.error_kind}
+        row.provider = provider_tag
+        row.status = result.status
+        row.mismatch_kind = result.mismatch_kind
+        row.platform_status = result.platform_status
+        row.holder_name = result.holder_name or row.holder_name
+        row.platform_valid_until = result.platform_valid_until
+        row.queried_at = utcnow()
+        history = []
+        if isinstance(row.provider_result_json, dict):
+            history = list(row.provider_result_json.get("history") or [])
+        history.append({
+            "provider": provider_tag, "status": result.status,
+            "error_kind": result.error_kind, "mismatch_kind": result.mismatch_kind,
+            "platform_status": result.platform_status, "raw_tail": result.raw[-2000:],
+            "matched_fields": dict(result.matched_fields),
+        })
+        row.provider_result_json = {"history": history}
+        return {"id": row.id, "provider": provider_tag, "status": result.status,
+                "error_kind": result.error_kind}
+
+
+@job_register("verify_certificates")
+def verify_certificates_job(ctx: Any, payload: dict) -> dict:
+    """批量自动核验：逐本 advance、可取消、单本失败不打断（隔离降级）。
+
+    payload: {"bidder_id": int} 或 {"project_id": str}（全项目逐家）
+    """
+    bidder_id = payload.get("bidder_id")
+    project_id = payload.get("project_id")
+    if bidder_id is None and project_id is None:
+        raise ValueError("verify_certificates 需要 bidder_id 或 project_id")
+
+    with session_scope() as s:
+        q = select(CertificateVerification).where(
+            CertificateVerification.status == "pending",
+            CertificateVerification.stale.is_(False),
+        )
+        if bidder_id is not None:
+            q = q.where(CertificateVerification.bidder_id == int(bidder_id))
+        if project_id is not None:
+            q = q.where(CertificateVerification.project_id == str(project_id))
+        row_ids = [r.id for r in s.execute(q.order_by(CertificateVerification.id)).scalars()]
+
+    ctx.start(total=max(len(row_ids), 1), message=f"自动核验 {len(row_ids)} 本证书")
+    done = {"verified": 0, "skipped": 0, "unknown": 0}
+    for rid in row_ids:
+        ctx.advance(message=f"核验 #{rid}")
+        change = auto_verify_row(rid)
+        if change is None:
+            done["skipped"] += 1
+        elif change["status"] in ("verified_valid", "verified_invalid"):
+            done["verified"] += 1
+        elif change["status"] == "pending":
+            done["skipped"] += 1  # 出网闸未放行，保持待核验转人工
+        else:
+            done["unknown"] += 1
+    return {"total": len(row_ids), **done}

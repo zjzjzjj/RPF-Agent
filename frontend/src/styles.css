@@ -1285,3 +1285,12 @@ a:focus-visible {
     scroll-behavior: auto !important;
   }
 }
+
+/* 证书核验（查验线） */
+.cert-stale-row td {
+  opacity: 0.55;
+}
+.cert-bidder-active {
+  background: #e6f4ff;
+  border-radius: 6px;
+}

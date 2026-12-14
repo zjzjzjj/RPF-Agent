@@ -48,6 +48,7 @@ def _load_all() -> None:
     from app.services import (  # noqa: F401
         bidder_service,
         bundle_import_service,  # (import_bundle)
+        cert_verify_service,  # (verify_certificates)
         ingest_service,  # (parse_document)
         rule_service,
         scoring_service,  # (evaluate)

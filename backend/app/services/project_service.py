@@ -27,6 +27,7 @@ from sqlalchemy import delete, select
 
 from app.db.models import (
     Bidder,
+    CertificateVerification,
     Criterion,
     Document,
     EvidenceCitation,
@@ -79,6 +80,10 @@ def delete_project(project_id: str) -> dict:
             delete(ScoreRecord).where(ScoreRecord.run_id.in_(run_ids))))
         counts["evaluation_runs"] = _count(s.execute(
             delete(EvaluationRun).where(EvaluationRun.project_id == project_id)))
+        # 证书核验记录（查验线独立表，无外键；随项目清理防悬挂）
+        counts["certificate_verifications"] = _count(s.execute(
+            delete(CertificateVerification).where(
+                CertificateVerification.project_id == project_id)))
         if package_ids:
             counts["override_records"] = _count(s.execute(
                 delete(OverrideRecord).where(

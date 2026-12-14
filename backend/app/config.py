@@ -1283,3 +1283,28 @@ JOB_MAX_ATTEMPTS = 3  # 僵尸重领上限；超过则判 failed，不再无限�
 def job_stale_s() -> int:
     """僵尸判定阈值（秒）。大标书解析等长任务可经 BID_EVAL_JOB_STALE_S 放宽。"""
     return max(60, int(os.environ.get("BID_EVAL_JOB_STALE_S", JOB_STALE_S)))
+
+
+# ---------------------------------------------------------------------------
+# 证书核验（查验线，与评分完全独立）
+# ---------------------------------------------------------------------------
+def cert_verify_enabled() -> bool:
+    """核验模块总开关。默认开（P0 纯本地清单+人工回填，无出网风险）。"""
+    return os.environ.get("BID_EVAL_CERT_VERIFY_ENABLED", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+def cert_verify_hosts() -> list[str]:
+    """P1 自动查询出网主机白名单。默认空=自动查询关闭（与
+    local_endpoint_hosts 同精神的合规闸，显式配置机构域名才启用出网）。"""
+    raw = os.environ.get("BID_EVAL_CERT_VERIFY_HOSTS", "")
+    return [h.strip().lower() for h in raw.split(",") if h.strip()]
+
+
+def cert_verify_rate_s() -> float:
+    """自动查询对机构站点的最小请求间隔（秒），限速防封。"""
+    try:
+        return max(2.0, float(os.environ.get("BID_EVAL_CERT_VERIFY_RATE_S", "5")))
+    except ValueError:
+        return 5.0
