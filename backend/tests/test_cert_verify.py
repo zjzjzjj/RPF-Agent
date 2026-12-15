@@ -869,3 +869,77 @@ def test_issuer_number_pairing_and_multi_issuer_guard():
     # 全册只有一家 → 兜底可用
     only_one = {45: pages[45], 47: pages[47]}
     assert _issuer_for([47], only_one, "") == "北京天一正认证中心有限公司"
+
+
+def test_url_number_overrides_ocr_variant():
+    """投标人查询 URL 编号优先（I/1 OCR 错位修正，2026-12-14 致成实证）。"""
+    from app.services.cert_verify_service import _bind_cert_number, _extract_rows
+
+    # 证书页文本：I 被 OCR 成 1；投标人 URL：真编号（I）
+    pages = [
+        {"document_id": 7, "page_no": 43, "text":
+         "信息安全管理体系认证证书 注册号：03501231S20097R0M 兹证明 杭州致成电子科技有限公司"},
+        {"document_id": 7, "page_no": 44, "text":
+         "查询网址： http://cx.cnca.cn/CertECloud/result/skipDetail?rzjgId=CNCA-R-2002-035"
+         "&certNumber=0350123IS20097R0M&showtemp=1"},
+    ]
+    rows = _extract_rows(pages)
+    iso = [r for r in rows if r.cert_normalized == "ISO27001"]
+    assert iso, f"应抽到 ISO27001：{[(r.cert_name, r.cert_normalized) for r in rows]}"
+    # URL 优先（只差 I/1 变体）
+    assert iso[0].cert_number == "0350123IS20097R0M", iso[0].cert_number
+
+    # 无 URL 时按页内唯一编号（直接测绑定）
+    from app.engine.material_inventory import certificate_numbers
+    nums = {1: certificate_numbers("证书编号：ABCDE12345")}
+    assert _bind_cert_number([1], nums, set()) == "ABCDE12345"
+    # URL 变体不同（非 I/1 O/0 关系）→ 不覆盖
+    assert _bind_cert_number([1], nums, {"ZZZZ99999"}) == "ABCDE12345"
+
+
+def test_stale_auto_result_superseded_on_issuer_reroute(app_env):
+    """issuer 变更后旧 auto「查不到」作废回 pending（2026-12-14 致成实证）。"""
+    # 前序用例 register 的 mock provider 是模块级全局 → 先清，防泄漏改写路由
+    from app.cert_verify import providers as _reg
+    _reg._REGISTRY.clear()
+
+    pid = _mk_project("PRJ-CERT-REROUTE")
+    bid = _mk_bidder(pid, "杭州致成电子科技有限公司")
+    _mk_doc(bid, pid, [ISO_PAGE])
+    vid = cvsid = cvs.build_cert_list(bid)[0].id
+
+    # 模拟第一轮：无 issuer 时被 uicc 查过 → unknown
+    with session_scope() as s:
+        from app.db.models import CertificateVerification as CV
+        row = s.get(CV, vid)
+        row.provider = "auto:uicc"
+        row.status = "unknown"
+        row.platform_status = "查无记录"
+        row.source_pages_json = {"issuer": "兴原认证中心有限公司",
+                                 "pages": [1]}
+
+    change = cvs.auto_verify_row(vid)
+    assert change is not None and change["status"] == "pending"
+    row2 = cvs.get_verification(vid)
+    assert row2.status == "pending"
+    assert row2.provider is None
+    assert row2.platform_status is None
+    # 历史留痕
+    hist = (row2.provider_result_json or {}).get("history") or []
+    assert any(h.get("status") == "superseded" for h in hist)
+
+
+def test_quick_links_issuer_priority():
+    """发证机构匹配的链接置顶、认E云兜底沉底（2026-12-14 致成实证）。"""
+    from app.cert_verify.quicklinks import quick_links
+
+    links = quick_links("17421Q21885R1S", issuer="华信创（北京）认证中心有限公司")
+    assert links[0]["name"] == "华信创"
+    assert links[-1]["name"] == "认E云"
+
+    links2 = quick_links("0350123IS20097R0M", issuer="兴原认证中心有限公司")
+    assert links2[0]["name"] == "兴原认证"
+
+    # 无 issuer：认E云仍沉底，其余固定序
+    links3 = quick_links("X1")
+    assert links3[-1]["name"] == "认E云"

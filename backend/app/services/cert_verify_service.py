@@ -91,12 +91,32 @@ def _load_bidder_pages(bidder_id: int) -> list[dict]:
         return pages
 
 
-def _bind_cert_number(record_pages: list[int], page_numbers: dict[int, set[str]]) -> str:
-    """编号绑定：证书命中页内恰有 1 个编号 → 绑定；0 个或 ≥2 个 → 不猜（空串待补录）。"""
+_URL_NO_RE = re.compile(r"certNum\s*ber=\s*([0-9A-Za-z]+)")
+
+
+def _variant_key(no: str) -> str:
+    """编号变体归一：只用于比对（I↔1、O↔0 是 OCR 常见错位）。"""
+    return re.sub(r"[^0-9A-Za-z]", "", str(no or "").upper()).replace("I", "1").replace("O", "0")
+
+
+def _bind_cert_number(record_pages: list[int], page_numbers: dict[int, set[str]],
+                      url_numbers: set[str] | None = None) -> str:
+    """编号绑定：证书命中页内恰有 1 个编号 → 绑定；0 个或 ≥2 个 → 不猜（空串待补录）。
+
+    若投标人自己贴的认E云查询 URL（certNumber=…）里有同变体编号 → **以 URL 为准**：
+    URL 是投标人真查成功过的（配截图为证），证书页文本常有 I/1、O/0 OCR 错位
+    （2026-12-14 致成实证：文本 03501231S20097R0M vs URL 0350123IS20097R0M）。
+    """
     numbers: set[str] = set()
     for pg in record_pages:
         numbers |= page_numbers.get(int(pg), set())
-    return numbers.pop() if len(numbers) == 1 else ""
+    if len(numbers) != 1:
+        return ""
+    bound = numbers.pop()
+    for u in url_numbers or set():
+        if u != bound and _variant_key(u) == _variant_key(bound):
+            return u
+    return bound
 
 
 @dataclass
@@ -122,6 +142,7 @@ _ISSUER_KEYWORDS = (
     (re.compile(r"华亿"), "华亿认证中心有限公司"),
     (re.compile(r"中国质量认证中心|CQC(?![A-Za-z])"), "中国质量认证中心有限公司"),
     (re.compile(r"中标华信"), "中标华信（北京）认证中心有限公司"),
+    (re.compile(r"华信创|hxccc", re.I), "华信创（北京）认证中心有限公司"),
 )
 
 
@@ -188,6 +209,10 @@ def _extract_rows(pages: list[dict]) -> list[_CertRow]:
     page_numbers: dict[int, set[str]] = {
         no: certificate_numbers(text) for no, text in page_text.items()
     }
+    # 投标人自贴的认E云查询 URL 里的编号（真查成功过，OCR 错位修正的权威源）
+    url_numbers: set[str] = set()
+    for text in page_text.values():
+        url_numbers.update(_URL_NO_RE.findall(text))
     rows: list[_CertRow] = []
     seen: set[tuple[str, str]] = set()
 
@@ -213,7 +238,7 @@ def _extract_rows(pages: list[dict]) -> list[_CertRow]:
                 if int(p.get("page_no") or 0) == rec.pages[0]:
                     doc_id = p.get("document_id")
                     break
-        number = _bind_cert_number(rec.pages, page_numbers)
+        number = _bind_cert_number(rec.pages, page_numbers, url_numbers)
         add(rec.name, rec.normalized, number, rec.valid_until,
             {"document_id": doc_id, "pages": list(rec.pages), "level": rec.level,
              "valid_from": rec.valid_from, "cert_number_bound": bool(number),
@@ -568,6 +593,25 @@ def auto_verify_row(row_id: int) -> dict | None:
         holder_name = bidder.name if bidder else ""
         provider = _resolve_provider(row, holder_name)
         if provider is None:
+            # 当前 issuer 知识下无 Provider 愿查：若挂着 issuer 变更前误路由产生的
+            # 旧 auto「查不到」结论 → 作废回 pending（转人工），界面不残留错误结论
+            # （2026-12-14 致成实证：第一轮无 issuer 被拿去联合智业查→unknown，
+            #  现已识别为兴原/华信创发证，旧 uicc 结论是错平台产物）。
+            if str(row.provider or "").startswith("auto:") and row.status == "unknown":
+                history = []
+                if isinstance(row.provider_result_json, dict):
+                    history = list(row.provider_result_json.get("history") or [])
+                history.append({"provider": row.provider, "status": "superseded",
+                                "error_kind": "issuer_rerouted"})
+                row.provider_result_json = {"history": history}
+                row.status = "pending"
+                row.provider = None
+                row.mismatch_kind = None
+                row.platform_status = None
+                row.platform_valid_until = None
+                row.queried_at = None
+                return {"id": row.id, "provider": None, "status": "pending",
+                        "error_kind": "issuer_rerouted"}
             return None  # 转人工栏，状态保持 pending
         req = _request_for(row, holder_name)
 

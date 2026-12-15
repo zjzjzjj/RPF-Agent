@@ -48,7 +48,9 @@ def _to_out(row) -> CertVerificationOut:
         note=row.note,
         operator=row.operator,
         queried_at=row.queried_at.isoformat() if row.queried_at else None,
-        quick_links=quick_links(row.cert_number, row.cert_name),
+        quick_links=quick_links(
+            row.cert_number, row.cert_name,
+            issuer=str((row.source_pages_json or {}).get("issuer") or "")),
     )
 
 
