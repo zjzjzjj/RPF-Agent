@@ -35,4 +35,5 @@ def _load_builtin() -> None:
     if _BUILTIN_LOADED:
         return
     _BUILTIN_LOADED = True
+    from app.cert_verify.providers import btcc  # noqa: F401  (register BtccProvider)
     from app.cert_verify.providers import uicc  # noqa: F401  (register UiccProvider)

@@ -112,7 +112,7 @@ class _CertRow:
 # 发证机构抽取（路由防假阴性用）：带标签形态 + 知名机构关键词兜底。
 _ISSUER_LABELED_RE = re.compile(
     r"(?:发证机构|认证机构|颁证机构|签发机构)\s*[|｜：:]?\s*"
-    r"([一-龥A-Za-z]{2,20}(?:认证中心|认证有限公司|认证集团|认证院|检测认证)"
+    r"([一-龥A-Za-z（）()]{2,24}(?:认证中心|认证有限公司|认证集团|认证院|检测认证)"
     r"(?:有限公司|股份有限公司)?)")
 _ISSUER_KEYWORDS = (
     (re.compile(r"联合智业|UICC"), "北京联合智业认证有限公司"),
@@ -121,6 +121,7 @@ _ISSUER_KEYWORDS = (
     (re.compile(r"兴原"), "兴原认证中心有限公司"),
     (re.compile(r"华亿"), "华亿认证中心有限公司"),
     (re.compile(r"中国质量认证中心|CQC(?![A-Za-z])"), "中国质量认证中心有限公司"),
+    (re.compile(r"中标华信"), "中标华信（北京）认证中心有限公司"),
 )
 
 
@@ -136,16 +137,48 @@ def extract_issuer(text: str) -> str:
     return ""
 
 
-def _issuer_for(record_pages: list[int], page_text: dict[int, str]) -> str:
-    """行级页先找，找不到退回全册兜底（认E云截图页常与证书副本页分离）。"""
-    for no in record_pages:
-        issuer = extract_issuer(page_text.get(int(no), ""))
-        if issuer:
-            return issuer
-    for text in page_text.values():
+def _norm_no(no: str) -> str:
+    """编号归一：OCR 常把 0 写成 O（19924IS00206R0M → ROM）。"""
+    return re.sub(r"[^0-9A-Z]", "", str(no or "").upper()).replace("O", "0")
+
+
+def _issuer_for(record_pages: list[int], page_text: dict[int, str],
+                cert_number: str = "") -> str:
+    """抽发证机构，按可信度三级：
+
+    1. **编号配对**（最准）：认E云截图页里「证书编号：X」与「发证机构：Y」
+       同页成对出现——按归一编号（O/0 互换）找到该页再抽机构；
+    2. 行级页（证书副本页）标签/关键词；
+    3. 全册兜底——但**命中多个不同机构时置空不猜**（一册常有多家发证，
+       2026-12-15 诚道实证：45页天一正泄漏给47/49页中标华信的证书→假阴性）。
+    """
+    texts = [(no, page_text.get(int(no), "")) for no in record_pages
+             if no is not None]
+
+    # 1) 编号配对
+    if cert_number:
+        target = _norm_no(cert_number)
+        if target:
+            for _no, text in sorted(page_text.items()):
+                if target in _norm_no(text):
+                    issuer = extract_issuer(text)
+                    if issuer:
+                        return issuer
+
+    # 2) 行级页
+    for _no, text in texts:
         issuer = extract_issuer(text)
         if issuer:
             return issuer
+
+    # 3) 全册兜底：多于一个不同机构 → ambiguous 不猜
+    found: list[str] = []
+    for text in page_text.values():
+        issuer = extract_issuer(text)
+        if issuer and issuer not in found:
+            found.append(issuer)
+    if len(found) == 1:
+        return found[0]
     return ""
 
 
@@ -184,7 +217,7 @@ def _extract_rows(pages: list[dict]) -> list[_CertRow]:
         add(rec.name, rec.normalized, number, rec.valid_until,
             {"document_id": doc_id, "pages": list(rec.pages), "level": rec.level,
              "valid_from": rec.valid_from, "cert_number_bound": bool(number),
-             "issuer": _issuer_for(rec.pages, page_text)})
+             "issuer": _issuer_for(rec.pages, page_text, number)})
 
     for mat in maturity_certificate_details(pages):
         name = str(mat.get("name") or "CMMI")
@@ -197,7 +230,8 @@ def _extract_rows(pages: list[dict]) -> list[_CertRow]:
              "appraisal_id": appraisal_id,
              "appraisal_is_lookup": bool(mat.get("appraisal_is_lookup")),
              "cert_number_bound": bool(appraisal_id),
-             "issuer": _issuer_for([mat.get("page_no")], page_text)})
+             "issuer": _issuer_for([mat.get("page_no")], page_text,
+                                   str(appraisal_id) if appraisal_id else "")})
     return rows
 
 
@@ -610,8 +644,10 @@ def verify_certificates_job(ctx: Any, payload: dict) -> dict:
         raise ValueError("verify_certificates 需要 bidder_id 或 project_id")
 
     with session_scope() as s:
+        # pending（从未查）+ unknown（查过没结论，新 Provider/缓存可再试）都重查；
+        # 人工回填的行由 auto_verify_row 的 manual 守卫拦截，不会被覆盖。
         q = select(CertificateVerification).where(
-            CertificateVerification.status == "pending",
+            CertificateVerification.status.in_(("pending", "unknown")),
             CertificateVerification.stale.is_(False),
         )
         if bidder_id is not None:

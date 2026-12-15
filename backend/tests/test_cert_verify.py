@@ -740,3 +740,132 @@ def test_quick_links_shape():
     # 编号能预填的预填
     wantai = [l for l in links if l["name"] == "万泰认证"][0]
     assert "02521Q31001" in wantai["url"]
+
+
+# ---------------------------------------------------------------------------
+# P1：天一正 adapter（A 级纯表单 POST，2026-12-15 诚道真案例实测格式）
+# ---------------------------------------------------------------------------
+def _btcc_record(holder, cert_no, domain, valid_from, valid_until, status):
+    return ("<tr><td>企业名称</td><td>%s</td></tr>"
+            "<tr><td>统一社会信用代码</td><td>9133010366231659XU</td></tr>"
+            "<tr><td>证书编号</td><td>%s</td></tr>"
+            "<tr><td>认可机构</td><td>CNAS</td></tr>"
+            "<tr><td>省 份</td><td>浙江</td></tr>"
+            "<tr><td>认证领域</td><td>%s</td></tr>"
+            "<tr><td>证书有效期</td><td>%s ~ %s</td></tr>"
+            "<tr><td>证书状态</td><td>%s</td></tr>"
+            % (holder, cert_no, domain, valid_from, valid_until, status))
+
+
+def test_btcc_number_mode_cancelled_and_valid(monkeypatch):
+    """编号查询真案例（诚道）：旧证注销→invalid；命中有效证→valid。"""
+    from app.cert_verify import outguard
+    from app.cert_verify.providers import btcc
+    from app.cert_verify.providers.base import CertVerifyRequest
+
+    outguard.reset_state()
+    monkeypatch.setenv("BID_EVAL_CERT_VERIFY_HOSTS", btcc.HOST)
+    domain = "质量管理体系(认证模式：GB/T 19001-2016 / ISO 9001:2015)"
+
+    # 诚道真案例：标书旧证 02623Q30431R5M-HZ 注销 + 现证 02626Q00487R601 有效
+    body = "<html>1.有效证书" + _btcc_record(
+        "杭州诚道科技股份有限公司", "02626Q00487R601", domain,
+        "2026-04-20", "2029-04-19", "有效") + \
+        "2.无效证书" + _btcc_record(
+        "杭州诚道科技股份有限公司", "02623Q30431R5M-HZ", domain,
+        "2023-03-20", "2026-04-19", "注销（2026-04-19）") + "</html>"
+
+    monkeypatch.setattr(outguard, "fetch_json",
+                        lambda *a, **k: {"ok": True, "status": 200, "cached": False,
+                                         "error": None, "body": body})
+    req = CertVerifyRequest(cert_name="ISO9001", cert_number="02623Q30431R5M-HZ",
+                            holder_name="杭州诚道科技股份有限公司",
+                            normalized="ISO9001", family="iso",
+                            issuer="北京天一正认证中心有限公司")
+    r = btcc.BtccProvider().verify(req)
+    assert r.status == "verified_invalid" and r.mismatch_kind == "status_abnormal"
+    assert r.platform_status.startswith("注销")
+    assert r.platform_valid_until == "2026-04-19"
+
+    # 现证编号 → valid
+    req2 = CertVerifyRequest(cert_name="ISO9001", cert_number="02626Q00487R601",
+                             holder_name="杭州诚道科技股份有限公司",
+                             normalized="ISO9001", family="iso",
+                             issuer="北京天一正认证中心有限公司")
+    monkeypatch.setattr(outguard, "fetch_json",
+                        lambda *a, **k: {"ok": True, "status": 200, "cached": False,
+                                         "error": None, "body": body})
+    r = btcc.BtccProvider().verify(req2)
+    assert r.status == "verified_valid"
+    assert r.platform_valid_until == "2029-04-19"
+
+
+def test_btcc_company_mode_and_issuer_routing(monkeypatch):
+    """企业名模式族匹配 + 发证机构路由（他家不路由、查无分流）。"""
+    from app.cert_verify import outguard
+    from app.cert_verify.providers import btcc
+    from app.cert_verify.providers.base import CertVerifyRequest
+
+    outguard.reset_state()
+    monkeypatch.setenv("BID_EVAL_CERT_VERIFY_HOSTS", btcc.HOST)
+    domain = "质量管理体系(认证模式：GB/T 19001-2016 / ISO 9001:2015)"
+    body = "1.有效证书" + _btcc_record(
+        "杭州诚道科技股份有限公司", "02626Q00487R601", domain,
+        "2026-04-20", "2029-04-19", "有效")
+
+    monkeypatch.setattr(outguard, "fetch_json",
+                        lambda *a, **k: {"ok": True, "status": 200, "cached": False,
+                                         "error": None, "body": body})
+    req = CertVerifyRequest(cert_name="ISO9001", cert_number="",
+                            holder_name="杭州诚道科技股份有限公司",
+                            normalized="ISO9001", family="iso", issuer="")
+    r = btcc.BtccProvider().verify(req)
+    assert r.status == "verified_valid"
+    assert r.matched_fields["cert_number"] == "02626Q00487R601"
+
+    # 发证机构明确是联合智业 → 不路由到天一正
+    req_other = CertVerifyRequest(cert_name="ISO9001", cert_number="X",
+                                  normalized="ISO9001", family="iso",
+                                  issuer="北京联合智业认证有限公司")
+    assert not btcc.BtccProvider().supported(req_other)
+
+    # 查无 + 机构=天一正 → number_not_found；机构不明 → unknown
+    not_found = "<html>alert('没有查询到相关信息！')</html>"
+    monkeypatch.setattr(outguard, "fetch_json",
+                        lambda *a, **k: {"ok": True, "status": 200, "cached": False,
+                                         "error": None, "body": not_found})
+    req_n = CertVerifyRequest(cert_name="ISO9001", cert_number="NOCERT123",
+                              normalized="ISO9001", family="iso",
+                              issuer="北京天一正认证中心有限公司")
+    r = btcc.BtccProvider().verify(req_n)
+    assert r.status == "verified_invalid" and r.mismatch_kind == "number_not_found"
+
+    req_open = CertVerifyRequest(cert_name="ISO9001", cert_number="NOCERT123",
+                                 normalized="ISO9001", family="iso", issuer="")
+    r = btcc.BtccProvider().verify(req_open)
+    assert r.status == "unknown" and r.error_kind == "not_found_issuer_unconfirmed"
+
+
+def test_issuer_number_pairing_and_multi_issuer_guard():
+    """编号配对优先 + 多机构兜底不猜（2026-12-15 诚道假阴性实证回归）。"""
+    from app.services.cert_verify_service import _issuer_for
+
+    # 诚道形态：45页=天一正(ISO9001)，47页=ISO27001副本(无机构)，
+    # 48页=认E云截图(编号19924IS00206ROM + 中标华信)。OCR 把 R0M 写成 ROM。
+    pages = {
+        45: "质量管理体系认证证书 证书编号：02623Q30431R5M-HZ 北京天一正认证中心有限公司",
+        47: "信息安全管理体系认证证书 证书编号：19924IS00206R0M 兹证明 杭州诚道科技股份有限公司",
+        48: "当前位置：认证结果 证书编号：19924IS00206ROM 有效 "
+            "发证机构：中标华信（北京）认证中心有限公司 证书到期日期：2027-05-30",
+    }
+
+    # ISO27001 行（编号 19924IS00206R0M）：编号配对命中48页 → 中标华信
+    assert _issuer_for([47], pages, "19924IS00206R0M") == "中标华信（北京）认证中心有限公司"
+    # ISO9001 行：编号配对命中45页 → 天一正
+    assert _issuer_for([45], pages, "02623Q30431R5M-HZ") == "北京天一正认证中心有限公司"
+
+    # 无编号且行级页无机构：全册有两家 → ambiguous 置空不猜
+    assert _issuer_for([47], pages, "") == ""
+    # 全册只有一家 → 兜底可用
+    only_one = {45: pages[45], 47: pages[47]}
+    assert _issuer_for([47], only_one, "") == "北京天一正认证中心有限公司"

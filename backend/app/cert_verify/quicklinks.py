@@ -12,6 +12,7 @@ from app.cert_verify.providers.base import CertVerifyRequest
 
 # (机构名, 链接模板) —— {no}=编号（urlencode）、{name}=单位名（urlencode）
 _MANUAL_CHANNELS = (
+    ("天一正", "http://www.btcc.com.cn/certList.asp"),
     ("兴原认证", "https://www.xqcc.com.cn/xqcc/index/index.html"),
     ("万泰认证",
      "https://www.wit-int.com/?page_id=69229&searchtype=post&search={no}"),
