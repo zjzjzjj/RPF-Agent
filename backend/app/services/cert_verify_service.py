@@ -109,6 +109,46 @@ class _CertRow:
     source_pages: dict
 
 
+# 发证机构抽取（路由防假阴性用）：带标签形态 + 知名机构关键词兜底。
+_ISSUER_LABELED_RE = re.compile(
+    r"(?:发证机构|认证机构|颁证机构|签发机构)\s*[|｜：:]?\s*"
+    r"([一-龥A-Za-z]{2,20}(?:认证中心|认证有限公司|认证集团|认证院|检测认证)"
+    r"(?:有限公司|股份有限公司)?)")
+_ISSUER_KEYWORDS = (
+    (re.compile(r"联合智业|UICC"), "北京联合智业认证有限公司"),
+    (re.compile(r"天一正"), "北京天一正认证中心有限公司"),
+    (re.compile(r"萬泰|万泰|WIT(?![A-Za-z])"), "杭州万泰认证有限公司"),
+    (re.compile(r"兴原"), "兴原认证中心有限公司"),
+    (re.compile(r"华亿"), "华亿认证中心有限公司"),
+    (re.compile(r"中国质量认证中心|CQC(?![A-Za-z])"), "中国质量认证中心有限公司"),
+)
+
+
+def extract_issuer(text: str) -> str:
+    """从页文本抽发证机构：「发证机构/认证机构」标签形态优先，关键词兜底。"""
+    raw = str(text or "")
+    m = _ISSUER_LABELED_RE.search(raw)
+    if m:
+        return m.group(1)
+    for pattern, name in _ISSUER_KEYWORDS:
+        if pattern.search(raw):
+            return name
+    return ""
+
+
+def _issuer_for(record_pages: list[int], page_text: dict[int, str]) -> str:
+    """行级页先找，找不到退回全册兜底（认E云截图页常与证书副本页分离）。"""
+    for no in record_pages:
+        issuer = extract_issuer(page_text.get(int(no), ""))
+        if issuer:
+            return issuer
+    for text in page_text.values():
+        issuer = extract_issuer(text)
+        if issuer:
+            return issuer
+    return ""
+
+
 def _extract_rows(pages: list[dict]) -> list[_CertRow]:
     """从页文本抽取证书行：证书页扫描 + CMMI 成熟度明细 + 平台查询页编号。"""
     page_text: dict[int, str] = {int(p["page_no"]): str(p.get("text") or "") for p in pages}
@@ -143,7 +183,8 @@ def _extract_rows(pages: list[dict]) -> list[_CertRow]:
         number = _bind_cert_number(rec.pages, page_numbers)
         add(rec.name, rec.normalized, number, rec.valid_until,
             {"document_id": doc_id, "pages": list(rec.pages), "level": rec.level,
-             "valid_from": rec.valid_from, "cert_number_bound": bool(number)})
+             "valid_from": rec.valid_from, "cert_number_bound": bool(number),
+             "issuer": _issuer_for(rec.pages, page_text)})
 
     for mat in maturity_certificate_details(pages):
         name = str(mat.get("name") or "CMMI")
@@ -155,7 +196,8 @@ def _extract_rows(pages: list[dict]) -> list[_CertRow]:
              "level": mat.get("cert_level"), "valid_from": mat.get("valid_from"),
              "appraisal_id": appraisal_id,
              "appraisal_is_lookup": bool(mat.get("appraisal_is_lookup")),
-             "cert_number_bound": bool(appraisal_id)})
+             "cert_number_bound": bool(appraisal_id),
+             "issuer": _issuer_for([mat.get("page_no")], page_text)})
     return rows
 
 
@@ -442,15 +484,20 @@ def remove_all_for_bidder(bidder_id: int) -> None:
 # ---------------------------------------------------------------------------
 # P1 自动查验 job（机构查询 Provider；与评分并行，永不阻塞评分）
 # ---------------------------------------------------------------------------
-def _resolve_provider(row: "CertificateVerification") -> Any:
-    """按 family + 编号挑可用 Provider；不支持/无编号返回 None（转人工）。"""
-    if not row.cert_number:
-        return None
+def _resolve_provider(row: "CertificateVerification",
+                      holder_name: str = "") -> Any:
+    """按 family + 发证机构 + 编号/企业名挑可用 Provider；不支持返回 None（转人工）。
+
+    发证机构明确是他家签发的证书不路由（防假阴性）——路由语义在各 Provider 的
+    supported() 里按 req.issuer 判定。
+    """
     if row.family not in ("iso", "cma", "ccc", "cnas"):
         return None  # cmmi/other 认E云与机构页不覆盖，防假阴性
+    if not row.cert_number and not (holder_name or row.holder_name):
+        return None  # 无编号也无企业名 → 无法查询，转人工
     from app.cert_verify import providers as provider_reg
 
-    req = _request_for(row)
+    req = _request_for(row, holder_name)
     for p in provider_reg.all_providers():
         try:
             if p.supported(req):
@@ -460,15 +507,17 @@ def _resolve_provider(row: "CertificateVerification") -> Any:
     return None
 
 
-def _request_for(row: "CertificateVerification") -> Any:
+def _request_for(row: "CertificateVerification", holder_name: str = "") -> Any:
     from app.cert_verify.providers.base import CertVerifyRequest
 
+    source = row.source_pages_json or {}
     return CertVerifyRequest(
         cert_name=row.cert_name,
         cert_number=row.cert_number,
-        holder_name=row.holder_name or "",
+        holder_name=row.holder_name or holder_name or "",
         normalized=row.cert_normalized,
         family=row.family,
+        issuer=str(source.get("issuer") or ""),
     )
 
 
@@ -481,10 +530,12 @@ def auto_verify_row(row_id: int) -> dict | None:
         row = s.get(CertificateVerification, row_id)
         if row is None:
             return None
-        provider = _resolve_provider(row)
+        bidder = s.get(Bidder, row.bidder_id)
+        holder_name = bidder.name if bidder else ""
+        provider = _resolve_provider(row, holder_name)
         if provider is None:
             return None  # 转人工栏，状态保持 pending
-        req = _request_for(row)
+        req = _request_for(row, holder_name)
 
     result: CertVerifyResult | None = None
     try:
@@ -519,6 +570,20 @@ def auto_verify_row(row_id: int) -> dict | None:
         row.holder_name = result.holder_name or row.holder_name
         row.platform_valid_until = result.platform_valid_until
         row.queried_at = utcnow()
+        # 企业名查询反哺编号（扫描件抽不到编号时由机构库补回）：
+        # 唯一键 (bidder_id, normalized, cert_number) 撞键则不改（保守）。
+        matched_no = str((result.matched_fields or {}).get("cert_number") or "")
+        if matched_no and not row.cert_number:
+            conflict = s.execute(
+                select(CertificateVerification).where(
+                    CertificateVerification.bidder_id == row.bidder_id,
+                    CertificateVerification.cert_normalized == row.cert_normalized,
+                    CertificateVerification.cert_number == matched_no,
+                    CertificateVerification.id != row.id,
+                )
+            ).scalar_one_or_none()
+            if conflict is None:
+                row.cert_number = matched_no
         history = []
         if isinstance(row.provider_result_json, dict):
             history = list(row.provider_result_json.get("history") or [])

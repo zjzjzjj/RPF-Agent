@@ -583,7 +583,66 @@ def test_verify_job_outbound_gate_keeps_pending(app_env, monkeypatch):
 # ---------------------------------------------------------------------------
 # P1：联合智业 adapter（A 级纯 GET 通道，mock HTTP）
 # ---------------------------------------------------------------------------
-def test_uicc_adapter_not_found_and_valid(monkeypatch):
+def _uicc_record(holder, cert_no, domain, status, valid_until="2028-03-21"):
+    """科通真案例实测格式（2026-12-14）的 HTML 表格块。"""
+    return (f"<tr><td>企业名称</td><td>{holder}</td></tr>"
+            f"<tr><td>社会统一信用代码</td><td>91330106143255393R</td></tr>"
+            f"<tr><td>证书编号</td><td>{cert_no}</td></tr>"
+            f"<tr><td>认证领域</td><td>{domain}</td></tr>"
+            f"<tr><td>证书状态</td><td>{status}</td></tr>"
+            f"<tr><td>发证日期</td><td>2024-12-30</td></tr>"
+            f"<tr><td>证书截止有效期</td><td>{valid_until}</td></tr>")
+
+
+def _uicc_resp(body):
+    return {"ok": True, "status": 200, "cached": False, "error": None, "body": body}
+
+
+def test_uicc_company_mode_matches_family(monkeypatch):
+    """企业名查询（科通真案例）：族命中+有效 → verified_valid + 反哺编号。"""
+    from app.cert_verify import outguard
+    from app.cert_verify.providers import uicc
+    from app.cert_verify.providers.base import CertVerifyRequest
+
+    outguard.reset_state()
+    monkeypatch.setenv("BID_EVAL_CERT_VERIFY_HOSTS", uicc.HOST)
+    req = CertVerifyRequest(cert_name="ISO9001", cert_number="",
+                            holder_name="杭州科通电子工程有限公司",
+                            normalized="ISO9001", family="iso")
+
+    body = ("企业名称 杭州科通电子工程有限公司 社会统一信用代码 91330106143255393R "
+            + _uicc_record("杭州科通电子工程有限公司", "04324Q33255R2S",
+                           "GB/T19001-2016/ISO9001:2015", "有效")
+            + _uicc_record("杭州科通电子工程有限公司", "04324E33110R1S",
+                           "GB/T24001-2016/ISO14001:2015", "有效")
+            + _uicc_record("杭州科通电子工程有限公司", "04323E30447R0S",
+                           "GB/T24001-2016/ISO14001:2015", "已复评",
+                           valid_until="2026-04-02"))
+    monkeypatch.setattr(outguard, "fetch_json", lambda *a, **k: _uicc_resp(body))
+    r = uicc.UiccProvider().verify(req)
+    assert r.status == "verified_valid"
+    assert r.matched_fields["cert_number"] == "04324Q33255R2S"
+    assert r.platform_valid_until == "2028-03-21"
+    assert r.holder_name == "杭州科通电子工程有限公司"
+
+    # ISO14001 族：优先取有效的 04324E33110R1S，不取已复评的旧证
+    req14 = CertVerifyRequest(cert_name="ISO14001", cert_number="",
+                              holder_name="杭州科通电子工程有限公司",
+                              normalized="ISO14001", family="iso")
+    r = uicc.UiccProvider().verify(req14)
+    assert r.status == "verified_valid"
+    assert r.matched_fields["cert_number"] == "04324E33110R1S"
+
+    # 族不在结果里 → unknown（可能他机构签发，不猜）
+    req27 = CertVerifyRequest(cert_name="ISO27001", cert_number="",
+                              holder_name="杭州科通电子工程有限公司",
+                              normalized="ISO27001", family="iso")
+    r = uicc.UiccProvider().verify(req27)
+    assert r.status == "unknown" and r.error_kind == "family_not_in_results"
+
+
+def test_uicc_number_mode_verdicts(monkeypatch):
+    """编号查询：命中按状态定结论；查无按发证机构确认与否分流（防假阴性）。"""
     from app.cert_verify import outguard
     from app.cert_verify.providers import uicc
     from app.cert_verify.providers.base import CertVerifyRequest
@@ -591,32 +650,52 @@ def test_uicc_adapter_not_found_and_valid(monkeypatch):
     outguard.reset_state()
     monkeypatch.setenv("BID_EVAL_CERT_VERIFY_HOSTS", uicc.HOST)
 
-    req = CertVerifyRequest(cert_name="ISO9001", cert_number="02521Q31001",
-                            holder_name="杭州诚道科技股份有限公司",
-                            normalized="ISO9001", family="iso")
+    req = CertVerifyRequest(cert_name="ISO9001", cert_number="04324Q33255R2S",
+                            holder_name="杭州科通电子工程有限公司",
+                            normalized="ISO9001", family="iso",
+                            issuer="北京联合智业认证有限公司")
 
-    # 查无此证
-    monkeypatch.setattr(outguard, "fetch_json",
-                        lambda *a, **k: {"ok": True, "status": 200, "cached": False, "error": None,
-                                         "body": "<html>没有找到符合查询条件的证书，请输入企业全名或者证书编号重新查询。</html>"})
+    # 命中且有效
+    body = _uicc_record("杭州科通电子工程有限公司", "04324Q33255R2S",
+                        "GB/T19001-2016/ISO9001:2015", "有效")
+    monkeypatch.setattr(outguard, "fetch_json", lambda *a, **k: _uicc_resp(body))
+    r = uicc.UiccProvider().verify(req)
+    assert r.status == "verified_valid"
+    assert r.platform_valid_until == "2028-03-21"
+
+    # 暂停 → status_abnormal
+    body = _uicc_record("杭州科通电子工程有限公司", "04324Q33255R2S",
+                        "GB/T19001-2016/ISO9001:2015", "暂停")
+    monkeypatch.setattr(outguard, "fetch_json", lambda *a, **k: _uicc_resp(body))
+    r = uicc.UiccProvider().verify(req)
+    assert r.status == "verified_invalid" and r.mismatch_kind == "status_abnormal"
+
+    # 单位不符 → holder_mismatch
+    body = _uicc_record("完全不同公司有限公司", "04324Q33255R2S",
+                        "GB/T19001-2016/ISO9001:2015", "有效")
+    monkeypatch.setattr(outguard, "fetch_json", lambda *a, **k: _uicc_resp(body))
+    r = uicc.UiccProvider().verify(req)
+    assert r.status == "verified_invalid" and r.mismatch_kind == "holder_mismatch"
+
+    # 查无 + 发证机构=联合智业 → number_not_found（确认缺）
+    not_found = "<html>没有找到符合查询条件的证书，请输入企业全名或者证书编号重新查询。</html>"
+    monkeypatch.setattr(outguard, "fetch_json", lambda *a, **k: _uicc_resp(not_found))
     r = uicc.UiccProvider().verify(req)
     assert r.status == "verified_invalid" and r.mismatch_kind == "number_not_found"
 
-    # 命中且有效
-    monkeypatch.setattr(outguard, "fetch_json",
-                        lambda *a, **k: {"ok": True, "status": 200, "cached": False, "error": None,
-                                         "body": "<html>证书编号：02521Q31001 状态：有效 有效期至 2027-09-20 杭州诚道科技股份有限公司</html>"})
-    r = uicc.UiccProvider().verify(req)
-    assert r.status == "verified_valid"
-    assert r.platform_valid_until == "2027-09-20"
-    assert r.holder_name == "杭州诚道科技股份有限公司"
+    # 查无 + 发证机构不明（可能是万泰/天一正等他家签发）→ unknown 不猜
+    req_open = CertVerifyRequest(cert_name="ISO9001", cert_number="17421Q21885R1S",
+                                 holder_name="杭州致成电子科技有限公司",
+                                 normalized="ISO9001", family="iso", issuer="")
+    r = uicc.UiccProvider().verify(req_open)
+    assert r.status == "unknown" and r.error_kind == "not_found_issuer_unconfirmed"
 
-    # 暂停 → status_abnormal
-    monkeypatch.setattr(outguard, "fetch_json",
-                        lambda *a, **k: {"ok": True, "status": 200, "cached": False, "error": None,
-                                         "body": "<html>证书编号：02521Q31001 证书状态：暂停</html>"})
-    r = uicc.UiccProvider().verify(req)
-    assert r.status == "verified_invalid" and r.mismatch_kind == "status_abnormal"
+    # 发证机构明确是他家（天一正）→ 不路由
+    req_other = CertVerifyRequest(cert_name="ISO9001", cert_number="02623Q30431R5M-HZ",
+                                  holder_name="杭州诚道科技股份有限公司",
+                                  normalized="ISO9001", family="iso",
+                                  issuer="北京天一正认证中心有限公司")
+    assert not uicc.UiccProvider().supported(req_other)
 
 
 def test_uicc_adapter_parse_error_never_guesses(monkeypatch):
@@ -626,12 +705,11 @@ def test_uicc_adapter_parse_error_never_guesses(monkeypatch):
 
     outguard.reset_state()
     monkeypatch.setenv("BID_EVAL_CERT_VERIFY_HOSTS", uicc.HOST)
-    req = CertVerifyRequest(cert_name="ISO9001", cert_number="X1", family="iso")
+    req = CertVerifyRequest(cert_name="ISO9001", cert_number="X1", family="iso",
+                            issuer="北京联合智业认证有限公司")
 
     # 形态认不出 → unknown/parse_error（不猜）
-    monkeypatch.setattr(outguard, "fetch_json",
-                        lambda *a, **k: {"ok": True, "status": 200, "cached": False, "error": None,
-                                         "body": "<html>系统升级中</html>"})
+    monkeypatch.setattr(outguard, "fetch_json", lambda *a, **k: _uicc_resp("<html>系统升级中</html>"))
     r = uicc.UiccProvider().verify(req)
     assert r.status == "unknown" and r.error_kind == "parse_error"
 
@@ -641,6 +719,15 @@ def test_uicc_adapter_parse_error_never_guesses(monkeypatch):
                                          "error": "network_error", "body": ""})
     r = uicc.UiccProvider().verify(req)
     assert r.status == "unknown" and r.error_kind == "network_error"
+
+
+def test_extract_issuer():
+    from app.services.cert_verify_service import extract_issuer
+
+    assert extract_issuer("发证机构 | 北京联合智业认证有限公司") == "北京联合智业认证有限公司"
+    assert extract_issuer("认证机构：北京天一正认证中心有限公司") == "北京天一正认证中心有限公司"
+    assert extract_issuer("WIT将在本证书上加贴合格标志 萬泰證") == "杭州万泰认证有限公司"
+    assert extract_issuer("普通正文没有机构信息") == ""
 
 
 def test_quick_links_shape():

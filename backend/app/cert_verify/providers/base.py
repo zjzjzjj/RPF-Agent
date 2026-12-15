@@ -12,6 +12,7 @@ class CertVerifyRequest:
     holder_name: str = ""
     normalized: str = ""
     family: str = ""
+    issuer: str = ""  # 发证机构（证书页/查询截图抽取）——路由防假阴性用
 
 
 @dataclass
