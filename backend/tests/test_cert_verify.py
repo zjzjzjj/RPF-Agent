@@ -943,3 +943,50 @@ def test_quick_links_issuer_priority():
     # 无 issuer：认E云仍沉底，其余固定序
     links3 = quick_links("X1")
     assert links3[-1]["name"] == "认E云"
+
+
+def test_number_found_on_family_page_not_first_page():
+    """首见页无编号→同族扫描页找（2026-12-16 先进数通/龙即实证）。"""
+    from app.services.cert_verify_service import _extract_rows
+
+    pages = [
+        # 目录页：只列证书名，无编号（首见页）
+        {"document_id": 4, "page_no": 5,
+         "text": "投标人情况表 ISO9001 ISO27001 ISO20000 目录"},
+        # 扫描页：真编号在这
+        {"document_id": 4, "page_no": 111,
+         "text": "ISO9001 注册号：016ZB25Q30420R7L 质量管理体系认证证书 兹证明 北京先进数通信息技术股份公司"},
+    ]
+    rows = _extract_rows(pages)
+    iso = [r for r in rows if r.cert_normalized == "ISO9001"]
+    assert iso, f"应抽到 ISO9001：{[(r.cert_name, r.cert_normalized) for r in rows]}"
+    assert iso[0].cert_number == "016ZB25Q30420R7L", iso[0].cert_number
+
+
+def test_number_gap_labels_and_cmmi_appraisal():
+    """无编号标因（scan_unread/cert_copy_missing）+ 英文 CMMI 评估编号（12-17 实证）。"""
+    from app.services.cert_verify_service import _extract_rows
+
+    pages = [
+        # 先进数通形态：扫描证书页在（兹证明/认证证书）但编号行 OCR 漏识
+        {"document_id": 4, "page_no": 109, "text":
+         "信息技术服务管理体系认证证书 (正本) 兹证明 北京先进数通信息技术股份公司 "
+         "已按照 ISO/IEC 20000-1:2018 标准要求建立"},
+        # 龙即形态：仅企业介绍提及，标书未附证书
+        {"document_id": 13, "page_no": 711, "text":
+         "企业简介 表1 主要荣誉资质 CMMI（软件能力成熟度集成模型）5 级 "
+         "ISO14001 环境管理体系认证 ISO45001 职业健康安全管理体系认证"},
+        # 先进数通 CMMI 英文证书：评估编号 #64903
+        {"document_id": 4, "page_no": 112, "text":
+         "CMMI五级 CERTIFICATE OF ACHIEVEMENT Advanced Digital Technology "
+         "has successfully achieved CMMI-DEV v2.0 Maturity Level 5 as rated "
+         "during a CMMI Benchmark appraisal (#64903) Issue Date: May 13, 2023"},
+    ]
+    rows = _extract_rows(pages)
+    by = {r.cert_normalized: r for r in rows}
+
+    assert by["ISO20000"].cert_number == ""
+    assert by["ISO20000"].source_pages.get("number_gap") == "scan_unread"
+    assert by["ISO14001"].source_pages.get("number_gap") == "cert_copy_missing"
+    # CMMI 英文评估编号
+    assert by["CMMI"].cert_number == "64903", by["CMMI"].cert_number

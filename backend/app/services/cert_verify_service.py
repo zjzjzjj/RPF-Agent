@@ -217,11 +217,23 @@ def _extract_rows(pages: list[dict]) -> list[_CertRow]:
     seen: set[tuple[str, str]] = set()
 
     def add(name: str, normalized: str, number: str, valid_until: str | None,
-            source: dict) -> None:
+            source: dict, rec_pages: list[int] | None = None) -> None:
         key = (normalized or name, number)
         if key in seen:
             return
         seen.add(key)
+        if not number and rec_pages is not None:
+            # 无编号如实标因（2026-12-17 实证三类）：
+            #   scan_unread=证书扫描件在但编号行 OCR 漏识；cert_copy_missing=标书
+            #   未附证书（仅正文提及）；pending=待人工补录。
+            texts = " ".join(page_text.get(int(pg), "") for pg in rec_pages
+                             if pg is not None)
+            if re.search(r"兹\s*证\s*明|认证证书|\(正本\)|证书编号|注册号", texts):
+                source["number_gap"] = "scan_unread"
+            elif texts.strip():
+                source["number_gap"] = "cert_copy_missing"
+            else:
+                source["number_gap"] = "pending"
         rows.append(_CertRow(
             cert_name=name,
             cert_normalized=normalized or re.sub(r"\s+", "", name)[:128],
@@ -238,16 +250,40 @@ def _extract_rows(pages: list[dict]) -> list[_CertRow]:
                 if int(p.get("page_no") or 0) == rec.pages[0]:
                     doc_id = p.get("document_id")
                     break
+        # 2026-12-16 先进数通/龙即实证：目录/情况表先命中证书名（无编号），
+        # 真编号在后面扫描页（p111「注册号：016ZB…」）——首见页抽不到编号时
+        # 回退到全册同族名页找编号（同文档、含归一族名的页）。
         number = _bind_cert_number(rec.pages, page_numbers, url_numbers)
+        family = rec.normalized or normalize_cert(rec.name)
+        fam_pages = list(rec.pages)
+        if family:
+            fam_pages += [
+                no for no, text in page_text.items()
+                if family and (family in normalize_cert(text[:1200])
+                               or family in text.upper().replace(" ", ""))
+                and no not in fam_pages
+            ]
+        if not number:
+            number = _bind_cert_number(fam_pages, page_numbers, url_numbers)
         add(rec.name, rec.normalized, number, rec.valid_until,
             {"document_id": doc_id, "pages": list(rec.pages), "level": rec.level,
              "valid_from": rec.valid_from, "cert_number_bound": bool(number),
-             "issuer": _issuer_for(rec.pages, page_text, number)})
+             "issuer": _issuer_for(rec.pages, page_text, number)},
+            rec_pages=fam_pages)
 
     for mat in maturity_certificate_details(pages):
         name = str(mat.get("name") or "CMMI")
         normalized = normalize_cert(name) or "CMMI"
         appraisal_id = mat.get("appraisal_id")
+        # 英文 CMMI 证书补抓评估编号（"CMMI Benchmark appraisal (#64903)"，
+        # 2026-12-17 先进数通 p112 实证——中文正则只认评估ID/评估编号）
+        if not appraisal_id:
+            mat_no = mat.get("page_no")
+            mat_text = page_text.get(int(mat_no), "") if mat_no is not None else ""
+            m = re.search(r"appraisal\s*\(?\s*#?\s*(\d{4,7})\)", mat_text, re.I) or \
+                re.search(r"评估(?:ID|编号|号)[：:\s]*([A-Za-z0-9\-]{4,})", mat_text)
+            if m:
+                appraisal_id = m.group(1)
         add(name, normalized, str(appraisal_id) if appraisal_id else "",
             mat.get("valid_until"),
             {"document_id": mat.get("document_id"), "pages": [mat.get("page_no")],
@@ -256,7 +292,13 @@ def _extract_rows(pages: list[dict]) -> list[_CertRow]:
              "appraisal_is_lookup": bool(mat.get("appraisal_is_lookup")),
              "cert_number_bound": bool(appraisal_id),
              "issuer": _issuer_for([mat.get("page_no")], page_text,
-                                   str(appraisal_id) if appraisal_id else "")})
+                                   str(appraisal_id) if appraisal_id else "")},
+            rec_pages=[mat.get("page_no")])
+
+    # 同族去重：有编号行存在时丢掉空编号行（避免 CMMI 双行/目录行残留，
+    # 2026-12-17 先进数通 CMMI 空行+64903 双行实证）
+    numbered = {r.cert_normalized for r in rows if r.cert_number}
+    rows = [r for r in rows if r.cert_number or r.cert_normalized not in numbered]
     return rows
 
 
