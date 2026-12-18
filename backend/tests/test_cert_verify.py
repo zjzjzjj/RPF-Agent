@@ -990,3 +990,63 @@ def test_number_gap_labels_and_cmmi_appraisal():
     assert by["ISO14001"].source_pages.get("number_gap") == "cert_copy_missing"
     # CMMI 英文评估编号
     assert by["CMMI"].cert_number == "64903", by["CMMI"].cert_number
+
+
+# ---------------------------------------------------------------------------
+# 视觉补读（scan_unread 行；2026-12-18 加视觉）
+# ---------------------------------------------------------------------------
+def test_visual_read_parses_contract():
+    from app.cert_verify.visual_read import _parse_number
+
+    assert _parse_number('{"cert_number": "016ZB25Q30420R7L"}') == "016ZB25Q30420R7L"
+    assert _parse_number('{"cert_number": null}') is None
+    assert _parse_number("编号：038251S2511R2M") == "038251S2511R2M"
+    assert _parse_number("看不清") is None
+    assert _parse_number('{"cert_number": "无"}') is None
+    # 形态不对（无数字/过短）不猜
+    assert _parse_number('{"cert_number": "ABCDEFG"}') is None
+    assert _parse_number('{"cert_number": "A1"}') is None
+
+
+def test_visual_read_fills_scan_unread_rows(app_env, monkeypatch):
+    """scan_unread 行视觉补读回填；非 scan_unread 不碰；撞键不覆盖。"""
+    pid = _mk_project("PRJ-CERT-VL")
+    bid = _mk_bidder(pid, "北京先进数通信息技术股份公司")
+    doc_id = _mk_doc(bid, pid, [ISO_PAGE])
+    rows = cvs.build_cert_list(bid)
+    vid = rows[0].id
+
+    # 造 scan_unread 行（ISO 有编号但置空模拟 OCR 漏识）+ 撞键行
+    with session_scope() as s:
+        from app.db.models import CertificateVerification as CV
+        row = s.get(CV, vid)
+        row.cert_number = ""
+        row.source_pages_json = {"number_gap": "scan_unread", "document_id": doc_id,
+                                 "pages": [1]}
+        s.add(CV(project_id=pid, bidder_id=bid, cert_name="ISO27001",
+                 cert_normalized="ISO27001", family="iso", cert_number="",
+                 source_pages_json={"number_gap": "pending", "document_id": doc_id,
+                                    "pages": [1]}))
+
+    from sqlalchemy import select
+
+    monkeypatch.setattr(
+        "app.cert_verify.visual_read.read_number_from_doc",
+        lambda *a, **k: "016ZB25Q30420R7L")
+    out = cvs.visual_read_numbers(bid)
+    assert out["read"] == 1 and out["filled"] == 1, out  # 只碰 scan_unread
+    row2 = cvs.get_verification(vid)
+    assert row2.cert_number == "016ZB25Q30420R7L"
+    hist = (row2.provider_result_json or {}).get("history") or []
+    assert any(h.get("provider") == "visual_read" for h in hist)
+
+    # 撞键：另一行读出同一编号 → 不覆盖已占该编号的行
+    with session_scope() as s:
+        from app.db.models import CertificateVerification as CV
+        other = s.execute(select(CV).where(CV.bidder_id == bid,
+                                           CV.cert_normalized == "ISO27001")
+                          ).scalars().first()
+        other.source_pages_json = {"number_gap": "scan_unread", "document_id": doc_id,
+                                   "pages": [1]}
+    out2 = cvs.visual_read_numbers(bid)
+    assert out2["filled"] == 0 and out2["missed"] == 1, out2

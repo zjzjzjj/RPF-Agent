@@ -1302,6 +1302,13 @@ def cert_verify_hosts() -> list[str]:
     return [h.strip().lower() for h in raw.split(",") if h.strip()]
 
 
+def cert_visual_read_enabled() -> bool:
+    """扫描件编号视觉补读开关（scan_unread 行，VL 大模型）。默认开。"""
+    return os.environ.get("BID_EVAL_CERT_VISUAL_READ", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
 def cert_verify_rate_s() -> float:
     """自动查询对机构站点的最小请求间隔（秒），限速防封。"""
     try:

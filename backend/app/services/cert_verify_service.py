@@ -268,7 +268,8 @@ def _extract_rows(pages: list[dict]) -> list[_CertRow]:
         add(rec.name, rec.normalized, number, rec.valid_until,
             {"document_id": doc_id, "pages": list(rec.pages), "level": rec.level,
              "valid_from": rec.valid_from, "cert_number_bound": bool(number),
-             "issuer": _issuer_for(rec.pages, page_text, number)},
+             "issuer": _issuer_for(rec.pages, page_text, number),
+             "read_pages": [x for x in fam_pages if x is not None]},
             rec_pages=fam_pages)
 
     for mat in maturity_certificate_details(pages):
@@ -716,6 +717,104 @@ def auto_verify_row(row_id: int) -> dict | None:
         row.provider_result_json = {"history": history}
         return {"id": row.id, "provider": provider_tag, "status": result.status,
                 "error_kind": result.error_kind}
+
+
+# ---------------------------------------------------------------------------
+# 视觉补读（scan_unread 行；2026-12-18 用户拍板「加视觉」）
+# ---------------------------------------------------------------------------
+def visual_read_numbers(bidder_id: int) -> dict:
+    """对 number_gap=scan_unread 且无编号的行做视觉补读（渲染页图→VL→回填）。
+
+    只补编号不改判定；读不出保持 scan_unread 转人工，不猜。
+    """
+    if not config.cert_visual_read_enabled():
+        return {"read": 0, "filled": 0, "missed": 0, "disabled": True}
+
+    with session_scope() as s:
+        rows = s.execute(
+            select(CertificateVerification).where(
+                CertificateVerification.bidder_id == bidder_id,
+                CertificateVerification.stale.is_(False),
+            ).order_by(CertificateVerification.id)
+        ).scalars().all()
+        targets = []
+        for row in rows:
+            if row.cert_number:
+                continue
+            source = row.source_pages_json or {}
+            if source.get("number_gap") != "scan_unread" or not source.get("document_id"):
+                continue
+            # 补读用 read_pages（同族真证书页）——首见页常是情况表无编号
+            # （2026-12-18 先进数通 p106/p109 实证：读错页必空手）
+            src_pages = source.get("read_pages") or source.get("pages") or []
+            targets.append((row.id, int(source["document_id"]),
+                            [int(x) for x in src_pages if x is not None]))
+        bidder = s.get(Bidder, bidder_id)
+
+    from app.cert_verify.visual_read import read_number_from_doc
+
+    out = {"read": 0, "filled": 0, "missed": 0}
+    for row_id, document_id, pages in targets[:20]:
+        out["read"] += 1
+        with session_scope() as s:
+            doc = s.get(Document, document_id)
+            if doc is None or not doc.stored_path:
+                out["missed"] += 1
+                continue
+            stored_path, sha256 = doc.stored_path, doc.sha256 or ""
+            data_class = doc.data_class or "synthetic"
+        number = read_number_from_doc(stored_path, sha256, pages[:4], data_class)
+        if not number:
+            out["missed"] += 1
+            continue
+        with session_scope() as s:
+            row = s.get(CertificateVerification, row_id)
+            if row is None or row.cert_number:
+                continue
+            # 撞键不限同族：同一编号挂到同投标人的两行=VL 读串页，不重复回填
+            conflict = s.execute(
+                select(CertificateVerification).where(
+                    CertificateVerification.bidder_id == row.bidder_id,
+                    CertificateVerification.cert_number == number,
+                    CertificateVerification.id != row.id,
+                )
+            ).scalar_one_or_none()
+            if conflict is None:
+                row.cert_number = number
+                history = []
+                if isinstance(row.provider_result_json, dict):
+                    history = list(row.provider_result_json.get("history") or [])
+                history.append({"provider": "visual_read", "status": "number_read",
+                                "cert_number": number})
+                row.provider_result_json = {"history": history}
+                out["filled"] += 1
+            else:
+                out["missed"] += 1
+    if bidder is not None:
+        audit_service.log(bidder.project_id, "auto", "cert.visual_read",
+                          "bidder", str(bidder_id), out)
+    return out
+
+
+@job_register("cert_visual_read")
+def cert_visual_read_job(ctx: Any, payload: dict) -> dict:
+    """视觉补读 job：逐行 advance、可取消。payload: {"bidder_id": int}"""
+    bidder_id = int(payload["bidder_id"])
+    with session_scope() as s:
+        bidder = s.get(Bidder, bidder_id)
+        if bidder is None:
+            raise ValueError(f"投标人不存在：{bidder_id}")
+        n = len(s.execute(
+            select(CertificateVerification).where(
+                CertificateVerification.bidder_id == bidder_id,
+                CertificateVerification.stale.is_(False),
+                CertificateVerification.cert_number == "",
+            )
+        ).scalars().all())
+    ctx.start(total=max(int(n or 1), 1), message="视觉补读证书编号")
+    result = visual_read_numbers(bidder_id)
+    ctx.advance(n=max(int(n or 1), 1), message="完成")
+    return result
 
 
 @job_register("verify_certificates")

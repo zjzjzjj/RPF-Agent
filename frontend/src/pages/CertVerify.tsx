@@ -20,6 +20,7 @@ import {
   useCertRefresh,
   useCertSummary,
   useCertVerifyJob,
+  useCertVisualRead,
 } from "../api/hooks";
 import { useJobProgress } from "../api/useJobStream";
 import CertListTable from "../components/certs/CertListTable";
@@ -41,6 +42,7 @@ export default function CertVerify() {
   const { data: rows = [], isLoading } = useCertList(selected);
   const refresh = useCertRefresh();
   const verifyJob = useCertVerifyJob();
+  const visualRead = useCertVisualRead();
   const [verifyJobId, setVerifyJobId] = useState<number | null>(null);
   const job = useJobProgress(verifyJobId);
   const [backfillRow, setBackfillRow] = useState<CertVerification | null>(null);
@@ -81,6 +83,18 @@ export default function CertVerify() {
       extra={
         <Space>
           {verifyJobId != null && <JobProgress job={job} />}
+          <Button
+            onClick={async () => {
+              if (selected == null) return;
+              const res = await visualRead.mutateAsync(selected);
+              setVerifyJobId(res.job_id);
+              message.success("视觉补读已发起（扫描件漏识编号补读，读不出转人工）");
+            }}
+            loading={visualRead.isPending}
+            disabled={selected == null}
+          >
+            视觉补读
+          </Button>
           <Button
             onClick={onAutoVerify}
             loading={verifyJob.isPending}

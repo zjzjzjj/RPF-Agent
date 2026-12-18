@@ -124,6 +124,22 @@ def start_auto_verify(bidder_id: int, actor: str = Depends(get_actor)) -> CertVe
     return CertVerifyJobOut(job_id=job_id)
 
 
+class CertVisualReadOut(BaseModel):
+    job_id: int
+
+
+@router.post("/bidders/{bidder_id}/certs/visual-read", response_model=CertVisualReadOut)
+def start_visual_read(bidder_id: int, actor: str = Depends(get_actor)) -> CertVisualReadOut:
+    """视觉补读：对 scan_unread（扫描件 OCR 漏识编号）行渲染页图走 VL 补读编号。"""
+    _enabled_or_404()
+    from app.jobs.queue import submit
+
+    job_id = submit("cert_visual_read", {"bidder_id": bidder_id})
+    audit_service.log(None, actor, "cert.visual_read_start", "bidder", str(bidder_id),
+                      {"job_id": job_id})
+    return CertVisualReadOut(job_id=job_id)
+
+
 @router.get("/certs/{vid}/screenshot")
 def get_cert_screenshot(vid: int) -> FileResponse:
     _enabled_or_404()

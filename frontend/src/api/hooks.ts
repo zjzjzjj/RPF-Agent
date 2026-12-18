@@ -427,6 +427,18 @@ export function useCertVerifyJob() {
   });
 }
 
+export function useCertVisualRead() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (bidderId: number) =>
+      api.post<{ job_id: number }>(`/bidders/${bidderId}/certs/visual-read`),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["certList"] });
+      qc.invalidateQueries({ queryKey: ["certSummary"] });
+    },
+  });
+}
+
 export function useManualVerify() {
   const qc = useQueryClient();
   return useMutation({
