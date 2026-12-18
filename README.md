@@ -182,6 +182,7 @@ npm run dev                            # http://localhost:5173（/api 代理到 
 
 ```bash
 python scripts/migrate_auto_review.py     # review_status 扩 'auto_confirmed'
+python scripts/migrate_cert_verify.py     # 证书核验表 certificate_verifications（生产启动不隐式建表）
 ```
 
 配置模型（**必须**：编译/语义裁决/主观分都走真实模型；未配置时 fail-fast 报 `LLM_NOT_CONFIGURED`，OpenAI 兼容，如 DeepSeek / Qwen / 硅基流动）：
@@ -237,12 +238,29 @@ export BID_EVAL_PRESENCE_ROUTE=1         # 0=关闭材料存在性快路径（�
 export BID_EVAL_VISUAL_COVERAGE_MAX_PAGES=48  # 签章类单次视觉复核的候选页上限（4 轮×12 页）
 export BID_EVAL_LLM_CONCURRENCY=24       # 评分 LLM 并发（配合 BID_EVAL_LLM_CONCURRENCY_CEILING=32）
 export BID_EVAL_LLM_CONCURRENCY_CEILING=32
+
+# 证书核验（独立查验线，见「证书核验」节）
+export BID_EVAL_CERT_VERIFY_ENABLED=1     # 总开关（清单生成/一键链接/人工回填等纯本地部分）
+export BID_EVAL_CERT_VERIFY_HOSTS=zscx.lianhezhiye.cn,www.btcc.com.cn
+                                          # 自动查询出网白名单（联合智业/天一正）；默认空=自动查询关闭
+export BID_EVAL_CERT_VERIFY_RATE_S=5      # 每机构自动查询最小间隔（秒），连败 3 次熔断
+export BID_EVAL_CERT_VISUAL_READ=1        # 扫描件 OCR 漏识编号的视觉补读（复用 VISION_MODEL 网关）
 ```
 
 生产服务器当前配置：`BID_EVAL_OCR=0`（解析期不 OCR，扫描页只打标签）、`BID_EVAL_SCORING_OCR=1`
 （评分期按需补读：只对 <80 字符/不可读的候选材料页 OCR，≤40 页/家；失败格恢复链先视觉后 OCR，
 每格 ≤40 页、每家 ≤80 页）、`BID_EVAL_RECOVERY_VISUAL_FIRST=1`、`BID_EVAL_LLM_CONCURRENCY=24`、
 `BID_EVAL_AUTO_REVIEW_ROUNDS=1`。**主观直评项不 OCR**（只用解析期文字层，读取缺口记录后定分）。
+
+## 证书核验（认证认可统一验证查询，2026-12-14，独立查验线）
+
+对投标人提交的资质/体系/认证证书做**真伪与状态核验**的独立工作台：与评分**完全独立、并行**——不进计分、排名与价格基准价（核验结果接评分明确不做）。投标文件解析完成后**自动生成证书清单**（幂等，刷新不覆盖人工结论），三条查验路径按可达性选择：
+
+- **自动查询**：发证机构自有查询页 adapter（2026 年 28 号公告法定渠道）——联合智业（编号/企业名双模式）、天一正已打通（限速 + 磁盘缓存 + 连败熔断）；出网白名单 `BID_EVAL_CERT_VERIFY_HOSTS` **默认为空 = 自动查询关闭**，服务器显式配置后才启用；
+- **一键查询链接**：其余机构（兴原/万泰/华亿/CQC/华信创/中标华信等）按发证机构置顶对应官方查询页，评委点开人工查验（认E云统一查询页强制极验验证码，机器不绕、**永不打码**）；
+- **人工回填**：状态 + 平台截图（valid/invalid 必附，≤5MB）+ 理由必填；服务端 mismatch 判定强制优先（查无 > 状态异常 > 单位不符 > 过期），与人工选择冲突时自动纠正并留痕。
+
+语义三态 `verified_valid / verified_invalid / unknown` + `pending`，沿用「机器看不见 ≠ 不符合」：平台查无此证只有发证机构可确认时才记 `number_not_found`，机构不明一律 `unknown` 不猜；出网闸未放行保持 `pending`（**没查 ≠ 查过没查到**）。扫描件 OCR 漏识的证书编号用「**视觉补读**」从证书页原图补回（`BID_EVAL_CERT_VISUAL_READ=1`，复用视觉模型网关与涉密闸门；认不出保持待人工，不猜）；标书只宣称未附证书的行标 `cert_copy_missing`（如宣称 8 项资质只附 4 份，本身就是核验发现）。前端入口：导航「**证书核验**」（投标人统计徽标 + 清单表格 + 自动查验/视觉补读/刷新清单/一键链接/回填）。存储表 `certificate_verifications` 与评分表零外键——删掉整个查验线不影响评分。
 
 ## 使用流程
 
@@ -262,12 +280,13 @@ export BID_EVAL_LLM_CONCURRENCY_CEILING=32
    - **人工新增评分项**：规则页「新增评分项」（仅草稿包，理由必填，编号 x1/x2…，来源标「人工」）
 3. **批量处置**：「全部采纳」/「全部签批」按钮（公共理由留痕）→ 确认 → **冻结**（内容哈希，此后只读）
 4. **添加投标人** → 上传投标文件 → 抽取报价（五级兜底：总价行 → 标签窗口 → 含税合计行 → **开标一览表章节扫描（税率配对判含税价）** → 语境启发）；抽不到「人工录入」兜底
-5. **发起评分运行** → 资格/符合性（默认轻量快审，只报告不阻断）+ 价格分 + 计数分（存在性项按索引/目录定位材料页**零 LLM 直接出分**，标注"材料存在，内容未核验"）+ 判断项 + 技术分（逐字引用与核验；直评主观分单轮出分）；长标书**按评分项关键词选段**送审（尾部章节不再被盲截）
-6. **评分结果** → 主从分栏：左栏排名（总分/价格分/技术分/商务分），右栏逐项**加减分明细 + 理由**
+5. **证书核验**（独立查验线，可与评分并行）→ 投标文件解析完成自动生成证书清单；「证书核验」页按发证机构自动查验 / 一键查询链接转人工 / 回填结论与截图（见「证书核验」节）
+6. **发起评分运行** → 资格/符合性（默认轻量快审，只报告不阻断）+ 价格分 + 计数分（存在性项按索引/目录定位材料页**零 LLM 直接出分**，标注"材料存在，内容未核验"）+ 判断项 + 技术分（逐字引用与核验；直评主观分单轮出分）；长标书**按评分项关键词选段**送审（尾部章节不再被盲截）
+7. **评分结果** → 主从分栏：左栏排名（总分/价格分/技术分/商务分），右栏逐项**加减分明细 + 理由**
    （AI 评审理由 / 机器判定说明 / 人工复核理由，可下钻证据引文与原件高亮）；同页含**完整矩阵**与
    **报告与导出**两个标签页（HTML / 正式评审报告 HTML / Word），全自动模式报告直接**定稿**
-7. **改规则** → 冻结包点「解冻并创建新版本」→ 复制为可编辑草稿（v N+1，原包只读留痕）→ 改后重新冻结
-8. **删项目** → 项目列表删除按钮（二次确认；文档/规则/评分连带清理，审计留痕保留）
+8. **改规则** → 冻结包点「解冻并创建新版本」→ 复制为可编辑草稿（v N+1，原包只读留痕）→ 改后重新冻结
+9. **删项目** → 项目列表删除按钮（二次确认；文档/规则/评分连带清理，审计留痕保留）
 
 ## 目录结构
 
@@ -280,18 +299,21 @@ backend/app/
 │                规则包库（templates/ 内置模板 + law_packs/ 固化法规包，loader fail-fast）
 ├─ engine/       纯代码评分：价格公式、排名并列、资格二值否决点筛查原语、事实抽取（五级报价兜底）、
 │                主观分校验层、LLM 裁决（auto_judge）、章节约束选段
+├─ cert_verify/  证书核验查验线（独立于评分）：Provider 抽象（联合智业/天一正自动 adapter）、
+│                出网闸（白名单/限速/磁盘缓存/熔断）、一键查询链接、扫描件编号视觉补读
 ├─ llm/          provider 抽象（OpenAI 兼容：DeepSeek/Qwen/GLM/Kimi/硅基流动；未配置 fail-fast）、
 │                网关（缓存/限速/预算/数据分级）
-├─ services/     业务编排（评分运行、规则状态机、法规导入、模板库、合并、报告、项目删除）
-├─ api/          REST 端点（项目 CRUD / 规则 / 评分 / 报告）
+├─ services/     业务编排（评分运行、规则状态机、法规导入、模板库、合并、报告、项目删除、证书核验清单与查验）
+├─ api/          REST 端点（项目 CRUD / 规则 / 评分 / 报告 / 证书核验）
 └─ jobs/         jobs 表 + 进程内 worker（关键路径优先调度/进度/取消/心跳/僵尸任务回收）
 frontend/src/    React + Ant Design：项目列表（含删除）、工作台、规则库与招标文件（上传自动匹配/
                  默认规则一键启用/逐条启停/法规导入/新增评分项/全部采纳/解冻）、
                  投标人（报价五级兜底交互）、
-                 评分结果（排名 + 分项加减分明细与理由 + 完整矩阵 + 报告导出）、证据查看器
+                 评分结果（排名 + 分项加减分明细与理由 + 完整矩阵 + 报告导出）、证据查看器、
+                 证书核验（清单/自动查验/一键链接/人工回填/视觉补读）
 scripts/         样例数据生成、双模式端到端验收（run_e2e / run_auto_pipeline）、
                  法规包生成（build_law_pack.py，唯一生成通道 + --check 漂移护栏）、
-                 数据库迁移（migrate_rule_library / migrate_law_layer / migrate_auto_review）
+                 数据库迁移（migrate_rule_library / migrate_law_layer / migrate_auto_review / migrate_cert_verify）
 ```
 
 ## 法规规则包（law_packs/general-law）
@@ -318,9 +340,10 @@ python scripts/build_law_pack.py --check    # 只比对，漂移 exit 2（测试
 | 部分文档不可读 | 逐文档降级：可读文档照常评审、缺证存疑不硬判；全部不可读 = 读取故障未定分待补读（不计 0） | `test_load_pages_degradation` |
 | 人工回退语义 | 三态 + 复核队列 + 绝不自动否决 | ✅ pytest（conftest auto=0 守护） |
 | 真实模型验收 | 配置文本与所需视觉能力后验证 | 补评轮数、材料规模和模型吞吐决定耗时；脚本会实际调用模型 |
-| 测试 | 离线可重复 | **1997 passed / 2 known environment failures**（2026-12-01 实测 6 分 39 秒；`python -m pytest -q`，固定测试 provider，不依赖真实模型）。两项失败在干净 HEAD 上同样复现：`test_bidder_delete`（Windows 文件占用）、`test_rotated_and_clipped_pdf_images`（浮点比较） |
+| 测试 | 离线可重复 | **2305 passed**（2026-12-18 实测 8 分 29 秒 exit 0 全绿；`python -m pytest -q`，固定测试 provider，不依赖真实模型；含证书核验 37 例，两项历史环境债已不复现） |
 | 价格基准价集合 | 资格信号不剔除、只认人工确认无效标（招标文件公式可复算） | ✅ 政策锁 `test_price_stage_gate`；测试6 run209 价格 **5/5 与人工逐分一致（MAE 0）** |
 | 材料存在性 | existence 项零 LLM/OCR 出分；无法判定不误判"未提供"（三态 + 折 0 防线） | ✅ `test_presence_scoring` + `_verified_count` 防线用例；服务器 run149 验收 44/44 格 deterministic、565 秒 |
+| 证书核验 | 查无不误判（机构不明→unknown 不猜）、「没查≠查过没查到」、与评分零耦合 | ✅ `test_cert_verify` 37 例；真案例：科通 3 本有效+编号反哺、诚道 ISO9001 实查「注销」真阳性、测试1 编号覆盖 15/21（视觉补读补 2） |
 
 ## 模型与超长文档处理
 
