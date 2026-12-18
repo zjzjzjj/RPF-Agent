@@ -166,6 +166,21 @@ class LevelsBody(BaseModel):
     reason: str = Field(min_length=1)
 
 
+class CheckPatch(BaseModel):
+    """客观项检查参数的人工补全/修正（check 层写入口，对齐 PriceFormulaPatch 的定位）。
+
+    编译期模型常只给半截 params（如 per_missing 给了 per_negative 没给，引擎按 0 扣），
+    正则补全又在 engine 已填时跳过——这里是唯一出口。params 为键级合并：patch 的键
+    覆盖既有值，未提及的键保留（补全语义，不整包替换）。
+    """
+
+    check_type: str | None = None
+    field: str | None = None
+    params: dict[str, Any] | None = None
+    on_fail: str | None = None
+    reason: str = Field(min_length=1)
+
+
 class ReasonBody(BaseModel):
     reason: str = Field(min_length=1)
 

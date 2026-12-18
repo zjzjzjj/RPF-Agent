@@ -437,6 +437,79 @@ def set_levels(criterion_id: int, levels: list[dict], actor: str, reason: str) -
     return crit
 
 
+def set_checks(criterion_id: int, patch: dict[str, Any], actor: str, reason: str) -> Criterion:
+    """人工补全/修正客观项检查参数（check 层写入口）。
+
+    背景（2026-12-18 测试10 run23 实证）：编译期模型给半截 params（per_missing 给了、
+    per_negative 没给），check_infer 的确定性补全在 engine 已填时整段跳过，
+    引擎对缺失系数按 0 执行——负偏离不扣分。此前无 HTTP 写入口可修。
+
+    params 语义 = 键级合并：patch 显式键覆盖既有值，未提及键保留（补全，不整包替换）。
+    check_type/field/on_fail 为整体替换（patch 给了才改）。
+    """
+    if not reason.strip():
+        raise ValidationFailed("修改检查参数必须填写理由")
+    on_fail = patch.get("on_fail")
+    if on_fail is not None and on_fail not in ("pass", "recommend_reject", "need_human"):
+        raise ValidationFailed(f"on_fail 取值非法：{on_fail}")
+    with session_scope() as s:
+        crit = s.get(Criterion, criterion_id)
+        if crit is None:
+            raise NotFound("评分项不存在")
+        _require_draft(crit.package_id)
+        check = s.execute(
+            select(CriterionCheck).where(CriterionCheck.criterion_id == criterion_id)
+        ).scalar_one_or_none()
+        old_params = dict(check.params_json or {}) if check is not None else {}
+        new_params = {**old_params, **(patch.get("params") or {})}
+        old_view = {
+            "check_type": check.check_type if check else None,
+            "field": check.field if check else None,
+            "on_fail": check.on_fail if check else None,
+            "params": old_params,
+        }
+        new_view = {
+            "check_type": patch.get("check_type") or (check.check_type if check else "count_at_least"),
+            "field": patch.get("field") if patch.get("field") is not None else (check.field if check else None),
+            "on_fail": on_fail or (check.on_fail if check else "need_human"),
+            "params": new_params,
+        }
+        s.add(
+            ReviewRecord(
+                subject_type="criterion", subject_id=str(criterion_id), action="set_checks",
+                actor=actor, reason=reason,
+                old_value_json={"check": {k: str(v) for k, v in old_view.items()}},
+                new_value_json={"check": {k: str(v) for k, v in new_view.items()}},
+            )
+        )
+        if check is None:
+            check = CriterionCheck(
+                criterion_id=criterion_id,
+                check_type=new_view["check_type"],
+                field=new_view["field"],
+                params_json=new_params,
+                on_fail=new_view["on_fail"],
+                source_quote=crit.source_quote,
+            )
+        else:
+            if patch.get("check_type"):
+                check.check_type = patch["check_type"]
+            if patch.get("field") is not None:
+                check.field = patch["field"]
+            if on_fail:
+                check.on_fail = on_fail
+            check.params_json = new_params
+        s.add(check)
+        _record_edit(s, crit, "checks", str(old_view), str(new_view), actor, reason)
+        crit.status = "verified"  # 人工处置过即视为已确认（理由已留痕）
+        s.add(crit)
+        s.flush()
+        s.expunge(crit)
+        package_id = crit.package_id
+    compiler.run_validations(package_id)
+    return crit
+
+
 def accept_all_criteria(package_id: int, actor: str, reason: str) -> dict:
     """批量采纳：把所有非模板、未退役的条目置 verified 并逐条留痕。
 

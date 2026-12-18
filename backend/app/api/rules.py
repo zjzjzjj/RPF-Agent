@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Query
 from app.deps import get_actor
 from app.errors import NotFound, ValidationFailed
 from app.schemas.rules import (
+    CheckPatch,
     CompileRequest,
     CoverageOut,
     CriterionDetailOut,
@@ -141,6 +142,16 @@ def patch_criterion(criterion_id: int, body: CriterionPatch, actor: str = Depend
 @router.post("/rules/criteria/{criterion_id}/levels", response_model=CriterionOut)
 def set_levels(criterion_id: int, body: LevelsBody, actor: str = Depends(get_actor)):
     crit = rule_service.set_levels(criterion_id, body.levels, actor, body.reason)
+    return CriterionOut.model_validate(crit)
+
+
+@router.patch("/rules/criteria/{criterion_id}/checks", response_model=CriterionOut)
+def patch_checks(criterion_id: int, body: CheckPatch, actor: str = Depends(get_actor)):
+    """补全/修正客观项检查参数（per_negative 之类半截 params 的唯一写入口）。"""
+    patch = {k: v for k, v in body.model_dump().items() if k != "reason"}
+    crit = rule_service.set_checks(criterion_id, patch, actor, body.reason)
+    audit_service.log(None, actor, "rules.criterion.checks", "criterion", str(criterion_id),
+                      {"fields": sorted(k for k, v in patch.items() if v is not None)})
     return CriterionOut.model_validate(crit)
 
 
